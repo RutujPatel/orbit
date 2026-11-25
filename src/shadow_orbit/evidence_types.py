@@ -1278,6 +1278,7 @@ class UnresolvedReference:
 
     def __post_init__(self) -> None:
         validate_entity_kind(self.target_entity_kind)
+        validate_relationship_kind(self.relationship_kind)
         if not isinstance(self.target_identifier, str) or not self.target_identifier.strip():
             raise ValueError("target_identifier must be a non-empty string")
 

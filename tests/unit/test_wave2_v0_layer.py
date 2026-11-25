@@ -25,6 +25,7 @@ from shadow_orbit.evidence_types import (
     ObservationContext,
     ProvenanceRef,
     SourceInstance,
+    UnresolvedReference,
     serialize_evidence_bundle,
 )
 from shadow_orbit.github_mentions import MentionLexicalPolicy
@@ -947,16 +948,36 @@ class TestOrbitV0Toolkit:
         assert ev_missing["ok"] is False
         assert ev_missing["error"]["code"] == "NOT_FOUND"
 
-        # Tool 4: investigate_delivery_question (separates explicit/structural vs lexical mentions)
-        inv_with_mentions = toolkit.investigate_delivery_question(
+        # Tool 4: investigate_delivery_question (omits structural links by default; includes when enabled)
+        inv_default = toolkit.investigate_delivery_question(
             "org-v0",
             "KAFKA",
             "2026-W06",
             entity_ids=["KAFKA-1", "apache/kafka/77", "apache/kafka"],
             include_unconfirmed_mentions=True,
         )
+        assert inv_default["ok"] is True
+        assert inv_default["data"]["filters_applied"]["include_structural_links"] is False
+        rels_default = inv_default["data"]["cross_system_relationships"]
+        assert rels_default["explicit_and_structural_links"] == []
+        assert rels_default["structural_links_omitted_count"] >= 1
+        assert len(rels_default["unconfirmed_mentions"]) >= 1
+        assert any(
+            ce["entity_kind"] == "github_pull_request" and ce["number"] == 77
+            for ce in inv_default["data"]["code_entities"]
+        )
+
+        inv_with_mentions = toolkit.investigate_delivery_question(
+            "org-v0",
+            "KAFKA",
+            "2026-W06",
+            entity_ids=["KAFKA-1", "apache/kafka/77", "apache/kafka"],
+            include_unconfirmed_mentions=True,
+            include_structural_links=True,
+        )
         assert inv_with_mentions["ok"] is True
         rels = inv_with_mentions["data"]["cross_system_relationships"]
+        assert rels["structural_links_omitted_count"] == 0
         assert len(rels["explicit_and_structural_links"]) >= 1
         assert len(rels["unconfirmed_mentions"]) >= 1
 
@@ -1831,3 +1852,170 @@ class TestWave2AdversarialHardening:
         assert exit_rc == 2
         assert captured.out == ""
         assert "Error" in captured.err
+
+    def test_unresolved_reference_rejects_invalid_kind_and_compact_code_entities(
+        self, tmp_path: Path
+    ):
+        gh_src = SourceInstance("github", "gh-1")
+        pr_ref = EntityRef(gh_src, "github_pull_request", "acme/app/42")
+        with pytest.raises(ValueError, match="Unknown relationship kind"):
+            UnresolvedReference(
+                source_ref=pr_ref,
+                source_observation_id="obs-gh",
+                target_entity_kind="jira_issue",
+                target_identifier="APP-1",
+                relationship_kind="candidate_ancestor_commit",  # type: ignore[arg-type]
+                reason="invalid kind test",
+                provenance_refs=(ProvenanceRef(gh_src, "obs-gh"),),
+            )
+
+        jira_doc = _make_jira_doc(
+            org_key="acme",
+            team_key="core",
+            project_key="APP",
+            label="2026-W06",
+            starts_at="2026-02-02T09:00:00Z",
+            ends_at_exclusive="2026-02-09T00:00:00Z",
+            review_cutoff_at="2026-02-09T09:00:00Z",
+            source_cutoff_at="2026-02-09T09:00:00Z",
+            work_items=[
+                _make_item("APP-1", status="Active", created_at="2026-02-01T10:00:00Z"),
+            ],
+        )
+        gh_doc = {
+            "contract_version": "shadow-github-fixture-v1",
+            "fixture_id": "gh-acme-w06",
+            "source_instance": {"source_kind": "github", "instance_id": "gh-1"},
+            "observation_context": {
+                "observation_id": "obs-gh",
+                "source_cutoff_at": "2026-02-09T09:00:00Z",
+            },
+            "repositories": [
+                {
+                    "repo_id": "acme/app",
+                    "owner": "acme",
+                    "name": "app",
+                    "default_branch": "develop",
+                    "branches": [{"name": "develop"}, {"name": "feature/app-1"}],
+                    "commits": [
+                        {
+                            "sha": "abc123def456",
+                            "message": "Implement APP-1 hook",
+                            "author_login": "dev-alice",
+                            "committed_at": "2026-02-05T11:00:00Z",
+                        }
+                    ],
+                    "pull_requests": [
+                        {
+                            "number": 42,
+                            "title": "Promotion to staging",
+                            "state": "merged",
+                            "author_login": "dev-alice",
+                            "source_branch": "feature/app-1",
+                            "target_branch": "develop",
+                            "created_at": "2026-02-05T10:00:00Z",
+                            "merged_at": "2026-02-06T10:00:00Z",
+                        }
+                    ],
+                }
+            ],
+        }
+
+        val_j = validate_fixture(jira_doc)
+        norm_j = normalize_fixture(val_j)
+        val_g = validate_github_fixture(gh_doc)
+        norm_g = normalize_github_fixture(val_g)
+        j_ctx, j_obs, j_qi = adapt_jira_evidence(
+            norm_j,
+            source_instance=SourceInstance("jira", "jira-prod"),
+            observation_id="obs-jira",
+            fixture_id=jira_doc["fixture_id"],
+            source_cutoff_at=_dt(2026, 2, 9, 9),
+        )
+        g_rels, g_unres = resolve_github_relationships(norm_g)
+        fusion = correlate_cross_system_evidence(
+            j_obs, norm_g, MentionLexicalPolicy(project_key_prefixes=frozenset({"APP"}))
+        )
+        bundle = assemble_evidence_bundle(
+            bundle_id="b-acme-w06",
+            bundle_version="1.0.0",
+            jira_context=j_ctx,
+            jira_observations=j_obs,
+            jira_quality_issues=j_qi,
+            github_fixture=norm_g,
+            github_structural_relationships=g_rels,
+            github_structural_unresolved=g_unres,
+            github_mention_relationships=fusion.declared_mentions,
+            github_mention_unresolved=fusion.unresolved_references,
+            cross_system_alignments=fusion.state_alignments,
+        )
+        fixtures_by_id = {
+            jira_doc["fixture_id"]: jira_doc,
+            gh_doc["fixture_id"]: gh_doc,
+        }
+        proj = build_v0_review_projection(
+            validated_jira=val_j,
+            normalized_jira=norm_j,
+            source_coverage=SourceCoverage(
+                jira_status="OBSERVED",
+                github_status="OBSERVED",
+                source_cutoff_at=_dt(2026, 2, 9, 9),
+            ),
+            evidence_bundle=bundle,
+            fixtures_by_id=fixtures_by_id,
+        )
+        store = LocalOrbitStore(tmp_path)
+        store.save_review_snapshot(
+            "acme",
+            "APP",
+            "2026-W06",
+            proj,
+            evidence_bundle_dict=serialize_evidence_bundle(bundle),
+            fixtures_by_id=fixtures_by_id,
+        )
+        toolkit = OrbitV0Toolkit(store)
+
+        # Default mode: returns compact code_entities (PR, commit, branches) & omits structural links
+        res_compact = toolkit.investigate_delivery_question("acme", "APP", "2026-W06")
+        assert res_compact["ok"] is True
+        data_compact = res_compact["data"]
+        assert data_compact["filters_applied"]["include_structural_links"] is False
+        assert data_compact["cross_system_relationships"]["explicit_and_structural_links"] == []
+        assert data_compact["cross_system_relationships"]["structural_links_omitted_count"] >= 3
+
+        kinds = {c["entity_kind"] for c in data_compact["code_entities"]}
+        assert kinds == {"github_pull_request", "github_commit", "github_branch"}
+        for ce in data_compact["code_entities"]:
+            assert "source_instance" not in ce
+            assert "provenance_refs" not in ce
+
+        # Filter code_entities by bare PR number, SHA, or branch name
+        pr_only = toolkit.investigate_delivery_question(
+            "acme", "APP", "2026-W06", entity_ids=["42"]
+        )
+        assert [c["entity_id"] for c in pr_only["data"]["code_entities"]] == ["acme/app/42"]
+        assert pr_only["data"]["code_entities"][0]["target_branch"] == "develop"
+
+        sha_only = toolkit.investigate_delivery_question(
+            "acme", "APP", "2026-W06", entity_ids=["abc123def456"]
+        )
+        assert [c["sha"] for c in sha_only["data"]["code_entities"]] == ["abc123def456"]
+
+        branch_only = toolkit.investigate_delivery_question(
+            "acme", "APP", "2026-W06", entity_ids=["feature/app-1"]
+        )
+        assert [c["name"] for c in branch_only["data"]["code_entities"]] == ["feature/app-1"]
+
+        # Opt-in include_structural_links=True returns intra-GitHub edges
+        res_full = toolkit.investigate_delivery_question(
+            "acme", "APP", "2026-W06", include_structural_links=True
+        )
+        assert res_full["data"]["cross_system_relationships"]["structural_links_omitted_count"] == 0
+        assert len(res_full["data"]["cross_system_relationships"]["explicit_and_structural_links"]) >= 3
+
+        # Non-boolean include_structural_links rejected cleanly
+        bad_flag = toolkit.investigate_delivery_question(
+            "acme", "APP", "2026-W06", include_structural_links="yes"  # type: ignore[arg-type]
+        )
+        assert bad_flag["ok"] is False
+        assert bad_flag["error"]["code"] == "INVALID_INPUT"
