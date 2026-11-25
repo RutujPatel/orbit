@@ -1048,13 +1048,13 @@ class LocalOrbitStore:
             explicit_cutoff: datetime | None,
             record_ts: str | None,
         ) -> bool:
-            if explicit_cutoff is not None and record_ts is not None:
-                if parse_aware_datetime(record_ts, "record_ts") > explicit_cutoff:
-                    return False
             if target_label == boundary_label:
                 return True
             if boundary_cutoff is not None and target_label in label_to_cutoff:
                 return label_to_cutoff[target_label] <= boundary_cutoff
+            if explicit_cutoff is not None and record_ts is not None:
+                if parse_aware_datetime(record_ts, "record_ts") > explicit_cutoff:
+                    return False
             return target_label <= boundary_label
 
         transitions = self._load_commitment_transitions(org, proj)

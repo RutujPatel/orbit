@@ -1,0 +1,237 @@
+"""Reusable offline V0 snapshot ingestion orchestrator.
+
+Loads validated Jira and optional GitHub fixture documents, runs deterministic
+Track A + Track B assembly/evaluation, attaches prior continuity state from
+`LocalOrbitStore`, persists immutable review snapshots, and returns structured
+projection and Markdown outputs.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+from typing import Any
+
+from shadow_orbit.cross_system_fusion import correlate_cross_system_evidence
+from shadow_orbit.evidence_assembly import assemble_evidence_bundle
+from shadow_orbit.evidence_types import (
+    EvidenceBundle,
+    SourceInstance,
+    serialize_evidence_bundle,
+)
+from shadow_orbit.fixture_io import load_fixture
+from shadow_orbit.github_mentions import MentionLexicalPolicy
+from shadow_orbit.github_normalization import normalize_github_fixture
+from shadow_orbit.github_relationships import resolve_github_relationships
+from shadow_orbit.github_validation import validate_github_fixture
+from shadow_orbit.jira_evidence_adapter import adapt_jira_evidence
+from shadow_orbit.normalization import normalize_fixture
+from shadow_orbit.types import NormalizedFixture
+from shadow_orbit.v0_review import (
+    DEFAULT_OUT_OF_BAND_NOTE,
+    SourceCoverage,
+    SourceCoverageStatus,
+    build_v0_review_projection,
+    render_v0_review_markdown,
+)
+from shadow_orbit.v0_store import LocalOrbitStore, SnapshotNotFoundError
+from shadow_orbit.validation import validate_fixture
+
+
+_UPPER_ALPHA_PREFIX_PATTERN = re.compile(r"^[A-Z]+$")
+
+
+def _resolve_mention_policy(
+    *,
+    project_key: str,
+    mention_prefixes: tuple[str, ...] | list[str] | None,
+) -> MentionLexicalPolicy:
+    if mention_prefixes is not None:
+        cleaned = tuple(
+            prefix.strip()
+            for prefix in mention_prefixes
+            if isinstance(prefix, str) and prefix.strip()
+        )
+        if not cleaned:
+            raise ValueError(
+                "mention_prefixes must contain at least one non-empty project prefix."
+            )
+        return MentionLexicalPolicy(project_key_prefixes=frozenset(cleaned))
+
+    if _UPPER_ALPHA_PREFIX_PATTERN.match(project_key):
+        return MentionLexicalPolicy(project_key_prefixes=frozenset({project_key}))
+
+    raise ValueError(
+        f"project_key {project_key!r} does not match ^[A-Z]+$; "
+        "provide explicit --mention-prefixes / mention_prefixes."
+    )
+
+
+def ingest_v0_snapshot(
+    *,
+    store: LocalOrbitStore,
+    jira_fixture_path: str | Path,
+    github_fixture_path: str | Path | None = None,
+    prior_jira_fixture_path: str | Path | None = None,
+    prior_review_label: str | None = None,
+    jira_status: SourceCoverageStatus | None = None,
+    github_status: SourceCoverageStatus | None = None,
+    mention_prefixes: tuple[str, ...] | list[str] | None = None,
+    out_of_band_note: str | None = None,
+    attach_raw_fixtures: bool = True,
+    jira_site_instance_id: str | None = None,
+) -> dict[str, Any]:
+    """Ingest Jira (+ optional GitHub & prior continuity) into `LocalOrbitStore`."""
+    jira_doc = load_fixture(jira_fixture_path)
+    validated_jira = validate_fixture(jira_doc)
+    normalized_jira = normalize_fixture(validated_jira)
+
+    org_key = jira_doc["organization"]["external_key"]
+    project_key = jira_doc["project"]["project_key"]
+    review_label = normalized_jira.review_period.label
+    site_id = jira_site_instance_id or jira_doc["project"]["site_key"]
+
+    resolved_jira_status: SourceCoverageStatus = (
+        jira_status
+        if jira_status is not None
+        else ("OBSERVED" if len(normalized_jira.work_items) > 0 else "EMPTY")
+    )
+
+    evidence_bundle: EvidenceBundle | None = None
+    evidence_bundle_dict: dict[str, Any] | None = None
+
+    if github_fixture_path is None:
+        fixtures_by_id: dict[str, Any] | None = (
+            {jira_doc["fixture_id"]: jira_doc} if attach_raw_fixtures else None
+        )
+        resolved_github_status: SourceCoverageStatus = github_status or "NOT_REQUESTED"
+    else:
+        gh_doc = load_fixture(github_fixture_path)
+        val_gh = validate_github_fixture(gh_doc)
+        norm_gh = normalize_github_fixture(val_gh)
+
+        jira_instance = SourceInstance("jira", site_id)
+        j_ctx, j_obs, j_qi = adapt_jira_evidence(
+            normalized_jira,
+            source_instance=jira_instance,
+            observation_id=f"obs-jira-{review_label}",
+            fixture_id=jira_doc["fixture_id"],
+            source_cutoff_at=normalized_jira.review_period.source_cutoff_at,
+        )
+        g_rels, g_unres = resolve_github_relationships(norm_gh)
+        policy = _resolve_mention_policy(
+            project_key=project_key,
+            mention_prefixes=mention_prefixes,
+        )
+        fusion = correlate_cross_system_evidence(
+            j_obs,
+            norm_gh,
+            policy,
+            jira_source_instance=jira_instance,
+        )
+        evidence_bundle = assemble_evidence_bundle(
+            bundle_id=f"bundle-{project_key.lower()}-{review_label}",
+            bundle_version="1.0.0",
+            jira_context=j_ctx,
+            jira_observations=j_obs,
+            jira_quality_issues=j_qi,
+            github_fixture=norm_gh,
+            github_structural_relationships=g_rels,
+            github_structural_unresolved=g_unres,
+            github_mention_relationships=fusion.declared_mentions,
+            github_mention_unresolved=fusion.unresolved_references,
+            cross_system_alignments=fusion.state_alignments,
+        )
+        evidence_bundle_dict = serialize_evidence_bundle(evidence_bundle)
+        fixtures_by_id = (
+            {
+                jira_doc["fixture_id"]: jira_doc,
+                gh_doc["fixture_id"]: gh_doc,
+            }
+            if attach_raw_fixtures
+            else None
+        )
+        resolved_github_status = (
+            github_status
+            if github_status is not None
+            else ("OBSERVED" if len(norm_gh.observations) > 0 else "EMPTY")
+        )
+
+    prior_normalized_jira: NormalizedFixture | None = None
+    if prior_jira_fixture_path is not None:
+        prior_jira_doc = load_fixture(prior_jira_fixture_path)
+        prior_normalized_jira = normalize_fixture(validate_fixture(prior_jira_doc))
+
+    effective_prior_label = prior_review_label or (
+        prior_normalized_jira.review_period.label
+        if prior_normalized_jira is not None
+        else None
+    )
+
+    prior_human_state = None
+    prior_prepared_commitment_keys: frozenset[str] = frozenset()
+    if effective_prior_label is not None:
+        prior_human_state = store.export_prior_human_state(
+            org_key,
+            project_key,
+            effective_prior_label,
+            review_label,
+            current_cutoff_at=normalized_jira.review_period.review_cutoff_at,
+        )
+        try:
+            prior_snap = store.load_review_snapshot(
+                org_key,
+                project_key,
+                effective_prior_label,
+            )
+            prior_prepared_commitment_keys = frozenset(
+                c["external_key"]
+                for c in prior_snap.get("projection", {})
+                .get("commitments", {})
+                .get("items", [])
+            )
+        except SnapshotNotFoundError:
+            prior_prepared_commitment_keys = frozenset()
+
+    source_coverage = SourceCoverage(
+        jira_status=resolved_jira_status,
+        github_status=resolved_github_status,
+        source_cutoff_at=normalized_jira.review_period.source_cutoff_at,
+        out_of_band_note=out_of_band_note or DEFAULT_OUT_OF_BAND_NOTE,
+    )
+
+    projection = build_v0_review_projection(
+        validated_jira=validated_jira,
+        normalized_jira=normalized_jira,
+        source_coverage=source_coverage,
+        evidence_bundle=evidence_bundle,
+        fixtures_by_id=fixtures_by_id,
+        prior_normalized_jira=prior_normalized_jira,
+        prior_human_state=prior_human_state,
+        prior_prepared_commitment_keys=prior_prepared_commitment_keys,
+    )
+
+    envelope = store.save_review_snapshot(
+        org_key,
+        project_key,
+        review_label,
+        projection,
+        evidence_bundle_dict=evidence_bundle_dict,
+        fixtures_by_id=fixtures_by_id,
+    )
+    markdown = render_v0_review_markdown(projection)
+
+    return {
+        "organization_key": org_key,
+        "project_key": project_key,
+        "review_label": review_label,
+        "content_sha256": envelope["content_sha256"],
+        "track_a_finding_count": len(projection.get("track_a_findings", [])),
+        "track_b_finding_count": len(projection.get("track_b_findings", [])),
+        "open_commitment_count": projection.get("commitments", {}).get("open_count", 0),
+        "limitation_condition_count": projection.get("limitations", {}).get(
+            "condition_count", 0
+        ),
+        "projection": projection,
+        "markdown": markdown,
+    }
