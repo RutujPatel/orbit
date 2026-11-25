@@ -66,9 +66,10 @@ _GITHUB_ENTITY_KINDS: frozenset[str] = frozenset({
 
 # ── Internal Deterministic Sorting and Key Helpers ───────────────────
 
-def _provenance_sort_key(p: ProvenanceRef) -> tuple[str, str, str, str, str]:
+def _provenance_sort_key(p: ProvenanceRef) -> tuple[str, str, str, str, str, str]:
     """Deterministic sort key for a ProvenanceRef."""
     return (
+        p.source_instance.source_kind,
         p.source_instance.instance_id,
         p.observation_id,
         p.fixture_id or "",
@@ -77,16 +78,19 @@ def _provenance_sort_key(p: ProvenanceRef) -> tuple[str, str, str, str, str]:
     )
 
 
-def _quality_issue_sort_key(q: QualityIssue) -> tuple[str, str, str, str]:
+def _quality_issue_sort_key(q: QualityIssue) -> tuple[str, str, str, str, str, str, str]:
     """Deterministic sort key for a QualityIssue."""
-    ref_key = ""
     if q.subject_ref is not None:
-        ref_key = (
-            f"{q.subject_ref.source_instance.instance_id}:"
-            f"{q.subject_ref.entity_kind}:"
-            f"{q.subject_ref.entity_id}"
+        return (
+            q.code,
+            q.message,
+            q.subject_scope or "",
+            q.subject_ref.source_instance.source_kind,
+            q.subject_ref.source_instance.instance_id,
+            q.subject_ref.entity_kind,
+            q.subject_ref.entity_id,
         )
-    return (q.code, q.message, q.subject_scope or "", ref_key)
+    return (q.code, q.message, q.subject_scope or "", "", "", "", "")
 
 
 def _deduplicate_relationships(
@@ -144,7 +148,13 @@ def _deduplicate_relationships(
         key=lambda r: (
             r.kind,
             r.basis,
+            r.subject_ref.source_instance.source_kind,
+            r.subject_ref.source_instance.instance_id,
+            r.subject_ref.entity_kind,
             r.subject_ref.entity_id,
+            r.object_ref.source_instance.source_kind,
+            r.object_ref.source_instance.instance_id,
+            r.object_ref.entity_kind,
             r.object_ref.entity_id,
             r.subject_observation_id,
             r.object_observation_id,
@@ -204,7 +214,11 @@ def _deduplicate_unresolved(
     result.sort(
         key=lambda u: (
             u.relationship_kind,
+            u.source_ref.source_instance.source_kind,
+            u.source_ref.source_instance.instance_id,
+            u.source_ref.entity_kind,
             u.source_ref.entity_id,
+            u.source_observation_id,
             u.target_entity_kind,
             u.target_identifier,
             u.reason,
@@ -215,9 +229,15 @@ def _deduplicate_unresolved(
 
 def _sort_alignment_key(
     a: CrossSystemStateAlignment,
-) -> tuple[str, str, str, str, str, str]:
+) -> tuple[str, str, str, str, str, str, str, str, str, str, str, str]:
     return (
+        a.subject_ref.source_instance.source_kind,
+        a.subject_ref.source_instance.instance_id,
+        a.subject_ref.entity_kind,
         a.subject_ref.entity_id,
+        a.corroborating_ref.source_instance.source_kind,
+        a.corroborating_ref.source_instance.instance_id,
+        a.corroborating_ref.entity_kind,
         a.corroborating_ref.entity_id,
         a.relationship_kind,
         a.state_comparison,
@@ -311,9 +331,10 @@ def _repository_relationships_semantically_conflict(
 
 def _repo_provenance_sort_key(
     p: RepositoryProvenanceRef,
-) -> tuple[str, str, str, str, str, str]:
+) -> tuple[str, str, str, str, str, str, str]:
     """Deterministic sort key for RepositoryProvenanceRef."""
     return (
+        p.source_instance.source_kind,
         p.source_instance.instance_id,
         p.observation_id or "",
         p.fixture_id or "",
@@ -374,7 +395,13 @@ def _deduplicate_repository_relationships(
         key=lambda r: (
             r.relationship_family,
             r.relationship_type,
+            r.source_repository.source_instance.source_kind,
+            r.source_repository.source_instance.instance_id,
+            r.source_repository.entity_kind,
             r.source_repository.entity_id,
+            r.target_repository.source_instance.source_kind,
+            r.target_repository.source_instance.instance_id,
+            r.target_repository.entity_kind,
             r.target_repository.entity_id,
             r.relationship_id,
         )
@@ -478,7 +505,11 @@ def assemble_evidence_bundle(
 
     sorted_contexts = sorted(
         contexts,
-        key=lambda c: (c.source_instance.instance_id, c.observation_id),
+        key=lambda c: (
+            c.source_instance.source_kind,
+            c.source_instance.instance_id,
+            c.observation_id,
+        ),
     )
 
     # ── 3. Collect Observations (no dedup, sorted canonically) ────────
@@ -489,9 +520,11 @@ def assemble_evidence_bundle(
     sorted_observations = sorted(
         all_observations,
         key=lambda o: (
+            o.entity_ref.source_instance.source_kind,
             o.entity_ref.source_instance.instance_id,
             o.entity_ref.entity_kind,
             o.entity_ref.entity_id,
+            o.observation_context.observation_id,
         ),
     )
 
@@ -815,27 +848,27 @@ def validate_evidence_bundle(
             )
 
         # Invariant 3: Basis-predicate compatibility
-        if rel.basis == "structural_association":
+        if rel.basis in ("structural_association", "structural_containment"):
             if rel.kind not in _CSE_1_5_STRUCTURAL_PREDICATES:
                 issues.append(
                     QualityIssue(
                         code="invalid",
                         message=(
                             f"Relationship kind '{rel.kind}' is not a valid structural "
-                            f"predicate for basis 'structural_association'."
+                            f"predicate for basis '{rel.basis}'."
                         ),
                         subject_ref=rel.subject_ref,
                         subject_scope="relationship:basis",
                     )
                 )
-        elif rel.basis == "lexical_match":
+        elif rel.basis in ("lexical_match", "declared_mention"):
             if rel.kind != "mentions":
                 issues.append(
                     QualityIssue(
                         code="invalid",
                         message=(
                             f"Relationship kind '{rel.kind}' is invalid for basis "
-                            f"'lexical_match'; expected 'mentions'."
+                            f"'{rel.basis}'; expected 'mentions'."
                         ),
                         subject_ref=rel.subject_ref,
                         subject_scope="relationship:basis",

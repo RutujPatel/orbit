@@ -599,12 +599,12 @@ def validate_github_fixture(document: dict[str, Any]) -> ValidatedGitHubFixture:
                     clean_commit["_raw_locator"] = raw_commit_locator
 
                     if "author_login" in commit and commit["author_login"] is not None:
-                        if not _is_exact_str(commit["author_login"]):
+                        if not _is_non_empty_str(commit["author_login"]):
                             clean_commit["author_login"] = None
                             quality_issues.append(
                                 QualityIssue(
                                     code="invalid",
-                                    message=f"{raw_commit_locator}.author_login must be a string or null.",
+                                    message=f"{raw_commit_locator}.author_login must be a non-empty string or null.",
                                     subject_ref=commit_ref,
                                     subject_scope="field:author_login",
                                 )
@@ -743,22 +743,23 @@ def validate_github_fixture(document: dict[str, Any]) -> ValidatedGitHubFixture:
 
                     for str_opt in ("author_login", "target_branch", "source_branch"):
                         if str_opt in pr and pr[str_opt] is not None:
-                            if not _is_exact_str(pr[str_opt]):
+                            if not _is_non_empty_str(pr[str_opt]):
                                 clean_pr[str_opt] = None
                                 quality_issues.append(
                                     QualityIssue(
                                         code="invalid",
-                                        message=f"{raw_pr_locator}.{str_opt} must be a string or null.",
+                                        message=f"{raw_pr_locator}.{str_opt} must be a non-empty string or null.",
                                         subject_ref=pr_ref,
                                         subject_scope=f"field:{str_opt}",
                                     )
                                 )
 
+                    parsed_pr_ts: dict[str, datetime] = {}
                     for ts_name in ("created_at", "merged_at"):
                         ts_val = clean_pr.get(ts_name)
                         if ts_val is not None:
                             try:
-                                _parse_aware_datetime(
+                                parsed_pr_ts[ts_name] = _parse_aware_datetime(
                                     ts_val, f"{raw_pr_locator}.{ts_name}"
                                 )
                             except ValueError as exc:
@@ -771,6 +772,23 @@ def validate_github_fixture(document: dict[str, Any]) -> ValidatedGitHubFixture:
                                         subject_scope=f"field:{ts_name}",
                                     )
                                 )
+
+                    if (
+                        "created_at" in parsed_pr_ts
+                        and "merged_at" in parsed_pr_ts
+                        and parsed_pr_ts["merged_at"] < parsed_pr_ts["created_at"]
+                    ):
+                        quality_issues.append(
+                            QualityIssue(
+                                code="contradictory",
+                                message=(
+                                    f"{raw_pr_locator}.merged_at ({clean_pr['merged_at']}) "
+                                    f"precedes created_at ({clean_pr['created_at']})."
+                                ),
+                                subject_ref=pr_ref,
+                                subject_scope="temporal:pr_lifecycle",
+                            )
+                        )
 
                     # ── CSE-1.5 structural association fields ────────────
                     for sha_opt in ("head_commit_sha", "base_commit_sha"):
@@ -955,12 +973,12 @@ def validate_github_fixture(document: dict[str, Any]) -> ValidatedGitHubFixture:
                                 clean_review["_raw_locator"] = raw_rev_locator
 
                                 if "reviewer_login" in review and review["reviewer_login"] is not None:
-                                    if not _is_exact_str(review["reviewer_login"]):
+                                    if not _is_non_empty_str(review["reviewer_login"]):
                                         clean_review["reviewer_login"] = None
                                         quality_issues.append(
                                             QualityIssue(
                                                 code="invalid",
-                                                message=f"{raw_rev_locator}.reviewer_login must be a string or null.",
+                                                message=f"{raw_rev_locator}.reviewer_login must be a non-empty string or null.",
                                                 subject_ref=rev_ref,
                                                 subject_scope="field:reviewer_login",
                                             )

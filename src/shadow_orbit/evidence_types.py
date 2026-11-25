@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal, Union
 
 import hashlib
-import os
+from pathlib import Path
 import re
 
 # ── Validated provider and entity identifiers (Pass 5 / Wave 1) ─────────────
@@ -394,12 +394,19 @@ def verify_provenance_file_digest(
         return False
     if not isinstance(prov.sha256_digest, str) or not prov.sha256_digest.strip():
         return False
-    path = os.path.join(base_dir, prov.fixture_id)
-    if not os.path.isfile(path):
+    rel_path = Path(prov.fixture_id)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
         return False
     try:
-        with open(path, "rb") as f:
-            actual_sha = hashlib.sha256(f.read()).hexdigest()
+        base_resolved = Path(base_dir).resolve(strict=True)
+        target_resolved = (base_resolved / rel_path).resolve(strict=True)
+    except OSError:
+        return False
+    if not target_resolved.is_relative_to(base_resolved) or not target_resolved.is_file():
+        return False
+    try:
+        with target_resolved.open("rb") as f:
+            actual_sha = hashlib.file_digest(f, "sha256").hexdigest()
         return actual_sha == prov.sha256_digest
     except (OSError, IOError):
         return False
@@ -443,6 +450,27 @@ VerificationStatus = Literal[
     "PARTIALLY_PROVEN",
     "UNVERIFIED",
 ]
+
+VALID_TRANSITIVITY_RULES: frozenset[str] = frozenset({
+    "TRANSITIVE_PERMITTED",
+    "STRICTLY_NON_TRANSITIVE",
+})
+
+VALID_VERIFICATION_STATUSES: frozenset[str] = frozenset({
+    "PROVEN",
+    "SUPPORTED",
+    "PARTIALLY_PROVEN",
+    "UNVERIFIED",
+})
+
+NON_TRANSITIVE_RELATIONSHIP_TYPES: frozenset[str] = frozenset({
+    "FORK",
+    "MIRROR",
+    "VENDOR_MIRROR",
+    "EXTERNAL_DEPENDENCY",
+    "ECOSYSTEM_PACKAGING",
+    "COMPANION_SPECIFICATION",
+})
 
 FAMILY_TYPE_MAP: dict[RelationshipFamily, frozenset[RelationshipType]] = {
     "NAVIGATION_ROUTING": frozenset({"RENAME", "NAMESPACE_MOVE", "REDIRECT"}),
@@ -699,6 +727,24 @@ def validate_repository_evolution_relationship(
             raise ValueError(
                 f"{rel.relationship_type} must have directionality='DIRECTED_FORWARD'."
             )
+
+    # Transitivity & verification status validation (INV-GR-03)
+    if rel.transitivity_rule not in VALID_TRANSITIVITY_RULES:
+        raise ValueError(
+            f"Unknown transitivity_rule {rel.transitivity_rule!r}. "
+            f"Allowed: {sorted(VALID_TRANSITIVITY_RULES)}."
+        )
+    if rel.relationship_type in NON_TRANSITIVE_RELATIONSHIP_TYPES:
+        if rel.transitivity_rule != "STRICTLY_NON_TRANSITIVE":
+            raise ValueError(
+                f"INV-GR-03 violated: {rel.relationship_type} must have "
+                f"transitivity_rule='STRICTLY_NON_TRANSITIVE', got {rel.transitivity_rule!r}."
+            )
+    if rel.verification_status not in VALID_VERIFICATION_STATUSES:
+        raise ValueError(
+            f"Unknown verification_status {rel.verification_status!r}. "
+            f"Allowed: {sorted(VALID_VERIFICATION_STATUSES)}."
+        )
 
     # INV-ID-04: Deterministic Identifier Check
     expected_id = compute_relationship_id(
@@ -1459,6 +1505,7 @@ def serialize_evidence_bundle(
     sorted_contexts = sorted(
         bundle.observation_contexts,
         key=lambda c: (
+            c.source_instance.source_kind,
             c.source_instance.instance_id,
             c.observation_id,
         ),
@@ -1466,9 +1513,11 @@ def serialize_evidence_bundle(
     sorted_observations = sorted(
         bundle.observations,
         key=lambda o: (
+            o.entity_ref.source_instance.source_kind,
             o.entity_ref.source_instance.instance_id,
             o.entity_ref.entity_kind,
             o.entity_ref.entity_id,
+            o.observation_context.observation_id,
         ),
     )
     sorted_relationships = sorted(
@@ -1476,7 +1525,13 @@ def serialize_evidence_bundle(
         key=lambda r: (
             r.kind,
             r.basis,
+            r.subject_ref.source_instance.source_kind,
+            r.subject_ref.source_instance.instance_id,
+            r.subject_ref.entity_kind,
             r.subject_ref.entity_id,
+            r.object_ref.source_instance.source_kind,
+            r.object_ref.source_instance.instance_id,
+            r.object_ref.entity_kind,
             r.object_ref.entity_id,
             r.subject_observation_id,
             r.object_observation_id,
@@ -1486,7 +1541,11 @@ def serialize_evidence_bundle(
         bundle.unresolved_references,
         key=lambda u: (
             u.relationship_kind,
+            u.source_ref.source_instance.source_kind,
+            u.source_ref.source_instance.instance_id,
+            u.source_ref.entity_kind,
             u.source_ref.entity_id,
+            u.source_observation_id,
             u.target_entity_kind,
             u.target_identifier,
             u.reason,
@@ -1494,7 +1553,15 @@ def serialize_evidence_bundle(
     )
     sorted_quality = sorted(
         bundle.quality_issues,
-        key=lambda q: (q.code, q.message),
+        key=lambda q: (
+            q.code,
+            q.message,
+            q.subject_scope or "",
+            q.subject_ref.source_instance.source_kind if q.subject_ref else "",
+            q.subject_ref.source_instance.instance_id if q.subject_ref else "",
+            q.subject_ref.entity_kind if q.subject_ref else "",
+            q.subject_ref.entity_id if q.subject_ref else "",
+        ),
     )
     result: dict[str, Any] = {
         "bundle_id": bundle.bundle_id,
@@ -1527,7 +1594,13 @@ def serialize_evidence_bundle(
         sorted_alignments = sorted(
             bundle.cross_system_alignments,
             key=lambda a: (
+                a.subject_ref.source_instance.source_kind,
+                a.subject_ref.source_instance.instance_id,
+                a.subject_ref.entity_kind,
                 a.subject_ref.entity_id,
+                a.corroborating_ref.source_instance.source_kind,
+                a.corroborating_ref.source_instance.instance_id,
+                a.corroborating_ref.entity_kind,
                 a.corroborating_ref.entity_id,
                 a.relationship_kind,
                 a.state_comparison,
@@ -1545,7 +1618,13 @@ def serialize_evidence_bundle(
             key=lambda r: (
                 r.relationship_family,
                 r.relationship_type,
+                r.source_repository.source_instance.source_kind,
+                r.source_repository.source_instance.instance_id,
+                r.source_repository.entity_kind,
                 r.source_repository.entity_id,
+                r.target_repository.source_instance.source_kind,
+                r.target_repository.source_instance.instance_id,
+                r.target_repository.entity_kind,
                 r.target_repository.entity_id,
                 r.relationship_id,
             ),
@@ -1671,12 +1750,26 @@ def deserialize_repository_evolution_relationship(
                 source_field_path=p.get("source_field_path"),
             )
         )
-    firewall_data = data.get("semantic_firewall", {})
+    if "semantic_firewall" not in data or not isinstance(data["semantic_firewall"], dict):
+        raise ValueError("Missing or invalid 'semantic_firewall' mapping.")
+    firewall_data = data["semantic_firewall"]
+    required_fw_keys = (
+        "entity_ref_mutation_forbidden",
+        "linkage_auto_upgrade_forbidden",
+        "state_transfer_forbidden",
+        "temporal_causality_inference_forbidden",
+    )
+    missing_fw = [k for k in required_fw_keys if k not in firewall_data]
+    if missing_fw:
+        raise ValueError(f"semantic_firewall missing required keys: {missing_fw}")
+    for k in required_fw_keys:
+        if not isinstance(firewall_data[k], bool):
+            raise ValueError(f"semantic_firewall.{k} must be a boolean.")
     firewall = SemanticFirewall(
-        entity_ref_mutation_forbidden=firewall_data.get("entity_ref_mutation_forbidden", True),
-        linkage_auto_upgrade_forbidden=firewall_data.get("linkage_auto_upgrade_forbidden", True),
-        state_transfer_forbidden=firewall_data.get("state_transfer_forbidden", True),
-        temporal_causality_inference_forbidden=firewall_data.get("temporal_causality_inference_forbidden", True),
+        entity_ref_mutation_forbidden=firewall_data["entity_ref_mutation_forbidden"],
+        linkage_auto_upgrade_forbidden=firewall_data["linkage_auto_upgrade_forbidden"],
+        state_transfer_forbidden=firewall_data["state_transfer_forbidden"],
+        temporal_causality_inference_forbidden=firewall_data["temporal_causality_inference_forbidden"],
     )
     obs_at_str = data["observed_at"]
     if obs_at_str.endswith("Z"):

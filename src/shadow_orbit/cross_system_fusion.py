@@ -60,10 +60,16 @@ class CrossSystemFusionResult:
 
 def _sort_alignment_key(
     a: CrossSystemStateAlignment,
-) -> tuple[str, str, str, str, str, str]:
+) -> tuple[str, str, str, str, str, str, str, str, str, str, str, str]:
     """Deterministic canonical sort key for CrossSystemStateAlignment."""
     return (
+        a.subject_ref.source_instance.source_kind,
+        a.subject_ref.source_instance.instance_id,
+        a.subject_ref.entity_kind,
         a.subject_ref.entity_id,
+        a.corroborating_ref.source_instance.source_kind,
+        a.corroborating_ref.source_instance.instance_id,
+        a.corroborating_ref.entity_kind,
         a.corroborating_ref.entity_id,
         a.relationship_kind,
         a.state_comparison,
@@ -100,7 +106,16 @@ def correlate_cross_system_evidence(
     # ── 1. Resolve Jira Source Instance ──────────────────────────────
     if jira_source_instance is None:
         if jira_observations:
-            jira_source_instance = jira_observations[0].entity_ref.source_instance
+            distinct_instances = {
+                obs.entity_ref.source_instance
+                for obs in jira_observations
+            }
+            if len(distinct_instances) > 1:
+                raise ValueError(
+                    "Multiple distinct SourceInstance values present in jira_observations; "
+                    "explicit jira_source_instance must be provided."
+                )
+            jira_source_instance = next(iter(distinct_instances))
         else:
             jira_source_instance = SourceInstance(source_kind="jira", instance_id="default")
 
@@ -116,13 +131,12 @@ def correlate_cross_system_evidence(
                 jira_obs_by_id[key] = []
             jira_obs_by_id[key].append(obs)
 
-    # ── 3. Index GitHub observations by (entity_kind, entity_id) ─────
-    gh_obs_by_key: dict[tuple[str, str], list[EvidenceObservation]] = {}
+    # ── 3. Index GitHub observations by canonical EntityRef ──────────
+    gh_obs_by_key: dict[EntityRef, list[EvidenceObservation]] = {}
     for obs in github_fixture.observations:
-        k = (obs.entity_ref.entity_kind, obs.entity_ref.entity_id)
-        if k not in gh_obs_by_key:
-            gh_obs_by_key[k] = []
-        gh_obs_by_key[k].append(obs)
+        if obs.entity_ref not in gh_obs_by_key:
+            gh_obs_by_key[obs.entity_ref] = []
+        gh_obs_by_key[obs.entity_ref].append(obs)
 
     # ── 4. Resolve Declared Mentions (DECLARED_MENTION) ───────────────
     # Uses existing resolve_github_jira_mentions for exact lexical matching & provenance
@@ -146,7 +160,7 @@ def correlate_cross_system_evidence(
         gh_ref = rel.subject_ref
         jira_ref = rel.object_ref
 
-        matching_gh = gh_obs_by_key.get((gh_ref.entity_kind, gh_ref.entity_id), [])
+        matching_gh = gh_obs_by_key.get(gh_ref, [])
         matching_jira = jira_obs_by_id.get(jira_ref.entity_id, [])
 
         if len(matching_jira) != 1 or len(matching_gh) != 1:
@@ -204,13 +218,20 @@ def correlate_cross_system_evidence(
                     temporal_comp = "INDETERMINATE"
                     state_comp = "INSUFFICIENT_EVIDENCE"
                     rationale = "Jira issue marked done while referenced GitHub PR remains open (workflow discrepancy; non-conflicting)."
-                else:
+                elif jira_cat in {"todo", "in_progress", "blocked"}:
                     if pr_created is not None and jira_created is not None and pr_created >= jira_created:
                         temporal_comp = "COHERENT"
                     else:
                         temporal_comp = "INDETERMINATE"
                     state_comp = "CONSISTENT"
                     rationale = "Referenced GitHub PR and Jira issue both actively in progress."
+                else:
+                    temporal_comp = "INDETERMINATE"
+                    state_comp = "INSUFFICIENT_EVIDENCE"
+                    rationale = (
+                        f"GitHub PR is open while Jira issue {jira_state.key} status category "
+                        f"'{jira_cat}' is indeterminate or unmapped."
+                    )
 
             elif pr_state == "closed":
                 temporal_comp = "INDETERMINATE"
@@ -239,7 +260,11 @@ def correlate_cross_system_evidence(
                         state_comp = "INSUFFICIENT_EVIDENCE"
                         rationale = "GitHub commit postdates Jira issue resolution (potential post-resolution activity; non-conflicting)."
                 else:
-                    if jira_created is not None and commit_time >= jira_created:
+                    if jira_created is None:
+                        temporal_comp = "INDETERMINATE"
+                        state_comp = "INSUFFICIENT_EVIDENCE"
+                        rationale = "Jira issue creation timestamp missing; temporal comparison indeterminate."
+                    elif commit_time >= jira_created:
                         temporal_comp = "COHERENT"
                         state_comp = "CONSISTENT"
                         rationale = "GitHub commit committed during active Jira issue lifecycle."

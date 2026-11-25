@@ -253,6 +253,12 @@ def adapt_jira_evidence(
     raw_items: list[dict[str, Any]] = normalized.raw_document[
         "work_items"
     ]
+    raw_indices_by_key: dict[str, list[int]] = {}
+    for idx, item in enumerate(raw_items):
+        if isinstance(item, dict):
+            item_key = item.get("key")
+            if isinstance(item_key, str):
+                raw_indices_by_key.setdefault(item_key, []).append(idx)
 
     entity_refs_by_key: dict[str, EntityRef] = {}
     provenance_by_key: dict[str, ProvenanceRef] = {}
@@ -267,7 +273,12 @@ def adapt_jira_evidence(
         )
         entity_refs_by_key[key] = entity_ref
 
-        raw_index = _resolve_raw_index(key, raw_items)
+        matches = raw_indices_by_key.get(key, [])
+        if len(matches) == 0:
+            raise ValueError(f"No raw record found for WorkItem key {key!r}")
+        if len(matches) > 1:
+            raise ValueError(f"Multiple raw records found for WorkItem key {key!r}")
+        raw_index = matches[0]
         provenance_by_key[key] = ProvenanceRef(
             source_instance=source_instance,
             observation_id=observation_id,
