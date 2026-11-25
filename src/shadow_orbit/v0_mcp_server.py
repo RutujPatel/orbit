@@ -19,6 +19,13 @@ from shadow_orbit.v0_tools import OrbitV0Toolkit, TOOL_SCHEMAS
 
 
 PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    "2026-07-28",
+)
 SERVER_INFO = {"name": "shadow-orbit-v0", "version": "0.1.0"}
 
 
@@ -72,10 +79,19 @@ def handle_jsonrpc_message(
         return _jsonrpc_result(req_id, {})
 
     if method == "initialize":
+        requested_version = (
+            params.get("protocolVersion") if isinstance(params, dict) else None
+        )
+        negotiated_version = (
+            requested_version
+            if isinstance(requested_version, str)
+            and requested_version in SUPPORTED_PROTOCOL_VERSIONS
+            else PROTOCOL_VERSION
+        )
         return _jsonrpc_result(
             req_id,
             {
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": negotiated_version,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": SERVER_INFO,
             },
