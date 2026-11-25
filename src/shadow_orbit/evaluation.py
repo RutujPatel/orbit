@@ -88,16 +88,19 @@ def calculate_supporting_facts(
         for item in fixture.work_items
     }
 
+    items_by_key = _work_item_by_key(fixture)
     indeterminate = sorted(
         key
         for key, status in period_end_states.items()
         if status == "unknown"
+        and items_by_key[key].created_at < period.ends_at_exclusive
     )
 
     known_incomplete = sorted(
         key
         for key, status in period_end_states.items()
         if status in {"todo", "in_progress", "blocked"}
+        and items_by_key[key].created_at < period.ends_at_exclusive
     )
 
     blocked = sorted(
@@ -332,6 +335,15 @@ def evaluate_stalled_work(
             reason=(
                 "A reliable last meaningful status transition "
                 "could not be established."
+            ),
+        )
+
+    if last_change > fixture.review_period.review_cutoff_at:
+        return SuppressedEvaluation(
+            subject_key=item.key,
+            rule_key="STALLED_WORK",
+            reason=(
+                "Last meaningful status transition postdates the review cutoff."
             ),
         )
 

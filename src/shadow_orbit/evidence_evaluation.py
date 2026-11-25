@@ -41,6 +41,7 @@ from shadow_orbit.evidence_types import (
     ObservationContext,
     ProvenanceRef,
     QualityIssue,
+    SourceInstance,
     UnresolvedReference,
     WorkItemState,
     _serialize_datetime,
@@ -439,8 +440,13 @@ def evaluate_evidence_bundle(
 
         # Handle ambiguous observations (> 1 match)
         if len(subject_obs_list) > 1 or len(corr_obs_list) > 1:
+            ambig_rule_id = (
+                "ORBIT-XB-03"
+                if corr_ref.entity_kind in ("github_commit", "commit")
+                else "ORBIT-XB-01"
+            )
             fid = _generate_finding_id(
-                "ORBIT-XB-01", subject_ref, (corr_ref,), "INSUFFICIENT_EVIDENCE"
+                ambig_rule_id, subject_ref, (corr_ref,), "INSUFFICIENT_EVIDENCE"
             )
             combined_p = _merge_provenance(
                 tuple(rel_prov),
@@ -461,7 +467,7 @@ def evaluate_evidence_bundle(
             suppressed_evaluations.append(
                 TrackBFinding(
                     finding_id=fid,
-                    rule_id="ORBIT-XB-01",
+                    rule_id=ambig_rule_id,
                     rule_version="1.0.0",
                     subject_ref=subject_ref,
                     corroborating_refs=(corr_ref,),
@@ -491,8 +497,7 @@ def evaluate_evidence_bundle(
         )
 
         is_stale = any(
-            q.code in ("STALE", "stale")
-            or (q.code == "invalid" and q.subject_scope in ("provenance:temporal", "temporal:staleness"))
+            q.code == "invalid" and q.subject_scope in ("provenance:temporal", "temporal:staleness")
             for q in combined_qi
         )
 
@@ -558,12 +563,12 @@ def evaluate_evidence_bundle(
                     )
                 )
             elif work_state.status_category == "done" and code_state.state == "open":
-                fid = _generate_finding_id(
-                    "ORBIT-XB-01", subject_ref, (corr_ref,), "TRIGGERED"
-                )
                 finding_sufficiency = "STALE" if is_stale else base_sufficiency
                 finding_disposition = (
                     "SUPPRESSED" if is_stale else "TRIGGERED"
+                )
+                fid = _generate_finding_id(
+                    "ORBIT-XB-01", subject_ref, (corr_ref,), finding_disposition
                 )
                 if is_raw_jira and is_raw_gh_pr:
                     explanation = (
@@ -626,7 +631,7 @@ def evaluate_evidence_bundle(
         # ── 5.2 Evaluate ORBIT-XB-02: MERGED_PR_ON_UNRESOLVED_ISSUE ──
         if is_pr_like:
             if work_state is not None and code_state is not None:
-                if code_state.state == "merged":
+                if code_state.state == "merged" or code_state.merged_at is not None:
                     if work_state.status_category in {
                         "todo",
                         "in_progress",
@@ -686,14 +691,14 @@ def evaluate_evidence_bundle(
                                 )
                             )
                         else:
-                            fid = _generate_finding_id(
-                                "ORBIT-XB-02", subject_ref, (corr_ref,), "TRIGGERED"
-                            )
                             finding_sufficiency = (
                                 "STALE" if is_stale else base_sufficiency
                             )
                             finding_disposition = (
                                 "SUPPRESSED" if is_stale else "TRIGGERED"
+                            )
+                            fid = _generate_finding_id(
+                                "ORBIT-XB-02", subject_ref, (corr_ref,), finding_disposition
                             )
                             if is_raw_jira and is_raw_gh_pr:
                                 explanation = (
@@ -819,7 +824,7 @@ def evaluate_evidence_bundle(
             raw_corr_state = corr_obs.observed_state
 
             if code_state is not None:
-                if code_state.change_type == "commit" or (code_state.committed_at is not None and code_state.merged_at is None):
+                if code_state.change_type == "commit":
                     activity_dt = code_state.committed_at
                     activity_kind = "commit"
                     activity_desc = f"commit {code_state.identifier[:8]}"
@@ -847,14 +852,14 @@ def evaluate_evidence_bundle(
                             days = elapsed_complete_days(
                                 work_state.resolved_at, activity_dt
                             )
-                            fid = _generate_finding_id(
-                                "ORBIT-XB-03", subject_ref, (corr_ref,), "TRIGGERED"
-                            )
                             finding_sufficiency = (
                                 "STALE" if is_stale else base_sufficiency
                             )
                             finding_disposition = (
                                 "SUPPRESSED" if is_stale else "TRIGGERED"
+                            )
+                            fid = _generate_finding_id(
+                                "ORBIT-XB-03", subject_ref, (corr_ref,), finding_disposition
                             )
                             if is_raw_jira and (is_raw_gh_pr or isinstance(raw_corr_state, GitHubCommitState)):
                                 explanation = (
@@ -1025,13 +1030,45 @@ def evaluate_evidence_bundle(
 
     # ── 6. Process Unresolved References ─────────────────────────────
     # Emits explicit INSUFFICIENT_EVIDENCE / UNRESOLVED suppressions for broken links
+    jira_ctx_instances = {
+        c.source_instance
+        for c in bundle.observation_contexts
+        if c.source_instance.source_kind == "jira"
+    }
+    work_item_obs_instances = {
+        o.entity_ref.source_instance
+        for o in bundle.observations
+        if o.entity_ref.entity_kind == "work_item"
+    }
+    non_gh_ctx_instances = {
+        c.source_instance
+        for c in bundle.observation_contexts
+        if c.source_instance.source_kind != "github"
+    }
+
     for u in bundle.unresolved_references:
         if (
             u.source_ref.entity_kind in ("github_pull_request", "code_change")
             and u.target_entity_kind in ("jira_issue", "work_item")
         ):
+            if u.target_entity_kind == "jira_issue":
+                if len(jira_ctx_instances) == 1:
+                    target_instance = next(iter(jira_ctx_instances))
+                else:
+                    target_instance = SourceInstance(
+                        source_kind="jira", instance_id="unresolved"
+                    )
+            else:
+                if len(work_item_obs_instances) == 1:
+                    target_instance = next(iter(work_item_obs_instances))
+                elif len(non_gh_ctx_instances) == 1:
+                    target_instance = next(iter(non_gh_ctx_instances))
+                else:
+                    target_instance = SourceInstance(
+                        source_kind="unknown", instance_id="unresolved"
+                    )
             target_ref = EntityRef(
-                source_instance=u.source_ref.source_instance,
+                source_instance=target_instance,
                 entity_kind=u.target_entity_kind,
                 entity_id=u.target_identifier,
             )

@@ -6,6 +6,7 @@ from collections import Counter
 from copy import deepcopy
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shadow_orbit.types import (
     DataQualityCondition,
@@ -146,6 +147,14 @@ def _validate_document_structure(document: dict[str, Any]) -> None:
     if not isinstance(document["work_items"], list):
         raise ValueError("work_items must be an array.")
 
+    timezone_name = document.get("timezone")
+    if not isinstance(timezone_name, str) or not timezone_name.strip():
+        raise ValueError("timezone must be a non-empty IANA timezone string.")
+    try:
+        ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+        raise ValueError(f"Unsupported timezone: {timezone_name!r}") from exc
+
     active_configuration = {
         "planning_basis",
         "stalled_threshold_complete_days",
@@ -159,6 +168,25 @@ def _validate_document_structure(document: dict[str, Any]) -> None:
         raise ValueError(
             f"Missing active configuration fields: {missing_configuration}"
         )
+
+    planning_basis = configuration.get("planning_basis")
+    if not (
+        isinstance(planning_basis, dict)
+        or (isinstance(planning_basis, str) and bool(planning_basis.strip()))
+    ):
+        raise ValueError(
+            "configuration.planning_basis must be an object or non-empty string."
+        )
+
+    stalled_days = configuration.get("stalled_threshold_complete_days")
+    if type(stalled_days) is not int or stalled_days < 0:
+        raise ValueError(
+            "configuration.stalled_threshold_complete_days must be a non-negative integer."
+        )
+
+    for mapping_field in ("status_mapping", "priority_mapping"):
+        if not isinstance(configuration.get(mapping_field), dict):
+            raise ValueError(f"configuration.{mapping_field} must be an object.")
 
 
 def validate_fixture(document: dict[str, Any]) -> ValidatedFixture:
@@ -200,7 +228,8 @@ def validate_fixture(document: dict[str, Any]) -> ValidatedFixture:
             continue
 
         source_key = item.get("key")
-        source_id = item.get("source_id")
+        raw_source_id = item.get("source_id")
+        source_id = raw_source_id if isinstance(raw_source_id, str) else None
 
         if source_key in duplicate_keys:
             quarantined.append(
@@ -220,7 +249,7 @@ def validate_fixture(document: dict[str, Any]) -> ValidatedFixture:
         if missing:
             quarantined.append(
                 QuarantinedRecord(
-                    source_key=source_key,
+                    source_key=source_key if isinstance(source_key, str) else None,
                     source_id=source_id,
                     reason_code="MISSING_REQUIRED_FIELD",
                     reason=f"Missing required fields: {missing}",
@@ -234,12 +263,39 @@ def validate_fixture(document: dict[str, Any]) -> ValidatedFixture:
         ):
             quarantined.append(
                 QuarantinedRecord(
-                    source_key=source_key,
+                    source_key=source_key if isinstance(source_key, str) else None,
                     source_id=source_id,
                     reason_code="PROJECT_KEY_MISMATCH",
                     reason=(
                         f"Work-item key must begin with {project_key}-."
                     ),
+                )
+            )
+            continue
+
+        bad_str_fields = [
+            f
+            for f in ("source_id", "title", "item_type", "priority", "status")
+            if not isinstance(item.get(f), str) or not item[f].strip()
+        ]
+        if bad_str_fields:
+            quarantined.append(
+                QuarantinedRecord(
+                    source_key=source_key,
+                    source_id=source_id,
+                    reason_code="INVALID_PRIMITIVE_TYPE",
+                    reason=f"Fields must be non-empty strings: {bad_str_fields}",
+                )
+            )
+            continue
+
+        if not isinstance(item["changes"], list):
+            quarantined.append(
+                QuarantinedRecord(
+                    source_key=source_key,
+                    source_id=source_id,
+                    reason_code="INVALID_PRIMITIVE_TYPE",
+                    reason="Field 'changes' must be an array.",
                 )
             )
             continue
@@ -310,6 +366,20 @@ def validate_fixture(document: dict[str, Any]) -> ValidatedFixture:
             )
             continue
 
+        planned = item["planned_at_period_start"]
+        if planned is not None and type(planned) is not bool:
+            quarantined.append(
+                QuarantinedRecord(
+                    source_key=source_key,
+                    source_id=source_id,
+                    reason_code="INVALID_PLANNING_CLASSIFICATION",
+                    reason=(
+                        "planned_at_period_start must be true, false, or null."
+                    ),
+                )
+            )
+            continue
+
         accepted_item = deepcopy(item)
 
         for optional_field in ("resolved_at", "due_at"):
@@ -332,20 +402,6 @@ def validate_fixture(document: dict[str, Any]) -> ValidatedFixture:
                         ),
                     )
                 )
-
-        planned = accepted_item["planned_at_period_start"]
-        if planned is not None and type(planned) is not bool:
-            quarantined.append(
-                QuarantinedRecord(
-                    source_key=source_key,
-                    source_id=source_id,
-                    reason_code="INVALID_PLANNING_CLASSIFICATION",
-                    reason=(
-                        "planned_at_period_start must be true, false, or null."
-                    ),
-                )
-            )
-            continue
 
         accepted.append(accepted_item)
 
