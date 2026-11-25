@@ -221,6 +221,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "text_query": {"type": ["string", "null"]},
                 "include_unconfirmed_mentions": {"type": "boolean", "default": True},
                 "include_structural_links": {"type": "boolean", "default": False},
+                "include_provenance": {"type": "boolean", "default": False},
             },
             "required": ["organization_key", "project_key", "review_label"],
             "additionalProperties": False,
@@ -832,6 +833,7 @@ class OrbitV0Toolkit:
         text_query: str | None = None,
         include_unconfirmed_mentions: bool = True,
         include_structural_links: bool = False,
+        include_provenance: bool = False,
     ) -> dict[str, Any]:
         if entity_ids is not None:
             if not isinstance(entity_ids, (list, tuple)) or not all(
@@ -857,6 +859,10 @@ class OrbitV0Toolkit:
         if not isinstance(include_structural_links, bool):
             return _err(
                 "INVALID_INPUT", "include_structural_links must be a boolean."
+            )
+        if not isinstance(include_provenance, bool):
+            return _err(
+                "INVALID_INPUT", "include_provenance must be a boolean."
             )
 
         try:
@@ -1082,6 +1088,16 @@ class OrbitV0Toolkit:
             if status != "OBSERVED"
         }
 
+        finding_drop_keys = frozenset(
+            {"provenance_refs", "observed_facts", "material_values", "quality_issues"}
+        )
+        rel_drop_keys = frozenset({"provenance_refs", "quality_issues"})
+
+        def _compact_entry(entry: dict[str, Any], drop_keys: frozenset[str]) -> dict[str, Any]:
+            if include_provenance:
+                return entry
+            return {k: v for k, v in entry.items() if k not in drop_keys}
+
         return _ok(
             {
                 "review_label": review_label,
@@ -1091,19 +1107,33 @@ class OrbitV0Toolkit:
                     "text_query": query_lower,
                     "include_unconfirmed_mentions": include_unconfirmed_mentions,
                     "include_structural_links": include_structural_links,
+                    "include_provenance": include_provenance,
                 },
                 "work_items": work_items,
                 "code_entities": code_entities,
-                "track_a_findings": matched_track_a,
-                "track_b_findings": matched_track_b,
-                "suppressed_track_b_evaluations": matched_suppressed_track_b,
+                "track_a_findings": [
+                    _compact_entry(f, finding_drop_keys) for f in matched_track_a
+                ],
+                "track_b_findings": [
+                    _compact_entry(f, finding_drop_keys) for f in matched_track_b
+                ],
+                "suppressed_track_b_evaluations": [
+                    _compact_entry(f, finding_drop_keys)
+                    for f in matched_suppressed_track_b
+                ],
                 "cross_system_relationships": {
-                    "explicit_and_structural_links": explicit_and_structural,
+                    "explicit_and_structural_links": [
+                        _compact_entry(r, rel_drop_keys) for r in explicit_and_structural
+                    ],
                     "structural_links_omitted_count": structural_links_omitted_count,
-                    "unconfirmed_mentions": unconfirmed_mentions,
+                    "unconfirmed_mentions": [
+                        _compact_entry(r, rel_drop_keys) for r in unconfirmed_mentions
+                    ],
                     "unconfirmed_mentions_excluded_count": excluded_mentions_count,
                 },
-                "unresolved_references": unresolved_refs,
+                "unresolved_references": [
+                    _compact_entry(u, rel_drop_keys) for u in unresolved_refs
+                ],
                 "evidence_boundaries": {
                     "jira_status": cov["jira_status"],
                     "github_status": cov["github_status"],
