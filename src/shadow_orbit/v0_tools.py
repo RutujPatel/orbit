@@ -199,9 +199,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "investigate_delivery_question",
         "description": (
-            "Bounded deterministic retrieval across snapshot work items, findings, "
-            "cross-system relationships (separating explicit/structural links from lexical "
-            "mentions), unresolved references, and explicit evidence coverage boundaries."
+            "Bounded deterministic retrieval across snapshot work items, compact code_entities "
+            "(pull requests, commits, branches), findings, cross-system relationships (omitting "
+            "intra-system structural edges by default unless include_structural_links=true), "
+            "unresolved references, and explicit evidence coverage boundaries."
         ),
         "inputSchema": {
             "type": "object",
@@ -219,6 +220,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "text_query": {"type": ["string", "null"]},
                 "include_unconfirmed_mentions": {"type": "boolean", "default": True},
+                "include_structural_links": {"type": "boolean", "default": False},
             },
             "required": ["organization_key", "project_key", "review_label"],
             "additionalProperties": False,
@@ -829,6 +831,7 @@ class OrbitV0Toolkit:
         status_categories: list[str] | tuple[str, ...] | None = None,
         text_query: str | None = None,
         include_unconfirmed_mentions: bool = True,
+        include_structural_links: bool = False,
     ) -> dict[str, Any]:
         if entity_ids is not None:
             if not isinstance(entity_ids, (list, tuple)) or not all(
@@ -850,6 +853,10 @@ class OrbitV0Toolkit:
         if not isinstance(include_unconfirmed_mentions, bool):
             return _err(
                 "INVALID_INPUT", "include_unconfirmed_mentions must be a boolean."
+            )
+        if not isinstance(include_structural_links, bool):
+            return _err(
+                "INVALID_INPUT", "include_structural_links must be a boolean."
             )
 
         try:
@@ -938,6 +945,7 @@ class OrbitV0Toolkit:
         explicit_and_structural: list[dict[str, Any]] = []
         unconfirmed_mentions: list[dict[str, Any]] = []
         excluded_mentions_count = 0
+        structural_links_omitted_count = 0
 
         for rel in bundle_dict.get("relationships", []):
             subj_id = rel["subject_ref"]["entity_id"]
@@ -955,8 +963,96 @@ class OrbitV0Toolkit:
                     unconfirmed_mentions.append(rel)
                 else:
                     excluded_mentions_count += 1
+            elif rel.get("basis") in {"structural_association", "structural_containment"}:
+                if include_structural_links:
+                    explicit_and_structural.append(rel)
+                else:
+                    structural_links_omitted_count += 1
             else:
                 explicit_and_structural.append(rel)
+
+        code_entities: list[dict[str, Any]] = []
+        code_entity_kinds = {
+            "github_pull_request",
+            "github_commit",
+            "github_branch",
+            "code_change",
+        }
+        for obs in bundle_dict.get("observations", []):
+            ref = obs.get("entity_ref") or {}
+            kind = ref.get("entity_kind")
+            if kind not in code_entity_kinds:
+                continue
+            entity_id = str(ref.get("entity_id") or "")
+            src_inst = ref.get("source_instance") or {}
+            state = obs.get("observed_state") or {}
+
+            entry: dict[str, Any] = {
+                "entity_kind": kind,
+                "entity_id": entity_id,
+                "source_kind": src_inst.get("source_kind"),
+                "instance_id": src_inst.get("instance_id"),
+            }
+            match_ids: set[str] = {entity_id}
+
+            if kind == "github_pull_request":
+                num = state.get("number")
+                if num is not None:
+                    match_ids.add(str(num))
+                for k in (
+                    "number",
+                    "title",
+                    "state",
+                    "source_branch",
+                    "target_branch",
+                    "created_at",
+                    "merged_at",
+                    "author_login",
+                ):
+                    entry[k] = state.get(k)
+            elif kind == "github_commit":
+                sha = state.get("sha")
+                if sha:
+                    match_ids.add(str(sha))
+                for k in ("sha", "message", "committed_at", "author_login"):
+                    entry[k] = state.get(k)
+            elif kind == "github_branch":
+                b_name = state.get("name")
+                if b_name:
+                    match_ids.add(str(b_name))
+                for k in ("name", "head_commit_id"):
+                    entry[k] = state.get(k)
+            else:  # code_change
+                ident = state.get("identifier")
+                if ident:
+                    match_ids.add(str(ident))
+                for k in (
+                    "identifier",
+                    "change_type",
+                    "title",
+                    "state",
+                    "source_branch",
+                    "target_branch",
+                    "created_at",
+                    "merged_at",
+                    "committed_at",
+                ):
+                    entry[k] = state.get(k)
+
+            if entity_filter and not (match_ids & entity_filter):
+                continue
+            if not _text_match(
+                entity_id,
+                entry.get("title") or entry.get("message") or entry.get("name"),
+                entry.get("source_branch"),
+                entry.get("target_branch"),
+                entry.get("state"),
+                entry.get("author_login") or state.get("author"),
+            ):
+                continue
+            code_entities.append(entry)
+
+        code_entities.sort(key=lambda c: (c["entity_kind"], c["entity_id"]))
 
         unresolved_refs: list[dict[str, Any]] = []
         for unres in bundle_dict.get("unresolved_references", []):
@@ -994,13 +1090,16 @@ class OrbitV0Toolkit:
                     "status_categories": sorted(status_filter),
                     "text_query": query_lower,
                     "include_unconfirmed_mentions": include_unconfirmed_mentions,
+                    "include_structural_links": include_structural_links,
                 },
                 "work_items": work_items,
+                "code_entities": code_entities,
                 "track_a_findings": matched_track_a,
                 "track_b_findings": matched_track_b,
                 "suppressed_track_b_evaluations": matched_suppressed_track_b,
                 "cross_system_relationships": {
                     "explicit_and_structural_links": explicit_and_structural,
+                    "structural_links_omitted_count": structural_links_omitted_count,
                     "unconfirmed_mentions": unconfirmed_mentions,
                     "unconfirmed_mentions_excluded_count": excluded_mentions_count,
                 },
