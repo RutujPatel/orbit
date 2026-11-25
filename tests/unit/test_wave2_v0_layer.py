@@ -2006,16 +2006,35 @@ class TestWave2AdversarialHardening:
         )
         assert [c["name"] for c in branch_only["data"]["code_entities"]] == ["feature/app-1"]
 
-        # Opt-in include_structural_links=True returns intra-GitHub edges
-        res_full = toolkit.investigate_delivery_question(
-            "acme", "APP", "2026-W06", include_structural_links=True
+        # Default mode omits heavy provenance_refs/observed_facts (progressive retrieval);
+        # opt-in include_structural_links=True & include_provenance=True return full details
+        assert all(
+            "provenance_refs" not in rel
+            for rel in data_compact["cross_system_relationships"]["unconfirmed_mentions"]
         )
+        res_full = toolkit.investigate_delivery_question(
+            "acme",
+            "APP",
+            "2026-W06",
+            include_structural_links=True,
+            include_provenance=True,
+        )
+        assert res_full["data"]["filters_applied"]["include_provenance"] is True
         assert res_full["data"]["cross_system_relationships"]["structural_links_omitted_count"] == 0
         assert len(res_full["data"]["cross_system_relationships"]["explicit_and_structural_links"]) >= 3
+        assert all(
+            "provenance_refs" in rel
+            for rel in res_full["data"]["cross_system_relationships"]["explicit_and_structural_links"]
+        )
 
-        # Non-boolean include_structural_links rejected cleanly
+        # Non-boolean include_structural_links / include_provenance rejected cleanly
         bad_flag = toolkit.investigate_delivery_question(
             "acme", "APP", "2026-W06", include_structural_links="yes"  # type: ignore[arg-type]
         )
         assert bad_flag["ok"] is False
         assert bad_flag["error"]["code"] == "INVALID_INPUT"
+        bad_prov = toolkit.investigate_delivery_question(
+            "acme", "APP", "2026-W06", include_provenance="yes"  # type: ignore[arg-type]
+        )
+        assert bad_prov["ok"] is False
+        assert bad_prov["error"]["code"] == "INVALID_INPUT"
