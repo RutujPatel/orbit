@@ -1,0 +1,1096 @@
+"""Governed 6-tool V0 assistant interface and JSON Schema catalog.
+
+Exposes progressive, bounded, tenant-scoped read tools and human-confirmed
+idempotent write tools over `LocalOrbitStore`.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from shadow_orbit.evidence_types import EntityRef, ProvenanceRef, SourceInstance
+from shadow_orbit.provenance_dereference import (
+    dereference_locator,
+    dereference_provenance_ref,
+)
+from shadow_orbit.v0_store import (
+    IdempotencyConflictError,
+    ImmutableHistoryViolationError,
+    LocalOrbitStore,
+    OrbitStoreError,
+    SnapshotNotFoundError,
+    TenantIsolationError,
+)
+from shadow_orbit.validation import parse_aware_datetime
+
+
+def _ok(data: Any) -> dict[str, Any]:
+    return {"ok": True, "data": data}
+
+
+def _err(code: str, message: str) -> dict[str, Any]:
+    return {"ok": False, "error": {"code": code, "message": message}}
+
+
+def _parse_optional_cutoff(projection: dict[str, Any]) -> datetime | None:
+    cutoff_str = (
+        projection.get("source_coverage", {}).get("source_cutoff_at")
+        or projection.get("review", {}).get("source_cutoff_at")
+    )
+    if not cutoff_str:
+        return None
+    try:
+        return parse_aware_datetime(cutoff_str, "source_cutoff_at")
+    except ValueError:
+        return None
+
+
+def _entity_ref_from_dict(data: dict[str, Any]) -> EntityRef:
+    inst = data["source_instance"]
+    return EntityRef(
+        source_instance=SourceInstance(
+            source_kind=inst["source_kind"],
+            instance_id=inst["instance_id"],
+        ),
+        entity_kind=data["entity_kind"],
+        entity_id=data["entity_id"],
+    )
+
+
+def _select_expected_entity_ref(
+    prov_dict: dict[str, Any],
+    candidate_refs: list[EntityRef],
+) -> EntityRef | None:
+    locator = prov_dict.get("record_locator") or ""
+    inst = prov_dict.get("source_instance") or {}
+    prov_kind = inst.get("source_kind")
+    prov_id = inst.get("instance_id")
+
+    same_instance = [
+        ref
+        for ref in candidate_refs
+        if ref.source_instance.source_kind == prov_kind
+        and ref.source_instance.instance_id == prov_id
+    ]
+    if not same_instance:
+        return None
+
+    target_kinds: tuple[str, ...] | None = None
+    if locator.startswith("work_items["):
+        same_work = [r for r in same_instance if r.entity_kind in {"jira_issue", "work_item"}]
+        return same_work[0] if len(same_work) == 1 else None
+    if ".reviews[" in locator:
+        target_kinds = ("github_review",)
+    elif ".pull_requests[" in locator:
+        target_kinds = ("github_pull_request", "code_change")
+    elif ".commits[" in locator:
+        target_kinds = ("github_commit", "code_change")
+    elif ".branches[" in locator:
+        target_kinds = ("github_branch",)
+    elif locator.startswith("repositories["):
+        target_kinds = ("github_repository",)
+
+    if target_kinds is not None:
+        matched = [r for r in same_instance if r.entity_kind in target_kinds]
+        if len(matched) == 1:
+            return matched[0]
+    return None
+
+
+def _entity_identity_tuple(ref_dict: dict[str, Any]) -> tuple[str, str, str, str]:
+    inst = ref_dict.get("source_instance") or {}
+    return (
+        str(inst.get("source_kind", "")),
+        str(inst.get("instance_id", "")),
+        str(ref_dict.get("entity_kind", "")),
+        str(ref_dict.get("entity_id", "")),
+    )
+
+
+def _track_b_logical_key(
+    finding: dict[str, Any],
+) -> tuple[
+    str,
+    str,
+    tuple[str, str, str, str],
+    tuple[tuple[str, str, str, str], ...],
+]:
+    subj = _entity_identity_tuple(finding["subject_ref"])
+    corr = tuple(
+        sorted(_entity_identity_tuple(c) for c in finding.get("corroborating_refs", []))
+    )
+    return (
+        "B",
+        finding["rule_id"],
+        subj,
+        corr,
+    )
+
+
+def _track_a_logical_key(finding: dict[str, Any]) -> tuple[str, str, tuple[str, ...]]:
+    return ("A", finding["subject_key"], tuple(sorted(finding.get("rule_keys", []))))
+
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "name": "get_review_summary",
+        "description": (
+            "Return compact, progressive-retrieval review metadata, source coverage, "
+            "supporting facts, finding summaries, commitment counts, and limitation counts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "organization_key": {"type": "string"},
+                "project_key": {"type": "string"},
+                "review_label": {"type": "string"},
+            },
+            "required": ["organization_key", "project_key", "review_label"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_finding_evidence",
+        "description": (
+            "Return full deterministic explanation, calculations, observed values, "
+            "provenance_refs, and live in-memory dereference status for a Track A or Track B finding."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "organization_key": {"type": "string"},
+                "project_key": {"type": "string"},
+                "review_label": {"type": "string"},
+                "finding_id": {"type": "string"},
+            },
+            "required": [
+                "organization_key",
+                "project_key",
+                "review_label",
+                "finding_id",
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "compare_review_periods",
+        "description": (
+            "Compare two persisted review snapshots: work-item deltas (including pre-existing "
+            "newly_blocked), newly appeared vs. resolved findings, and commitment progression."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "organization_key": {"type": "string"},
+                "project_key": {"type": "string"},
+                "prior_review_label": {"type": "string"},
+                "current_review_label": {"type": "string"},
+            },
+            "required": [
+                "organization_key",
+                "project_key",
+                "prior_review_label",
+                "current_review_label",
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "investigate_delivery_question",
+        "description": (
+            "Bounded deterministic retrieval across snapshot work items, findings, "
+            "cross-system relationships (separating explicit/structural links from lexical "
+            "mentions), unresolved references, and explicit evidence coverage boundaries."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "organization_key": {"type": "string"},
+                "project_key": {"type": "string"},
+                "review_label": {"type": "string"},
+                "entity_ids": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"},
+                },
+                "status_categories": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"},
+                },
+                "text_query": {"type": ["string", "null"]},
+                "include_unconfirmed_mentions": {"type": "boolean", "default": True},
+            },
+            "required": ["organization_key", "project_key", "review_label"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "record_review_decision",
+        "description": (
+            "Persist an immutable human review decision to the tenant-scoped ledger. "
+            "Requires confirmed_by_human=true (S-005) and an idempotency_key (S-026)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "organization_key": {"type": "string"},
+                "project_key": {"type": "string"},
+                "review_label": {"type": "string"},
+                "decision_statement": {"type": "string"},
+                "recorded_by": {"type": "string"},
+                "confirmed_by_human": {"type": "boolean"},
+                "idempotency_key": {"type": "string"},
+                "linked_entity_ids": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"},
+                },
+            },
+            "required": [
+                "organization_key",
+                "project_key",
+                "review_label",
+                "decision_statement",
+                "recorded_by",
+                "confirmed_by_human",
+                "idempotency_key",
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "create_commitment",
+        "description": (
+            "Persist a human-confirmed commitment record with idempotency_key (S-026). "
+            "Requires confirmed_by_human=true (S-005), non-empty owner/summary, and aware ISO due_at."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "organization_key": {"type": "string"},
+                "project_key": {"type": "string"},
+                "origin_review_label": {"type": "string"},
+                "summary": {"type": "string"},
+                "owner": {"type": "string"},
+                "due_at": {"type": "string"},
+                "recorded_by": {"type": "string"},
+                "confirmed_by_human": {"type": "boolean"},
+                "idempotency_key": {"type": "string"},
+                "origin_decision_id": {"type": ["string", "null"]},
+                "verification_criteria": {"type": ["string", "null"]},
+            },
+            "required": [
+                "organization_key",
+                "project_key",
+                "origin_review_label",
+                "summary",
+                "owner",
+                "due_at",
+                "recorded_by",
+                "confirmed_by_human",
+                "idempotency_key",
+            ],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+class OrbitV0Toolkit:
+    """Governed 6-tool V0 assistant interface backed by LocalOrbitStore."""
+
+    def __init__(self, store: LocalOrbitStore) -> None:
+        self._store = store
+
+    def _map_store_error(self, exc: Exception) -> dict[str, Any]:
+        if isinstance(exc, SnapshotNotFoundError):
+            return _err("NOT_FOUND", str(exc))
+        if isinstance(exc, (IdempotencyConflictError, ImmutableHistoryViolationError)):
+            return _err("CONFLICT", str(exc))
+        if isinstance(exc, (TenantIsolationError, OrbitStoreError, ValueError, TypeError)):
+            return _err("INVALID_INPUT", str(exc))
+        return _err("INTERNAL_ERROR", "An unexpected internal error occurred.")
+
+    def get_review_summary(
+        self,
+        organization_key: str,
+        project_key: str,
+        review_label: str,
+    ) -> dict[str, Any]:
+        try:
+            snap = self._store.load_review_snapshot(
+                organization_key, project_key, review_label
+            )
+        except Exception as exc:
+            return self._map_store_error(exc)
+
+        proj = snap["projection"]
+        finding_summaries: list[dict[str, Any]] = []
+        for f in proj.get("track_a_findings", []):
+            finding_summaries.append(
+                {
+                    "finding_id": f["finding_id"],
+                    "track": "A",
+                    "rule": ", ".join(f["rule_keys"]),
+                    "subject": f["subject_key"],
+                    "sufficiency": (
+                        "PROVEN"
+                        if f.get("data_quality_state") == "complete"
+                        else "PARTIAL"
+                    ),
+                    "one_line_summary": f["condition_summary"],
+                }
+            )
+        for f in proj.get("track_b_findings", []):
+            finding_summaries.append(
+                {
+                    "finding_id": f["finding_id"],
+                    "track": "B",
+                    "rule": f["rule_id"],
+                    "subject": f["subject_ref"]["entity_id"],
+                    "sufficiency": f["sufficiency"],
+                    "one_line_summary": f["deterministic_explanation"],
+                }
+            )
+
+        commitments = proj.get("commitments", {})
+        limitations = proj.get("limitations", {})
+
+        return _ok(
+            {
+                "review": proj["review"],
+                "source_coverage": proj["source_coverage"],
+                "supporting_facts": proj["supporting_facts"],
+                "finding_summaries": finding_summaries,
+                "commitment_counts": {
+                    "total_count": commitments.get("total_count", 0),
+                    "open_count": commitments.get("open_count", 0),
+                    "overdue_open_count": commitments.get("overdue_open_count", 0),
+                    "completed_count": commitments.get("completed_count", 0),
+                    "cancelled_count": commitments.get("cancelled_count", 0),
+                    "superseded_count": commitments.get("superseded_count", 0),
+                },
+                "limitation_counts": {
+                    "condition_count": limitations.get("condition_count", 0),
+                    "quarantined_record_count": limitations.get(
+                        "quarantined_record_count", 0
+                    ),
+                    "missing_due_date_count": limitations.get(
+                        "missing_due_date_count", 0
+                    ),
+                    "suppressed_track_a_count": limitations.get(
+                        "suppressed_track_a_count", 0
+                    ),
+                    "suppressed_track_b_count": limitations.get(
+                        "suppressed_track_b_count", 0
+                    ),
+                    "bundle_quality_issue_count": limitations.get(
+                        "bundle_quality_issue_count", 0
+                    ),
+                },
+            }
+        )
+
+    def get_finding_evidence(
+        self,
+        organization_key: str,
+        project_key: str,
+        review_label: str,
+        finding_id: str,
+    ) -> dict[str, Any]:
+        if not isinstance(finding_id, str) or not finding_id.strip():
+            return _err("INVALID_INPUT", "finding_id must be a non-empty string.")
+        try:
+            snap = self._store.load_review_snapshot(
+                organization_key, project_key, review_label
+            )
+        except Exception as exc:
+            return self._map_store_error(exc)
+
+        proj = snap["projection"]
+        fixtures_by_id = snap.get("fixtures_by_id") or {}
+        cutoff = _parse_optional_cutoff(proj)
+
+        for f in proj.get("track_a_findings", []):
+            if f.get("finding_id") == finding_id:
+                live_deref: list[dict[str, Any]] = []
+                jira_fixture_id = proj.get("fixture_id")
+                jira_doc = fixtures_by_id.get(jira_fixture_id) if jira_fixture_id else None
+                if jira_doc is not None:
+                    dres = dereference_locator(
+                        f"work_items[{f['subject_key']}]",
+                        jira_doc,
+                        source_cutoff_at=cutoff,
+                    )
+                    live_deref.append(
+                        {
+                            "fixture_id": jira_fixture_id,
+                            "record_locator": f"work_items[{f['subject_key']}]",
+                            "status": dres.status,
+                            "error_message": dres.error_message,
+                            "record": dres.record,
+                        }
+                    )
+                return _ok(
+                    {
+                        "track": "A",
+                        "finding": f,
+                        "live_dereference": live_deref,
+                    }
+                )
+
+        candidate_track_b = list(proj.get("track_b_findings", [])) + list(
+            proj.get("limitations", {}).get("suppressed_track_b_evaluations", [])
+        )
+        for f in candidate_track_b:
+            if f.get("finding_id") == finding_id:
+                candidate_refs = [_entity_ref_from_dict(f["subject_ref"])] + [
+                    _entity_ref_from_dict(c) for c in f.get("corroborating_refs", [])
+                ]
+                live_deref = []
+                for prov_dict in f.get("provenance_refs", []):
+                    fix_id = prov_dict.get("fixture_id")
+                    fix_doc = fixtures_by_id.get(fix_id) if fix_id else None
+                    if fix_doc is None:
+                        live_deref.append(
+                            {
+                                "fixture_id": fix_id,
+                                "record_locator": prov_dict.get("record_locator"),
+                                "source_field_path": prov_dict.get("source_field_path"),
+                                "status": "UNAVAILABLE",
+                                "error_message": (
+                                    f"Raw fixture {fix_id!r} not attached to snapshot."
+                                ),
+                                "record": None,
+                                "field_value": None,
+                            }
+                        )
+                        continue
+
+                    prov_obj = ProvenanceRef(
+                        source_instance=SourceInstance(
+                            source_kind=prov_dict["source_instance"]["source_kind"],
+                            instance_id=prov_dict["source_instance"]["instance_id"],
+                        ),
+                        observation_id=prov_dict["observation_id"],
+                        fixture_id=fix_id,
+                        record_locator=prov_dict.get("record_locator"),
+                        source_field_path=prov_dict.get("source_field_path"),
+                    )
+                    expected_ref = _select_expected_entity_ref(prov_dict, candidate_refs)
+                    dres = dereference_provenance_ref(
+                        prov_obj,
+                        fix_doc,
+                        expected_entity_ref=expected_ref,
+                        source_cutoff_at=cutoff,
+                    )
+                    live_deref.append(
+                        {
+                            "fixture_id": fix_id,
+                            "record_locator": prov_dict.get("record_locator"),
+                            "source_field_path": prov_dict.get("source_field_path"),
+                            "status": dres.status,
+                            "error_message": dres.error_message,
+                            "record": dres.record,
+                            "field_value": dres.field_value,
+                        }
+                    )
+
+                return _ok(
+                    {
+                        "track": "B",
+                        "finding": f,
+                        "live_dereference": live_deref,
+                    }
+                )
+
+        return _err(
+            "NOT_FOUND",
+            f"Finding {finding_id!r} not found in snapshot {organization_key}/{project_key}/{review_label}.",
+        )
+
+    def compare_review_periods(
+        self,
+        organization_key: str,
+        project_key: str,
+        prior_review_label: str,
+        current_review_label: str,
+    ) -> dict[str, Any]:
+        if prior_review_label == current_review_label:
+            return _err(
+                "INVALID_INPUT",
+                "prior_review_label and current_review_label must differ.",
+            )
+        try:
+            prior_snap = self._store.load_review_snapshot(
+                organization_key, project_key, prior_review_label
+            )
+            current_snap = self._store.load_review_snapshot(
+                organization_key, project_key, current_review_label
+            )
+        except Exception as exc:
+            return self._map_store_error(exc)
+
+        prior_proj = prior_snap["projection"]
+        current_proj = current_snap["projection"]
+
+        changes = current_proj.get("changes_since_prior_review", {})
+        if (
+            changes.get("available")
+            and changes.get("prior_review_label") == prior_review_label
+        ):
+            comparison_mode = "precomputed_adjacent"
+            work_item_deltas = list(changes.get("work_item_deltas", []))
+        else:
+            comparison_mode = "snapshot_index_fallback"
+            work_item_deltas = self._fallback_snapshot_work_item_deltas(
+                prior_proj, current_proj
+            )
+
+        prior_a = {_track_a_logical_key(f): f for f in prior_proj.get("track_a_findings", [])}
+        curr_a = {_track_a_logical_key(f): f for f in current_proj.get("track_a_findings", [])}
+        prior_b = {_track_b_logical_key(f): f for f in prior_proj.get("track_b_findings", [])}
+        curr_b = {_track_b_logical_key(f): f for f in current_proj.get("track_b_findings", [])}
+
+        newly_appeared: list[dict[str, Any]] = []
+        resolved: list[dict[str, Any]] = []
+        persisting: list[dict[str, Any]] = []
+
+        for key in sorted(set(prior_a) | set(curr_a)):
+            if key in curr_a and key not in prior_a:
+                newly_appeared.append(
+                    {
+                        "track": "A",
+                        "finding_id": curr_a[key]["finding_id"],
+                        "subject": curr_a[key]["subject_key"],
+                        "rules": curr_a[key]["rule_keys"],
+                    }
+                )
+            elif key in prior_a and key not in curr_a:
+                resolved.append(
+                    {
+                        "track": "A",
+                        "prior_finding_id": prior_a[key]["finding_id"],
+                        "subject": prior_a[key]["subject_key"],
+                        "rules": prior_a[key]["rule_keys"],
+                    }
+                )
+            else:
+                persisting.append(
+                    {
+                        "track": "A",
+                        "prior_finding_id": prior_a[key]["finding_id"],
+                        "current_finding_id": curr_a[key]["finding_id"],
+                        "subject": curr_a[key]["subject_key"],
+                        "rules": curr_a[key]["rule_keys"],
+                    }
+                )
+
+        for key in sorted(set(prior_b) | set(curr_b)):
+            if key in curr_b and key not in prior_b:
+                newly_appeared.append(
+                    {
+                        "track": "B",
+                        "finding_id": curr_b[key]["finding_id"],
+                        "subject": curr_b[key]["subject_ref"]["entity_id"],
+                        "subject_ref": curr_b[key]["subject_ref"],
+                        "rules": [curr_b[key]["rule_id"]],
+                    }
+                )
+            elif key in prior_b and key not in curr_b:
+                resolved.append(
+                    {
+                        "track": "B",
+                        "prior_finding_id": prior_b[key]["finding_id"],
+                        "subject": prior_b[key]["subject_ref"]["entity_id"],
+                        "subject_ref": prior_b[key]["subject_ref"],
+                        "rules": [prior_b[key]["rule_id"]],
+                    }
+                )
+            else:
+                persisting.append(
+                    {
+                        "track": "B",
+                        "prior_finding_id": prior_b[key]["finding_id"],
+                        "current_finding_id": curr_b[key]["finding_id"],
+                        "subject": curr_b[key]["subject_ref"]["entity_id"],
+                        "subject_ref": curr_b[key]["subject_ref"],
+                        "rules": [curr_b[key]["rule_id"]],
+                    }
+                )
+
+        prior_c = {
+            c["external_key"]: c
+            for c in prior_proj.get("commitments", {}).get("items", [])
+        }
+        curr_c = {
+            c["external_key"]: c
+            for c in current_proj.get("commitments", {}).get("items", [])
+        }
+        commitment_progression: list[dict[str, Any]] = []
+        for cid in sorted(set(prior_c) | set(curr_c)):
+            p_entry = prior_c.get(cid)
+            c_entry = curr_c.get(cid)
+            commitment_progression.append(
+                {
+                    "external_key": cid,
+                    "origin_review_label": (c_entry or p_entry)["origin_review_label"],  # type: ignore[index]
+                    "summary": (c_entry or p_entry)["summary"],  # type: ignore[index]
+                    "prior_status": (
+                        p_entry["status_at_preparation"] if p_entry is not None else None
+                    ),
+                    "current_status": (
+                        c_entry["status_at_preparation"] if c_entry is not None else None
+                    ),
+                    "overdue_in_current": (
+                        c_entry.get("overdue", False) if c_entry is not None else False
+                    ),
+                }
+            )
+
+        return _ok(
+            {
+                "organization_key": organization_key,
+                "project_key": project_key,
+                "prior_review_label": prior_review_label,
+                "current_review_label": current_review_label,
+                "comparison_mode": comparison_mode,
+                "work_item_deltas": work_item_deltas,
+                "newly_appeared_findings": newly_appeared,
+                "resolved_findings": resolved,
+                "persisting_findings": persisting,
+                "commitment_progression": commitment_progression,
+            }
+        )
+
+    @staticmethod
+    def _fallback_snapshot_work_item_deltas(
+        prior_proj: dict[str, Any],
+        current_proj: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        prior_by_key = {
+            row["key"]: row for row in prior_proj.get("work_items_index", [])
+        }
+        curr_by_key = {
+            row["key"]: row for row in current_proj.get("work_items_index", [])
+        }
+
+        prior_cutoff: datetime | None = None
+        curr_cutoff: datetime | None = None
+        prior_cutoff_raw = prior_proj.get("review", {}).get("review_cutoff_at")
+        curr_cutoff_raw = current_proj.get("review", {}).get("review_cutoff_at")
+        if prior_cutoff_raw:
+            try:
+                prior_cutoff = parse_aware_datetime(prior_cutoff_raw, "prior.review_cutoff_at")
+            except ValueError:
+                prior_cutoff = None
+        if curr_cutoff_raw:
+            try:
+                curr_cutoff = parse_aware_datetime(curr_cutoff_raw, "current.review_cutoff_at")
+            except ValueError:
+                curr_cutoff = None
+
+        incomplete_cats = {"todo", "in_progress", "blocked"}
+        deltas: list[dict[str, Any]] = []
+        for key in sorted(curr_by_key):
+            c_item = curr_by_key[key]
+            p_item = prior_by_key.get(key)
+            if p_item is None:
+                deltas.append(
+                    {
+                        "delta_key": "newly_introduced",
+                        "subject_type": "work_item",
+                        "subject_key": key,
+                        "deterministic_explanation": (
+                            f"{key} appears in {current_proj['review']['label']} and was absent in "
+                            f"{prior_proj['review']['label']}."
+                        ),
+                    }
+                )
+                if c_item["status_category"] == "blocked":
+                    deltas.append(
+                        {
+                            "delta_key": "newly_blocked",
+                            "subject_type": "work_item",
+                            "subject_key": key,
+                            "deterministic_explanation": (
+                                f"{key} appeared in blocked state ({c_item['source_status']})."
+                            ),
+                        }
+                    )
+                continue
+
+            if p_item["status_category"] != "done" and c_item["status_category"] == "done":
+                deltas.append(
+                    {
+                        "delta_key": "became_completed",
+                        "subject_type": "work_item",
+                        "subject_key": key,
+                        "deterministic_explanation": (
+                            f"{key} moved from {p_item['source_status']} to {c_item['source_status']}."
+                        ),
+                    }
+                )
+            if p_item["status_category"] != "blocked" and c_item["status_category"] == "blocked":
+                deltas.append(
+                    {
+                        "delta_key": "newly_blocked",
+                        "subject_type": "work_item",
+                        "subject_key": key,
+                        "deterministic_explanation": (
+                            f"{key} moved from {p_item['source_status']} to {c_item['source_status']}."
+                        ),
+                    }
+                )
+            if p_item["status_category"] == "blocked" and c_item["status_category"] not in {
+                "blocked",
+                "unknown",
+            }:
+                deltas.append(
+                    {
+                        "delta_key": "newly_unblocked",
+                        "subject_type": "work_item",
+                        "subject_key": key,
+                        "deterministic_explanation": (
+                            f"{key} moved from {p_item['source_status']} to {c_item['source_status']}."
+                        ),
+                    }
+                )
+            if p_item.get("due_at") != c_item.get("due_at"):
+                deltas.append(
+                    {
+                        "delta_key": "due_date_changed",
+                        "subject_type": "work_item",
+                        "subject_key": key,
+                        "previous_values": {"due_at": p_item.get("due_at")},
+                        "current_values": {"due_at": c_item.get("due_at")},
+                        "deterministic_explanation": (
+                            f"{key} due_at changed from {p_item.get('due_at')} to {c_item.get('due_at')}."
+                        ),
+                    }
+                )
+            if prior_cutoff is not None and curr_cutoff is not None:
+                p_due_str = p_item.get("due_at")
+                c_due_str = c_item.get("due_at")
+                prior_overdue = False
+                if p_due_str and p_item.get("status_category") in incomplete_cats:
+                    try:
+                        prior_overdue = (
+                            parse_aware_datetime(p_due_str, "p.due_at") < prior_cutoff
+                        )
+                    except ValueError:
+                        prior_overdue = False
+                curr_overdue = False
+                if c_due_str and c_item.get("status_category") in incomplete_cats:
+                    try:
+                        curr_overdue = (
+                            parse_aware_datetime(c_due_str, "c.due_at") < curr_cutoff
+                        )
+                    except ValueError:
+                        curr_overdue = False
+                if not prior_overdue and curr_overdue:
+                    deltas.append(
+                        {
+                            "delta_key": "newly_overdue",
+                            "subject_type": "work_item",
+                            "subject_key": key,
+                            "previous_values": {
+                                "due_at": p_due_str,
+                                "was_overdue_at_prior_review_cutoff": False,
+                            },
+                            "current_values": {
+                                "due_at": c_due_str,
+                                "is_overdue_at_current_review_cutoff": True,
+                                "status": c_item.get("source_status"),
+                            },
+                            "deterministic_explanation": (
+                                f"{key} was not overdue at {prior_proj['review']['label']} and "
+                                f"was past due_at ({c_due_str}) at {current_proj['review']['label']}."
+                            ),
+                        }
+                    )
+
+        order = {
+            "became_completed": 0,
+            "newly_unblocked": 1,
+            "due_date_changed": 2,
+            "newly_overdue": 3,
+            "newly_introduced": 4,
+            "newly_blocked": 5,
+        }
+        deltas.sort(key=lambda d: (order.get(d["delta_key"], 99), d["subject_key"]))
+        return deltas
+
+    def investigate_delivery_question(
+        self,
+        organization_key: str,
+        project_key: str,
+        review_label: str,
+        entity_ids: list[str] | tuple[str, ...] | None = None,
+        status_categories: list[str] | tuple[str, ...] | None = None,
+        text_query: str | None = None,
+        include_unconfirmed_mentions: bool = True,
+    ) -> dict[str, Any]:
+        if entity_ids is not None:
+            if not isinstance(entity_ids, (list, tuple)) or not all(
+                isinstance(x, str) for x in entity_ids
+            ):
+                return _err(
+                    "INVALID_INPUT", "entity_ids must be a list of strings or null."
+                )
+        if status_categories is not None:
+            if not isinstance(status_categories, (list, tuple)) or not all(
+                isinstance(x, str) for x in status_categories
+            ):
+                return _err(
+                    "INVALID_INPUT",
+                    "status_categories must be a list of strings or null.",
+                )
+        if text_query is not None and not isinstance(text_query, str):
+            return _err("INVALID_INPUT", "text_query must be a string or null.")
+        if not isinstance(include_unconfirmed_mentions, bool):
+            return _err(
+                "INVALID_INPUT", "include_unconfirmed_mentions must be a boolean."
+            )
+
+        try:
+            snap = self._store.load_review_snapshot(
+                organization_key, project_key, review_label
+            )
+        except Exception as exc:
+            return self._map_store_error(exc)
+
+        proj = snap["projection"]
+        bundle_dict = snap.get("evidence_bundle") or {}
+
+        entity_filter = {e.strip() for e in (entity_ids or ()) if e.strip()}
+        status_filter = {s.strip() for s in (status_categories or ()) if s.strip()}
+        query_lower = text_query.strip().lower() if text_query and text_query.strip() else None
+
+        def _text_match(*fields_to_search: Any) -> bool:
+            if query_lower is None:
+                return True
+            haystack = " ".join(str(x) for x in fields_to_search if x is not None).lower()
+            return query_lower in haystack
+
+        work_items: list[dict[str, Any]] = []
+        for item in proj.get("work_items_index", []):
+            if entity_filter and item["key"] not in entity_filter:
+                continue
+            if status_filter and item["status_category"] not in status_filter:
+                continue
+            if not _text_match(item["key"], item["title"], item["source_status"], item["assignee"]):
+                continue
+            work_items.append(item)
+
+        work_items_status_by_key = {
+            row["key"]: row["status_category"] for row in proj.get("work_items_index", [])
+        }
+
+        matched_track_a: list[dict[str, Any]] = []
+        for f in proj.get("track_a_findings", []):
+            if entity_filter and f["subject_key"] not in entity_filter:
+                continue
+            cat = f.get("material_values", {}).get("status_category") or work_items_status_by_key.get(
+                f["subject_key"]
+            )
+            if status_filter and cat not in status_filter:
+                continue
+            if not _text_match(
+                f["subject_key"],
+                f["title"],
+                f["condition_summary"],
+                f["deterministic_explanation"],
+                " ".join(f["rule_keys"]),
+            ):
+                continue
+            matched_track_a.append(f)
+
+        def _filter_track_b_list(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            matched: list[dict[str, Any]] = []
+            for f in entries:
+                subj_id = f["subject_ref"]["entity_id"]
+                corr_ids = {c["entity_id"] for c in f.get("corroborating_refs", [])}
+                all_ids = {subj_id} | corr_ids
+                if entity_filter and not (all_ids & entity_filter):
+                    continue
+                if status_filter:
+                    item_cat = work_items_status_by_key.get(subj_id)
+                    if item_cat is not None and item_cat not in status_filter:
+                        continue
+                    if item_cat is None:
+                        continue
+                if not _text_match(
+                    f["rule_id"],
+                    subj_id,
+                    " ".join(sorted(corr_ids)),
+                    f["deterministic_explanation"],
+                    f.get("sufficiency", ""),
+                ):
+                    continue
+                matched.append(f)
+            return matched
+
+        matched_track_b = _filter_track_b_list(proj.get("track_b_findings", []))
+        matched_suppressed_track_b = _filter_track_b_list(
+            proj.get("limitations", {}).get("suppressed_track_b_evaluations", [])
+        )
+
+        explicit_and_structural: list[dict[str, Any]] = []
+        unconfirmed_mentions: list[dict[str, Any]] = []
+        excluded_mentions_count = 0
+
+        for rel in bundle_dict.get("relationships", []):
+            subj_id = rel["subject_ref"]["entity_id"]
+            obj_id = rel["object_ref"]["entity_id"]
+            if entity_filter and subj_id not in entity_filter and obj_id not in entity_filter:
+                continue
+            if not _text_match(subj_id, obj_id, rel["kind"], rel["basis"]):
+                continue
+            is_mention = rel.get("kind") == "mentions" or rel.get("basis") in {
+                "lexical_match",
+                "declared_mention",
+            }
+            if is_mention:
+                if include_unconfirmed_mentions:
+                    unconfirmed_mentions.append(rel)
+                else:
+                    excluded_mentions_count += 1
+            else:
+                explicit_and_structural.append(rel)
+
+        unresolved_refs: list[dict[str, Any]] = []
+        for unres in bundle_dict.get("unresolved_references", []):
+            src_id = unres["source_ref"]["entity_id"]
+            tgt_id = unres["target_identifier"]
+            if entity_filter and src_id not in entity_filter and tgt_id not in entity_filter:
+                continue
+            if not _text_match(src_id, tgt_id, unres["relationship_kind"], unres["reason"]):
+                continue
+            unresolved_refs.append(unres)
+
+        cov = proj["source_coverage"]
+        observed_channels = [
+            name
+            for name, status in (
+                ("jira", cov["jira_status"]),
+                ("github", cov["github_status"]),
+            )
+            if status == "OBSERVED"
+        ]
+        non_observed_channels = {
+            name: status
+            for name, status in (
+                ("jira", cov["jira_status"]),
+                ("github", cov["github_status"]),
+            )
+            if status != "OBSERVED"
+        }
+
+        return _ok(
+            {
+                "review_label": review_label,
+                "filters_applied": {
+                    "entity_ids": sorted(entity_filter),
+                    "status_categories": sorted(status_filter),
+                    "text_query": query_lower,
+                    "include_unconfirmed_mentions": include_unconfirmed_mentions,
+                },
+                "work_items": work_items,
+                "track_a_findings": matched_track_a,
+                "track_b_findings": matched_track_b,
+                "suppressed_track_b_evaluations": matched_suppressed_track_b,
+                "cross_system_relationships": {
+                    "explicit_and_structural_links": explicit_and_structural,
+                    "unconfirmed_mentions": unconfirmed_mentions,
+                    "unconfirmed_mentions_excluded_count": excluded_mentions_count,
+                },
+                "unresolved_references": unresolved_refs,
+                "evidence_boundaries": {
+                    "jira_status": cov["jira_status"],
+                    "github_status": cov["github_status"],
+                    "source_cutoff_at": cov.get("source_cutoff_at"),
+                    "observed_channels": observed_channels,
+                    "non_observed_channels": non_observed_channels,
+                    "out_of_band_note": cov["out_of_band_note"],
+                    "reasoning_guardrails": (
+                        "Abstain from claims depending on non-OBSERVED channels "
+                        "(unavailable != empty). Never infer ticket completion or "
+                        "causality from unconfirmed lexical mentions alone."
+                    ),
+                },
+            }
+        )
+
+    def record_review_decision(
+        self,
+        organization_key: str,
+        project_key: str,
+        review_label: str,
+        decision_statement: str,
+        recorded_by: str,
+        confirmed_by_human: bool,
+        idempotency_key: str,
+        linked_entity_ids: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        if confirmed_by_human is not True:
+            return _err(
+                "CONFIRMATION_REQUIRED",
+                "Human confirmation (confirmed_by_human=True) is required before recording a review decision.",
+            )
+        if linked_entity_ids is not None:
+            if not isinstance(linked_entity_ids, (list, tuple)) or not all(
+                isinstance(x, str) for x in linked_entity_ids
+            ):
+                return _err(
+                    "INVALID_INPUT",
+                    "linked_entity_ids must be a list of strings or null.",
+                )
+        try:
+            record = self._store.record_decision(
+                organization_key=organization_key,
+                project_key=project_key,
+                review_label=review_label,
+                decision_statement=decision_statement,
+                recorded_by=recorded_by,
+                idempotency_key=idempotency_key,
+                linked_entity_ids=linked_entity_ids,
+            )
+        except Exception as exc:
+            return self._map_store_error(exc)
+        return _ok(record.to_dict())
+
+    def create_commitment(
+        self,
+        organization_key: str,
+        project_key: str,
+        origin_review_label: str,
+        summary: str,
+        owner: str,
+        due_at: str | datetime,
+        recorded_by: str,
+        confirmed_by_human: bool,
+        idempotency_key: str,
+        origin_decision_id: str | None = None,
+        verification_criteria: str | None = None,
+    ) -> dict[str, Any]:
+        if confirmed_by_human is not True:
+            return _err(
+                "CONFIRMATION_REQUIRED",
+                "Human confirmation (confirmed_by_human=True) is required before creating a commitment.",
+            )
+        try:
+            record = self._store.create_commitment(
+                organization_key=organization_key,
+                project_key=project_key,
+                origin_review_label=origin_review_label,
+                summary=summary,
+                owner=owner,
+                due_at=due_at,
+                recorded_by=recorded_by,
+                idempotency_key=idempotency_key,
+                origin_decision_id=origin_decision_id,
+                verification_criteria=verification_criteria,
+            )
+        except Exception as exc:
+            return self._map_store_error(exc)
+        return _ok(record.to_dict())
