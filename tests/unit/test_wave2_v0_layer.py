@@ -2021,6 +2021,20 @@ class TestWave2AdversarialHardening:
         ]
         assert summary_res["data"]["pull_requests_truncated"] is False
         assert isinstance(summary_res["data"]["unresolved_reference_summary"], list)
+        assert summary_res["data"]["work_item_digest"] == [
+            {
+                "key": "APP-1",
+                "priority": "Critical",
+                "status": "Active",
+                "due_at": "2026-02-12T10:00:00Z",
+            }
+        ]
+        assert summary_res["data"]["work_item_digest_total"] == 1
+        assert summary_res["data"]["work_item_digest_truncated"] is False
+        assert isinstance(summary_res["data"]["suppressed_track_b_summaries"], list)
+        sf = summary_res["data"]["supporting_facts"]
+        assert "missing_due_date_count" in sf
+        assert not any(k.endswith("_keys") for k in sf)
 
         # Same-tenant review-label discovery on NOT_FOUND (never leaks other tenants)
         other_store_proj = build_v0_review_projection(

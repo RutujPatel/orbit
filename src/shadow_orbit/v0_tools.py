@@ -411,6 +411,31 @@ class OrbitV0Toolkit:
             "by_priority_band": {k: by_priority_band[k] for k in sorted(by_priority_band)},
         }
 
+        suppressed_evals = list(limitations.get("suppressed_track_b_evaluations", []))
+        suppressed_track_b_summaries: list[dict[str, Any]] = []
+        covered_pairs: set[tuple[str, str]] = set()
+        for f in suppressed_evals[:20]:
+            subj_id = str((f.get("subject_ref") or {}).get("entity_id") or "")
+            corr_ids = [
+                str(c.get("entity_id"))
+                for c in f.get("corroborating_refs", [])
+                if c.get("entity_id")
+            ]
+            for cid in corr_ids:
+                covered_pairs.add((subj_id, cid))
+                covered_pairs.add((cid, subj_id))
+            summary_text = str(f.get("deterministic_explanation") or "")
+            suppressed_track_b_summaries.append(
+                {
+                    "finding_id": f.get("finding_id"),
+                    "rule_id": f.get("rule_id"),
+                    "subject": subj_id,
+                    "corroborating": corr_ids,
+                    "sufficiency": f.get("sufficiency"),
+                    "summary": summary_text,
+                }
+            )
+
         bundle_dict = snap.get("evidence_bundle")
         code_entity_counts: dict[str, int] | None = None
         unresolved_reference_summary: list[dict[str, Any]] = []
@@ -471,11 +496,19 @@ class OrbitV0Toolkit:
             pull_request_summaries = raw_pr_rows[:20]
 
             seen_unres: set[tuple[str, str, str, str]] = set()
+            base_commit_sources: list[str] = []
             for unres in bundle_dict.get("unresolved_references", []):
                 src_id = str((unres.get("source_ref") or {}).get("entity_id") or "")
                 tgt_id = str(unres.get("target_identifier") or "")
                 r_kind = str(unres.get("relationship_kind") or "")
                 reason = str(unres.get("reason") or "")
+                if (src_id, tgt_id) in covered_pairs:
+                    continue
+                if r_kind == "has_base_commit":
+                    short_src = src_id.rsplit("/", 1)[-1] if "/" in src_id else src_id
+                    if short_src not in base_commit_sources:
+                        base_commit_sources.append(short_src)
+                    continue
                 dedup_key = (src_id, tgt_id, r_kind, reason)
                 if dedup_key in seen_unres:
                     continue
@@ -491,18 +524,52 @@ class OrbitV0Toolkit:
             unresolved_reference_summary.sort(
                 key=lambda u: (u["source_id"], u["target_identifier"], u["relationship_kind"])
             )
+            if base_commit_sources:
+                base_commit_sources.sort(key=lambda s: (int(s) if s.isdigit() else 0, s))
+                unresolved_reference_summary.append(
+                    {
+                        "relationship_kind": "has_base_commit",
+                        "count": len(base_commit_sources),
+                        "sources": base_commit_sources,
+                        "reason": "Base commit not observed in snapshot.",
+                    }
+                )
             unresolved_reference_summary = unresolved_reference_summary[:20]
+
+        all_work_items = list(proj.get("work_items_index", []))
+        work_item_digest_total = len(all_work_items)
+        work_item_digest_truncated = work_item_digest_total > 25
+        work_item_digest = [
+            {
+                "key": row.get("key"),
+                "priority": row.get("source_priority"),
+                "status": row.get("source_status"),
+                "due_at": row.get("due_at"),
+            }
+            for row in all_work_items[:25]
+        ]
+
+        raw_supporting_facts = proj.get("supporting_facts") or {}
+        compact_supporting_facts = {
+            k: v
+            for k, v in raw_supporting_facts.items()
+            if not (isinstance(v, list) and k.endswith("_keys"))
+        }
 
         return _ok(
             {
                 "review": proj["review"],
                 "source_coverage": proj["source_coverage"],
-                "supporting_facts": proj["supporting_facts"],
+                "supporting_facts": compact_supporting_facts,
                 "work_item_breakdowns": work_item_breakdowns,
+                "work_item_digest": work_item_digest,
+                "work_item_digest_total": work_item_digest_total,
+                "work_item_digest_truncated": work_item_digest_truncated,
                 "code_entity_counts": code_entity_counts,
                 "pull_request_summaries": pull_request_summaries,
                 "pull_requests_truncated": pull_requests_truncated,
                 "unresolved_reference_summary": unresolved_reference_summary,
+                "suppressed_track_b_summaries": suppressed_track_b_summaries,
                 "finding_summaries": finding_summaries,
                 "commitment_counts": {
                     "total_count": commitments.get("total_count", 0),
