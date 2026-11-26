@@ -303,15 +303,38 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+_VALID_CODE_ENTITY_KINDS: frozenset[str] = frozenset(
+    {"github_pull_request", "github_commit", "github_branch", "code_change"}
+)
+
+
 class OrbitV0Toolkit:
     """Governed 6-tool V0 assistant interface backed by LocalOrbitStore."""
 
     def __init__(self, store: LocalOrbitStore) -> None:
         self._store = store
 
-    def _map_store_error(self, exc: Exception) -> dict[str, Any]:
+    def _map_store_error(
+        self,
+        exc: Exception,
+        *,
+        organization_key: str | None = None,
+        project_key: str | None = None,
+    ) -> dict[str, Any]:
         if isinstance(exc, SnapshotNotFoundError):
-            return _err("NOT_FOUND", str(exc))
+            msg = str(exc)
+            if organization_key and project_key:
+                try:
+                    labels = self._store.list_review_labels(
+                        organization_key, project_key
+                    )
+                except Exception:
+                    labels = []
+                msg = (
+                    f"{msg} Available review labels for "
+                    f"{organization_key}/{project_key}: {labels}."
+                )
+            return _err("NOT_FOUND", msg)
         if isinstance(exc, (IdempotencyConflictError, ImmutableHistoryViolationError)):
             return _err("CONFLICT", str(exc))
         if isinstance(exc, (TenantIsolationError, OrbitStoreError, ValueError, TypeError)):
@@ -329,7 +352,9 @@ class OrbitV0Toolkit:
                 organization_key, project_key, review_label
             )
         except Exception as exc:
-            return self._map_store_error(exc)
+            return self._map_store_error(
+                exc, organization_key=organization_key, project_key=project_key
+            )
 
         proj = snap["projection"]
         finding_summaries: list[dict[str, Any]] = []
@@ -388,6 +413,9 @@ class OrbitV0Toolkit:
 
         bundle_dict = snap.get("evidence_bundle")
         code_entity_counts: dict[str, int] | None = None
+        unresolved_reference_summary: list[dict[str, Any]] = []
+        pull_request_summaries: list[dict[str, Any]] = []
+        pull_requests_truncated = False
         if isinstance(bundle_dict, dict):
             pr_total = 0
             pr_open = 0
@@ -395,6 +423,7 @@ class OrbitV0Toolkit:
             pr_closed_unmerged = 0
             commits_total = 0
             branches_total = 0
+            raw_pr_rows: list[dict[str, Any]] = []
             for obs in bundle_dict.get("observations", []):
                 ref = obs.get("entity_ref") or {}
                 kind = ref.get("entity_kind")
@@ -410,6 +439,17 @@ class OrbitV0Toolkit:
                         pr_merged += 1
                     elif pr_state == "closed":
                         pr_closed_unmerged += 1
+                    raw_pr_rows.append(
+                        {
+                            "number": state.get("number")
+                            if state.get("number") is not None
+                            else state.get("identifier"),
+                            "state": state.get("state"),
+                            "source_branch": state.get("source_branch"),
+                            "target_branch": state.get("target_branch"),
+                            "title": state.get("title"),
+                        }
+                    )
                 elif kind == "github_commit" or (
                     kind == "code_change" and state.get("change_type") == "commit"
                 ):
@@ -424,6 +464,34 @@ class OrbitV0Toolkit:
                 "commits_total": commits_total,
                 "branches_total": branches_total,
             }
+            raw_pr_rows.sort(
+                key=lambda r: (int(r["number"]) if str(r.get("number", "")).isdigit() else 0, str(r.get("number", "")))
+            )
+            pull_requests_truncated = len(raw_pr_rows) > 20
+            pull_request_summaries = raw_pr_rows[:20]
+
+            seen_unres: set[tuple[str, str, str, str]] = set()
+            for unres in bundle_dict.get("unresolved_references", []):
+                src_id = str((unres.get("source_ref") or {}).get("entity_id") or "")
+                tgt_id = str(unres.get("target_identifier") or "")
+                r_kind = str(unres.get("relationship_kind") or "")
+                reason = str(unres.get("reason") or "")
+                dedup_key = (src_id, tgt_id, r_kind, reason)
+                if dedup_key in seen_unres:
+                    continue
+                seen_unres.add(dedup_key)
+                unresolved_reference_summary.append(
+                    {
+                        "source_id": src_id,
+                        "target_identifier": tgt_id,
+                        "relationship_kind": r_kind,
+                        "reason": reason,
+                    }
+                )
+            unresolved_reference_summary.sort(
+                key=lambda u: (u["source_id"], u["target_identifier"], u["relationship_kind"])
+            )
+            unresolved_reference_summary = unresolved_reference_summary[:20]
 
         return _ok(
             {
@@ -432,6 +500,9 @@ class OrbitV0Toolkit:
                 "supporting_facts": proj["supporting_facts"],
                 "work_item_breakdowns": work_item_breakdowns,
                 "code_entity_counts": code_entity_counts,
+                "pull_request_summaries": pull_request_summaries,
+                "pull_requests_truncated": pull_requests_truncated,
+                "unresolved_reference_summary": unresolved_reference_summary,
                 "finding_summaries": finding_summaries,
                 "commitment_counts": {
                     "total_count": commitments.get("total_count", 0),
@@ -476,7 +547,9 @@ class OrbitV0Toolkit:
                 organization_key, project_key, review_label
             )
         except Exception as exc:
-            return self._map_store_error(exc)
+            return self._map_store_error(
+                exc, organization_key=organization_key, project_key=project_key
+            )
 
         proj = snap["projection"]
         fixtures_by_id = snap.get("fixtures_by_id") or {}
@@ -600,7 +673,9 @@ class OrbitV0Toolkit:
                 organization_key, project_key, current_review_label
             )
         except Exception as exc:
-            return self._map_store_error(exc)
+            return self._map_store_error(
+                exc, organization_key=organization_key, project_key=project_key
+            )
 
         prior_proj = prior_snap["projection"]
         current_proj = current_snap["projection"]
@@ -931,6 +1006,17 @@ class OrbitV0Toolkit:
                     "INVALID_INPUT",
                     "code_entity_kinds must be a list of strings or null.",
                 )
+            cleaned_kinds = [k.strip() for k in code_entity_kinds if k.strip()]
+            invalid_kinds = sorted(set(cleaned_kinds) - _VALID_CODE_ENTITY_KINDS)
+            if invalid_kinds:
+                return _err(
+                    "INVALID_INPUT",
+                    (
+                        f"Unsupported code_entity_kinds: {invalid_kinds}. "
+                        f"Valid values: {sorted(_VALID_CODE_ENTITY_KINDS)}. "
+                        "Jira issues are returned automatically in work_items."
+                    ),
+                )
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 100:
             return _err(
                 "INVALID_INPUT", "limit must be an integer between 1 and 100."
@@ -953,7 +1039,9 @@ class OrbitV0Toolkit:
                 organization_key, project_key, review_label
             )
         except Exception as exc:
-            return self._map_store_error(exc)
+            return self._map_store_error(
+                exc, organization_key=organization_key, project_key=project_key
+            )
 
         proj = snap["projection"]
         bundle_dict = snap.get("evidence_bundle") or {}
@@ -1244,7 +1332,10 @@ class OrbitV0Toolkit:
         def _compact_work_item(item: dict[str, Any]) -> dict[str, Any]:
             if include_provenance:
                 return item
-            return {k: item.get(k) for k in compact_work_item_keys}
+            row = {k: item.get(k) for k in compact_work_item_keys}
+            if item.get("assignee") is not None:
+                row["assignee"] = item["assignee"]
+            return row
 
         compact_work_items_all = [_compact_work_item(w) for w in work_items]
         compact_track_a_all = [_compact_entry(f, finding_drop_keys) for f in matched_track_a]
