@@ -2010,6 +2010,60 @@ class TestWave2AdversarialHardening:
             "commits_total": 1,
             "branches_total": 2,
         }
+        assert summary_res["data"]["pull_request_summaries"] == [
+            {
+                "number": 42,
+                "state": "merged",
+                "source_branch": "feature/app-1",
+                "target_branch": "develop",
+                "title": "Promotion to staging",
+            }
+        ]
+        assert summary_res["data"]["pull_requests_truncated"] is False
+        assert isinstance(summary_res["data"]["unresolved_reference_summary"], list)
+
+        # Same-tenant review-label discovery on NOT_FOUND (never leaks other tenants)
+        other_store_proj = build_v0_review_projection(
+            validated_jira=val_j,
+            normalized_jira=norm_j,
+            source_coverage=SourceCoverage("OBSERVED", "NOT_REQUESTED"),
+        )
+        other_doc = _make_jira_doc(
+            org_key="other-tenant",
+            team_key="t",
+            project_key="APP",
+            label="2026-W99-SECRET",
+            starts_at="2026-02-02T09:00:00Z",
+            ends_at_exclusive="2026-02-09T00:00:00Z",
+            review_cutoff_at="2026-02-09T09:00:00Z",
+            source_cutoff_at="2026-02-09T09:00:00Z",
+            work_items=[
+                _make_item("APP-99", status="Active", created_at="2026-02-01T10:00:00Z"),
+            ],
+        )
+        other_val = validate_fixture(other_doc)
+        other_proj = build_v0_review_projection(
+            validated_jira=other_val,
+            normalized_jira=normalize_fixture(other_val),
+            source_coverage=SourceCoverage("OBSERVED", "NOT_REQUESTED"),
+        )
+        store.save_review_snapshot("other-tenant", "APP", "2026-W99-SECRET", other_proj)
+
+        nf_res = toolkit.get_review_summary("acme", "APP", "T2")
+        assert nf_res["ok"] is False
+        assert nf_res["error"]["code"] == "NOT_FOUND"
+        assert "2026-W06" in nf_res["error"]["message"]
+        assert "2026-W99-SECRET" not in nf_res["error"]["message"]
+
+        # Invalid code_entity_kinds (e.g. "jira_issue") rejected cleanly with hint
+        bad_kind_res = toolkit.investigate_delivery_question(
+            "acme", "APP", "2026-W06", code_entity_kinds=["jira_issue"]
+        )
+        assert bad_kind_res["ok"] is False
+        assert bad_kind_res["error"]["code"] == "INVALID_INPUT"
+        assert "jira_issue" in bad_kind_res["error"]["message"]
+        assert "github_pull_request" in bad_kind_res["error"]["message"]
+        assert "work_items" in bad_kind_res["error"]["message"]
 
         # Explicit code_entity_kinds and text_query surface commits cleanly
         commits_by_kind = toolkit.investigate_delivery_question(
