@@ -219,6 +219,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                 },
                 "text_query": {"type": ["string", "null"]},
+                "code_entity_kinds": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"},
+                },
+                "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
                 "include_unconfirmed_mentions": {"type": "boolean", "default": True},
                 "include_structural_links": {"type": "boolean", "default": False},
                 "include_provenance": {"type": "boolean", "default": False},
@@ -358,11 +363,75 @@ class OrbitV0Toolkit:
         commitments = proj.get("commitments", {})
         limitations = proj.get("limitations", {})
 
+        by_status: dict[str, int] = {}
+        by_status_category: dict[str, int] = {}
+        by_priority: dict[str, int] = {}
+        by_priority_band: dict[str, int] = {}
+        for row in proj.get("work_items_index", []):
+            st = str(row.get("source_status") or "unknown")
+            sc = str(row.get("status_category") or "unknown")
+            pr = str(row.get("source_priority") or "unknown")
+            pb = str(row.get("priority_band") or "unknown")
+            by_status[st] = by_status.get(st, 0) + 1
+            by_status_category[sc] = by_status_category.get(sc, 0) + 1
+            by_priority[pr] = by_priority.get(pr, 0) + 1
+            by_priority_band[pb] = by_priority_band.get(pb, 0) + 1
+
+        work_item_breakdowns = {
+            "by_status": {k: by_status[k] for k in sorted(by_status)},
+            "by_status_category": {
+                k: by_status_category[k] for k in sorted(by_status_category)
+            },
+            "by_priority": {k: by_priority[k] for k in sorted(by_priority)},
+            "by_priority_band": {k: by_priority_band[k] for k in sorted(by_priority_band)},
+        }
+
+        bundle_dict = snap.get("evidence_bundle")
+        code_entity_counts: dict[str, int] | None = None
+        if isinstance(bundle_dict, dict):
+            pr_total = 0
+            pr_open = 0
+            pr_merged = 0
+            pr_closed_unmerged = 0
+            commits_total = 0
+            branches_total = 0
+            for obs in bundle_dict.get("observations", []):
+                ref = obs.get("entity_ref") or {}
+                kind = ref.get("entity_kind")
+                state = obs.get("observed_state") or {}
+                if kind == "github_pull_request" or (
+                    kind == "code_change" and state.get("change_type", "pull_request") == "pull_request"
+                ):
+                    pr_total += 1
+                    pr_state = str(state.get("state") or "").lower()
+                    if pr_state == "open":
+                        pr_open += 1
+                    elif pr_state == "merged":
+                        pr_merged += 1
+                    elif pr_state == "closed":
+                        pr_closed_unmerged += 1
+                elif kind == "github_commit" or (
+                    kind == "code_change" and state.get("change_type") == "commit"
+                ):
+                    commits_total += 1
+                elif kind == "github_branch":
+                    branches_total += 1
+            code_entity_counts = {
+                "pull_requests_total": pr_total,
+                "pull_requests_open": pr_open,
+                "pull_requests_merged": pr_merged,
+                "pull_requests_closed_unmerged": pr_closed_unmerged,
+                "commits_total": commits_total,
+                "branches_total": branches_total,
+            }
+
         return _ok(
             {
                 "review": proj["review"],
                 "source_coverage": proj["source_coverage"],
                 "supporting_facts": proj["supporting_facts"],
+                "work_item_breakdowns": work_item_breakdowns,
+                "code_entity_counts": code_entity_counts,
                 "finding_summaries": finding_summaries,
                 "commitment_counts": {
                     "total_count": commitments.get("total_count", 0),
@@ -831,6 +900,8 @@ class OrbitV0Toolkit:
         entity_ids: list[str] | tuple[str, ...] | None = None,
         status_categories: list[str] | tuple[str, ...] | None = None,
         text_query: str | None = None,
+        code_entity_kinds: list[str] | tuple[str, ...] | None = None,
+        limit: int = 20,
         include_unconfirmed_mentions: bool = True,
         include_structural_links: bool = False,
         include_provenance: bool = False,
@@ -852,6 +923,18 @@ class OrbitV0Toolkit:
                 )
         if text_query is not None and not isinstance(text_query, str):
             return _err("INVALID_INPUT", "text_query must be a string or null.")
+        if code_entity_kinds is not None:
+            if not isinstance(code_entity_kinds, (list, tuple)) or not all(
+                isinstance(x, str) for x in code_entity_kinds
+            ):
+                return _err(
+                    "INVALID_INPUT",
+                    "code_entity_kinds must be a list of strings or null.",
+                )
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 100:
+            return _err(
+                "INVALID_INPUT", "limit must be an integer between 1 and 100."
+            )
         if not isinstance(include_unconfirmed_mentions, bool):
             return _err(
                 "INVALID_INPUT", "include_unconfirmed_mentions must be a boolean."
@@ -977,17 +1060,29 @@ class OrbitV0Toolkit:
             else:
                 explicit_and_structural.append(rel)
 
-        code_entities: list[dict[str, Any]] = []
-        code_entity_kinds = {
+        all_code_entity_kinds = {
             "github_pull_request",
             "github_commit",
             "github_branch",
             "code_change",
         }
+        if code_entity_kinds is not None:
+            allowed_code_kinds = {k.strip() for k in code_entity_kinds if k.strip()}
+        elif not entity_filter and query_lower is None:
+            # Progressive retrieval: omit granular commits/branches from unfiltered scans
+            allowed_code_kinds = {"github_pull_request", "code_change"}
+        else:
+            allowed_code_kinds = set(all_code_entity_kinds)
+
+        code_entities: list[dict[str, Any]] = []
+        code_entities_omitted_by_kind_filter_count = 0
         for obs in bundle_dict.get("observations", []):
             ref = obs.get("entity_ref") or {}
             kind = ref.get("entity_kind")
-            if kind not in code_entity_kinds:
+            if kind not in all_code_entity_kinds:
+                continue
+            if kind not in allowed_code_kinds:
+                code_entities_omitted_by_kind_filter_count += 1
                 continue
             entity_id = str(ref.get("entity_id") or "")
             src_inst = ref.get("source_instance") or {}
@@ -1063,8 +1158,11 @@ class OrbitV0Toolkit:
         unresolved_refs: list[dict[str, Any]] = []
         for unres in bundle_dict.get("unresolved_references", []):
             src_id = unres["source_ref"]["entity_id"]
+            tgt_kind = unres.get("target_entity_kind")
             tgt_id = unres["target_identifier"]
             if entity_filter and src_id not in entity_filter and tgt_id not in entity_filter:
+                continue
+            if not entity_filter and query_lower is None and tgt_kind in all_code_entity_kinds and tgt_kind not in allowed_code_kinds:
                 continue
             if not _text_match(src_id, tgt_id, unres["relationship_kind"], unres["reason"]):
                 continue
@@ -1089,14 +1187,90 @@ class OrbitV0Toolkit:
         }
 
         finding_drop_keys = frozenset(
-            {"provenance_refs", "observed_facts", "material_values", "quality_issues"}
+            {
+                "provenance_refs",
+                "observed_facts",
+                "material_values",
+                "quality_issues",
+                "rule_version",
+                "disposition",
+            }
         )
-        rel_drop_keys = frozenset({"provenance_refs", "quality_issues"})
+        rel_drop_keys = frozenset(
+            {
+                "provenance_refs",
+                "quality_issues",
+                "subject_observation_id",
+                "object_observation_id",
+                "source_observation_id",
+            }
+        )
+        compact_work_item_keys = (
+            "key",
+            "title",
+            "source_status",
+            "status_category",
+            "source_priority",
+            "priority_band",
+            "due_at",
+            "updated_at",
+            "resolved_at",
+            "history_complete",
+        )
+
+        def _compact_ref(ref: Any) -> Any:
+            if not isinstance(ref, dict):
+                return ref
+            return {
+                "entity_kind": ref.get("entity_kind"),
+                "entity_id": ref.get("entity_id"),
+            }
 
         def _compact_entry(entry: dict[str, Any], drop_keys: frozenset[str]) -> dict[str, Any]:
             if include_provenance:
                 return entry
-            return {k: v for k, v in entry.items() if k not in drop_keys}
+            out: dict[str, Any] = {}
+            for k, v in entry.items():
+                if k in drop_keys:
+                    continue
+                if k in {"subject_ref", "object_ref", "source_ref"}:
+                    out[k] = _compact_ref(v)
+                elif k == "corroborating_refs" and isinstance(v, list):
+                    out[k] = [_compact_ref(c) for c in v]
+                else:
+                    out[k] = v
+            return out
+
+        def _compact_work_item(item: dict[str, Any]) -> dict[str, Any]:
+            if include_provenance:
+                return item
+            return {k: item.get(k) for k in compact_work_item_keys}
+
+        compact_work_items_all = [_compact_work_item(w) for w in work_items]
+        compact_track_a_all = [_compact_entry(f, finding_drop_keys) for f in matched_track_a]
+        compact_track_b_all = [_compact_entry(f, finding_drop_keys) for f in matched_track_b]
+        compact_sup_b_all = [
+            _compact_entry(f, finding_drop_keys) for f in matched_suppressed_track_b
+        ]
+        compact_unresolved_all = [_compact_entry(u, rel_drop_keys) for u in unresolved_refs]
+
+        totals = {
+            "work_items": len(compact_work_items_all),
+            "code_entities": len(code_entities),
+            "unresolved_references": len(compact_unresolved_all),
+            "suppressed_track_b_evaluations": len(compact_sup_b_all),
+        }
+        truncated = any(
+            len(seq) > limit
+            for seq in (
+                compact_work_items_all,
+                code_entities,
+                compact_unresolved_all,
+                compact_track_a_all,
+                compact_track_b_all,
+                compact_sup_b_all,
+            )
+        )
 
         return _ok(
             {
@@ -1105,22 +1279,23 @@ class OrbitV0Toolkit:
                     "entity_ids": sorted(entity_filter),
                     "status_categories": sorted(status_filter),
                     "text_query": query_lower,
+                    "code_entity_kinds": sorted(allowed_code_kinds),
+                    "limit": limit,
                     "include_unconfirmed_mentions": include_unconfirmed_mentions,
                     "include_structural_links": include_structural_links,
                     "include_provenance": include_provenance,
                 },
-                "work_items": work_items,
-                "code_entities": code_entities,
-                "track_a_findings": [
-                    _compact_entry(f, finding_drop_keys) for f in matched_track_a
-                ],
-                "track_b_findings": [
-                    _compact_entry(f, finding_drop_keys) for f in matched_track_b
-                ],
-                "suppressed_track_b_evaluations": [
-                    _compact_entry(f, finding_drop_keys)
-                    for f in matched_suppressed_track_b
-                ],
+                "work_items": compact_work_items_all[:limit],
+                "code_entities": code_entities[:limit],
+                "code_entities_omitted_by_kind_filter_count": code_entities_omitted_by_kind_filter_count,
+                "pagination": {
+                    "limit": limit,
+                    "totals": totals,
+                    "truncated": truncated,
+                },
+                "track_a_findings": compact_track_a_all[:limit],
+                "track_b_findings": compact_track_b_all[:limit],
+                "suppressed_track_b_evaluations": compact_sup_b_all[:limit],
                 "cross_system_relationships": {
                     "explicit_and_structural_links": [
                         _compact_entry(r, rel_drop_keys) for r in explicit_and_structural
@@ -1131,9 +1306,7 @@ class OrbitV0Toolkit:
                     ],
                     "unconfirmed_mentions_excluded_count": excluded_mentions_count,
                 },
-                "unresolved_references": [
-                    _compact_entry(u, rel_drop_keys) for u in unresolved_refs
-                ],
+                "unresolved_references": compact_unresolved_all[:limit],
                 "evidence_boundaries": {
                     "jira_status": cov["jira_status"],
                     "github_status": cov["github_status"],

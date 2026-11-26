@@ -1975,19 +1975,52 @@ class TestWave2AdversarialHardening:
         )
         toolkit = OrbitV0Toolkit(store)
 
-        # Default mode: returns compact code_entities (PR, commit, branches) & omits structural links
+        # Default mode: omits commits/branches on unfiltered broad scan & omits structural links
         res_compact = toolkit.investigate_delivery_question("acme", "APP", "2026-W06")
         assert res_compact["ok"] is True
         data_compact = res_compact["data"]
         assert data_compact["filters_applied"]["include_structural_links"] is False
+        assert data_compact["filters_applied"]["limit"] == 20
         assert data_compact["cross_system_relationships"]["explicit_and_structural_links"] == []
         assert data_compact["cross_system_relationships"]["structural_links_omitted_count"] >= 3
+        assert data_compact["code_entities_omitted_by_kind_filter_count"] >= 3
+        assert data_compact["pagination"]["limit"] == 20
+        assert data_compact["pagination"]["truncated"] is False
 
         kinds = {c["entity_kind"] for c in data_compact["code_entities"]}
-        assert kinds == {"github_pull_request", "github_commit", "github_branch"}
+        assert kinds == {"github_pull_request"}
         for ce in data_compact["code_entities"]:
             assert "source_instance" not in ce
             assert "provenance_refs" not in ce
+
+        # Summary includes deterministic breakdowns and code entity counts
+        summary_res = toolkit.get_review_summary("acme", "APP", "2026-W06")
+        assert summary_res["ok"] is True
+        assert summary_res["data"]["work_item_breakdowns"] == {
+            "by_status": {"Active": 1},
+            "by_status_category": {"in_progress": 1},
+            "by_priority": {"Critical": 1},
+            "by_priority_band": {"high": 1},
+        }
+        assert summary_res["data"]["code_entity_counts"] == {
+            "pull_requests_total": 1,
+            "pull_requests_open": 0,
+            "pull_requests_merged": 1,
+            "pull_requests_closed_unmerged": 0,
+            "commits_total": 1,
+            "branches_total": 2,
+        }
+
+        # Explicit code_entity_kinds and text_query surface commits cleanly
+        commits_by_kind = toolkit.investigate_delivery_question(
+            "acme", "APP", "2026-W06", code_entity_kinds=["github_commit"]
+        )
+        assert [c["sha"] for c in commits_by_kind["data"]["code_entities"]] == ["abc123def456"]
+
+        commit_by_text = toolkit.investigate_delivery_question(
+            "acme", "APP", "2026-W06", text_query="Implement APP-1"
+        )
+        assert [c["sha"] for c in commit_by_text["data"]["code_entities"]] == ["abc123def456"]
 
         # Filter code_entities by bare PR number, SHA, or branch name
         pr_only = toolkit.investigate_delivery_question(
@@ -2005,6 +2038,26 @@ class TestWave2AdversarialHardening:
             "acme", "APP", "2026-W06", entity_ids=["feature/app-1"]
         )
         assert [c["name"] for c in branch_only["data"]["code_entities"]] == ["feature/app-1"]
+
+        # Pagination limit enforcement & invalid limit validation
+        all_kinds = toolkit.investigate_delivery_question(
+            "acme",
+            "APP",
+            "2026-W06",
+            code_entity_kinds=["github_pull_request", "github_commit", "github_branch"],
+            limit=1,
+        )
+        assert len(all_kinds["data"]["code_entities"]) == 1
+        assert all_kinds["data"]["pagination"]["limit"] == 1
+        assert all_kinds["data"]["pagination"]["totals"]["code_entities"] == 4
+        assert all_kinds["data"]["pagination"]["truncated"] is True
+
+        for bad_limit in (0, -1, 101, True):
+            bad_lim_res = toolkit.investigate_delivery_question(
+                "acme", "APP", "2026-W06", limit=bad_limit  # type: ignore[arg-type]
+            )
+            assert bad_lim_res["ok"] is False
+            assert bad_lim_res["error"]["code"] == "INVALID_INPUT"
 
         # Default mode omits heavy provenance_refs/observed_facts (progressive retrieval);
         # opt-in include_structural_links=True & include_provenance=True return full details
