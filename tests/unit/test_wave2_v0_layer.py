@@ -2159,3 +2159,169 @@ class TestWave2AdversarialHardening:
         )
         assert bad_prov["ok"] is False
         assert bad_prov["error"]["code"] == "INVALID_INPUT"
+
+    def test_pr_review_state_counts_and_github_review_kind(self, tmp_path: Path) -> None:
+        """PR summaries/entities surface deterministic review_state_counts; github_review kind queries cleanly."""
+        jira_doc = _make_jira_doc(
+            org_key="acme",
+            project_key="REV",
+            label="2026-W07",
+            work_items=[
+                _make_item("REV-1", status="In Progress", created_at="2026-02-01T10:00:00Z"),
+            ],
+        )
+        gh_doc = {
+            "contract_version": "shadow-github-fixture-v1",
+            "fixture_id": "gh-acme-rev-w07",
+            "source_instance": {"source_kind": "github", "instance_id": "github-prod"},
+            "observation_context": {
+                "observation_id": "obs-gh-rev",
+                "source_cutoff_at": "2026-02-09T09:00:00Z",
+            },
+            "repositories": [
+                {
+                    "repo_id": "acme/rev",
+                    "owner": "acme",
+                    "name": "rev",
+                    "default_branch": "main",
+                    "branches": [{"name": "main"}, {"name": "feat/rev-1"}, {"name": "feat/rev-2"}],
+                    "commits": [],
+                    "pull_requests": [
+                        {
+                            "number": 101,
+                            "title": "REV-1 observed reviews",
+                            "state": "open",
+                            "author_login": "dev-a",
+                            "source_branch": "feat/rev-1",
+                            "target_branch": "main",
+                            "created_at": "2026-02-05T10:00:00Z",
+                            "reviews": [
+                                {
+                                    "review_id": "r1",
+                                    "state": "APPROVED",
+                                    "reviewer_login": "rev-alice",
+                                    "submitted_at": "2026-02-06T10:00:00Z",
+                                },
+                                {
+                                    "review_id": "r2",
+                                    "state": "CHANGES_REQUESTED",
+                                    "reviewer_login": "rev-bob",
+                                    "submitted_at": "2026-02-06T11:00:00Z",
+                                },
+                                {
+                                    "review_id": "r3",
+                                    "state": "COMMENTED",
+                                    "reviewer_login": "rev-carol",
+                                    "submitted_at": "2026-02-06T12:00:00Z",
+                                },
+                                {
+                                    "review_id": "r4",
+                                    "state": "COMMENTED",
+                                    "reviewer_login": "rev-alice",
+                                    "submitted_at": "2026-02-06T13:00:00Z",
+                                },
+                            ],
+                        },
+                        {
+                            "number": 102,
+                            "title": "Unreviewed PR (no review observations)",
+                            "state": "open",
+                            "author_login": "dev-b",
+                            "source_branch": "feat/rev-2",
+                            "target_branch": "main",
+                            "created_at": "2026-02-05T12:00:00Z",
+                        },
+                    ],
+                }
+            ],
+        }
+
+        val_j = validate_fixture(jira_doc)
+        norm_j = normalize_fixture(val_j)
+        val_g = validate_github_fixture(gh_doc)
+        norm_g = normalize_github_fixture(val_g)
+        j_ctx, j_obs, j_qi = adapt_jira_evidence(
+            norm_j,
+            source_instance=SourceInstance("jira", "jira-prod"),
+            observation_id="obs-jira-rev",
+            fixture_id=jira_doc["fixture_id"],
+            source_cutoff_at=_dt(2026, 2, 9, 9),
+        )
+        g_rels, g_unres = resolve_github_relationships(norm_g)
+        fusion = correlate_cross_system_evidence(
+            j_obs, norm_g, MentionLexicalPolicy(project_key_prefixes=frozenset({"REV"}))
+        )
+        bundle = assemble_evidence_bundle(
+            bundle_id="b-acme-rev-w07",
+            bundle_version="1.0.0",
+            jira_context=j_ctx,
+            jira_observations=j_obs,
+            jira_quality_issues=j_qi,
+            github_fixture=norm_g,
+            github_structural_relationships=g_rels,
+            github_structural_unresolved=g_unres,
+            github_mention_relationships=fusion.declared_mentions,
+            github_mention_unresolved=fusion.unresolved_references,
+            cross_system_alignments=fusion.state_alignments,
+        )
+        fixtures_by_id = {
+            jira_doc["fixture_id"]: jira_doc,
+            gh_doc["fixture_id"]: gh_doc,
+        }
+        proj = build_v0_review_projection(
+            validated_jira=val_j,
+            normalized_jira=norm_j,
+            source_coverage=SourceCoverage(
+                jira_status="OBSERVED",
+                github_status="OBSERVED",
+                source_cutoff_at=_dt(2026, 2, 9, 9),
+            ),
+            evidence_bundle=bundle,
+            fixtures_by_id=fixtures_by_id,
+        )
+        store = LocalOrbitStore(tmp_path)
+        store.save_review_snapshot(
+            "acme",
+            "REV",
+            "2026-W07",
+            proj,
+            evidence_bundle_dict=serialize_evidence_bundle(bundle),
+            fixtures_by_id=fixtures_by_id,
+        )
+        toolkit = OrbitV0Toolkit(store)
+
+        summary_res = toolkit.get_review_summary("acme", "REV", "2026-W07")
+        assert summary_res["ok"] is True
+        pr_summaries = {r["number"]: r for r in summary_res["data"]["pull_request_summaries"]}
+        assert pr_summaries[101]["review_state_counts"] == {
+            "APPROVED": 1,
+            "CHANGES_REQUESTED": 1,
+            "COMMENTED": 2,
+            "total": 4,
+        }
+        assert pr_summaries[102].get("review_state_counts") is None
+
+        inv_prs = toolkit.investigate_delivery_question("acme", "REV", "2026-W07")
+        assert inv_prs["ok"] is True
+        ce_by_num = {c["number"]: c for c in inv_prs["data"]["code_entities"]}
+        assert ce_by_num[101]["review_state_counts"] == {
+            "APPROVED": 1,
+            "CHANGES_REQUESTED": 1,
+            "COMMENTED": 2,
+            "total": 4,
+        }
+        assert ce_by_num[102].get("review_state_counts") is None
+
+        inv_reviews = toolkit.investigate_delivery_question(
+            "acme", "REV", "2026-W07", code_entity_kinds=["github_review"]
+        )
+        assert inv_reviews["ok"] is True
+        rev_rows = inv_reviews["data"]["code_entities"]
+        assert len(rev_rows) == 4
+        assert all(r["entity_kind"] == "github_review" for r in rev_rows)
+        assert all(r["pull_request_id"] == "acme/rev/101" for r in rev_rows)
+        assert {r["review_id"] for r in rev_rows} == {"r1", "r2", "r3", "r4"}
+        assert {r["reviewer_login"] for r in rev_rows} == {"rev-alice", "rev-bob", "rev-carol"}
+        r2_row = next(r for r in rev_rows if r["review_id"] == "r2")
+        assert r2_row["state"] == "CHANGES_REQUESTED"
+        assert r2_row["submitted_at"] == "2026-02-06T11:00:00Z"

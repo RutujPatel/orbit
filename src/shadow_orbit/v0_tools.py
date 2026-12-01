@@ -200,7 +200,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "investigate_delivery_question",
         "description": (
             "Bounded deterministic retrieval across snapshot work items, compact code_entities "
-            "(pull requests, commits, branches), findings, cross-system relationships (omitting "
+            "(pull requests, commits, branches, reviews), findings, cross-system relationships (omitting "
             "intra-system structural edges by default unless include_structural_links=true), "
             "unresolved references, and explicit evidence coverage boundaries."
         ),
@@ -304,8 +304,101 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 
 _VALID_CODE_ENTITY_KINDS: frozenset[str] = frozenset(
-    {"github_pull_request", "github_commit", "github_branch", "code_change"}
+    {"github_pull_request", "github_commit", "github_branch", "github_review", "code_change"}
 )
+
+_CANONICAL_REVIEW_STATES: tuple[str, ...] = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")
+
+
+def _extract_pr_review_metadata(
+    bundle_dict: dict[str, Any],
+) -> tuple[dict[str, dict[str, int]], dict[str, str]]:
+    """Aggregate deterministic review_state_counts per PR and review->PR mapping from evidence_bundle."""
+    review_to_pr: dict[str, str] = {}
+    for rel in bundle_dict.get("relationships", []):
+        if not isinstance(rel, dict) or rel.get("kind") != "review_of":
+            continue
+        subj_id = str((rel.get("subject_ref") or {}).get("entity_id") or "")
+        obj_id = str((rel.get("object_ref") or {}).get("entity_id") or "")
+        if subj_id and obj_id:
+            review_to_pr[subj_id] = obj_id
+
+    raw_counts_by_pr: dict[str, dict[str, int]] = {}
+    for obs in bundle_dict.get("observations", []):
+        if not isinstance(obs, dict):
+            continue
+        ref = obs.get("entity_ref") or {}
+        if ref.get("entity_kind") != "github_review":
+            continue
+        rev_eid = str(ref.get("entity_id") or "")
+        pr_eid = review_to_pr.get(rev_eid)
+        if not pr_eid and rev_eid.count("/") >= 2:
+            pr_eid = rev_eid.rsplit("/", 1)[0]
+            if rev_eid:
+                review_to_pr[rev_eid] = pr_eid
+        if not pr_eid:
+            continue
+        state_obj = obs.get("observed_state") or {}
+        raw_state = str(state_obj.get("state") or "unknown").strip()
+        upper_state = raw_state.upper()
+        canon_state = (
+            upper_state
+            if upper_state in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"}
+            else "unknown"
+        )
+        pr_bucket = raw_counts_by_pr.setdefault(pr_eid, {})
+        pr_bucket[canon_state] = pr_bucket.get(canon_state, 0) + 1
+
+    # Fallback: honor pre-aggregated review_state_counts or embedded reviews on PR state if no github_review obs exist
+    for obs in bundle_dict.get("observations", []):
+        if not isinstance(obs, dict):
+            continue
+        ref = obs.get("entity_ref") or {}
+        if ref.get("entity_kind") not in {"github_pull_request", "code_change"}:
+            continue
+        pr_eid = str(ref.get("entity_id") or "")
+        if not pr_eid or pr_eid in raw_counts_by_pr:
+            continue
+        state_obj = obs.get("observed_state") or {}
+        embedded_counts = state_obj.get("review_state_counts")
+        if isinstance(embedded_counts, dict):
+            pr_bucket: dict[str, int] = {}
+            for k, v in embedded_counts.items():
+                if k == "total" or isinstance(v, bool) or not isinstance(v, int):
+                    continue
+                upper_k = str(k).strip().upper()
+                norm_k = (
+                    upper_k
+                    if upper_k in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"}
+                    else "unknown"
+                )
+                pr_bucket[norm_k] = pr_bucket.get(norm_k, 0) + v
+            if pr_bucket or embedded_counts.get("total") == 0:
+                raw_counts_by_pr[pr_eid] = pr_bucket
+        elif isinstance(state_obj.get("reviews"), list) and state_obj.get("reviews"):
+            pr_bucket = {}
+            for rev in state_obj["reviews"]:
+                if not isinstance(rev, dict):
+                    continue
+                upper_state = str(rev.get("state") or "unknown").strip().upper()
+                norm_state = (
+                    upper_state
+                    if upper_state in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"}
+                    else "unknown"
+                )
+                pr_bucket[norm_state] = pr_bucket.get(norm_state, 0) + 1
+            if pr_bucket:
+                raw_counts_by_pr[pr_eid] = pr_bucket
+
+    formatted: dict[str, dict[str, int]] = {}
+    for pr_eid, counts in raw_counts_by_pr.items():
+        summary: dict[str, int] = {k: counts.get(k, 0) for k in _CANONICAL_REVIEW_STATES}
+        for extra_key in sorted(k for k in counts if k not in _CANONICAL_REVIEW_STATES):
+            if counts[extra_key] > 0:
+                summary[extra_key] = counts[extra_key]
+        summary["total"] = sum(counts.values())
+        formatted[pr_eid] = summary
+    return formatted, review_to_pr
 
 
 class OrbitV0Toolkit:
@@ -442,6 +535,7 @@ class OrbitV0Toolkit:
         pull_request_summaries: list[dict[str, Any]] = []
         pull_requests_truncated = False
         if isinstance(bundle_dict, dict):
+            review_counts_by_pr, _ = _extract_pr_review_metadata(bundle_dict)
             pr_total = 0
             pr_open = 0
             pr_merged = 0
@@ -464,17 +558,19 @@ class OrbitV0Toolkit:
                         pr_merged += 1
                     elif pr_state == "closed":
                         pr_closed_unmerged += 1
-                    raw_pr_rows.append(
-                        {
-                            "number": state.get("number")
-                            if state.get("number") is not None
-                            else state.get("identifier"),
-                            "state": state.get("state"),
-                            "source_branch": state.get("source_branch"),
-                            "target_branch": state.get("target_branch"),
-                            "title": state.get("title"),
-                        }
-                    )
+                    pr_entity_id = str(ref.get("entity_id") or "")
+                    pr_row: dict[str, Any] = {
+                        "number": state.get("number")
+                        if state.get("number") is not None
+                        else state.get("identifier"),
+                        "state": state.get("state"),
+                        "source_branch": state.get("source_branch"),
+                        "target_branch": state.get("target_branch"),
+                        "title": state.get("title"),
+                    }
+                    if pr_entity_id in review_counts_by_pr:
+                        pr_row["review_state_counts"] = review_counts_by_pr[pr_entity_id]
+                    raw_pr_rows.append(pr_row)
                 elif kind == "github_commit" or (
                     kind == "code_change" and state.get("change_type") == "commit"
                 ):
@@ -1215,16 +1311,19 @@ class OrbitV0Toolkit:
             else:
                 explicit_and_structural.append(rel)
 
+        review_counts_by_pr, review_to_pr = _extract_pr_review_metadata(bundle_dict)
+
         all_code_entity_kinds = {
             "github_pull_request",
             "github_commit",
             "github_branch",
+            "github_review",
             "code_change",
         }
         if code_entity_kinds is not None:
             allowed_code_kinds = {k.strip() for k in code_entity_kinds if k.strip()}
         elif not entity_filter and query_lower is None:
-            # Progressive retrieval: omit granular commits/branches from unfiltered scans
+            # Progressive retrieval: omit granular commits/branches/reviews from unfiltered scans
             allowed_code_kinds = {"github_pull_request", "code_change"}
         else:
             allowed_code_kinds = set(all_code_entity_kinds)
@@ -1266,6 +1365,8 @@ class OrbitV0Toolkit:
                     "author_login",
                 ):
                     entry[k] = state.get(k)
+                if entity_id in review_counts_by_pr:
+                    entry["review_state_counts"] = review_counts_by_pr[entity_id]
             elif kind == "github_commit":
                 sha = state.get("sha")
                 if sha:
@@ -1278,6 +1379,20 @@ class OrbitV0Toolkit:
                     match_ids.add(str(b_name))
                 for k in ("name", "head_commit_id"):
                     entry[k] = state.get(k)
+            elif kind == "github_review":
+                rev_id = state.get("review_id")
+                if rev_id is not None:
+                    match_ids.add(str(rev_id))
+                pr_id = review_to_pr.get(entity_id) or (
+                    entity_id.rsplit("/", 1)[0] if entity_id.count("/") >= 2 else None
+                )
+                if pr_id:
+                    match_ids.add(pr_id)
+                entry["review_id"] = rev_id
+                entry["pull_request_id"] = pr_id
+                entry["state"] = state.get("state")
+                entry["reviewer_login"] = state.get("reviewer_login")
+                entry["submitted_at"] = state.get("submitted_at")
             else:  # code_change
                 ident = state.get("identifier")
                 if ident:
@@ -1294,16 +1409,19 @@ class OrbitV0Toolkit:
                     "committed_at",
                 ):
                     entry[k] = state.get(k)
+                if entity_id in review_counts_by_pr:
+                    entry["review_state_counts"] = review_counts_by_pr[entity_id]
 
             if entity_filter and not (match_ids & entity_filter):
                 continue
             if not _text_match(
                 entity_id,
-                entry.get("title") or entry.get("message") or entry.get("name"),
+                entry.get("title") or entry.get("message") or entry.get("name") or entry.get("review_id"),
+                entry.get("pull_request_id"),
                 entry.get("source_branch"),
                 entry.get("target_branch"),
                 entry.get("state"),
-                entry.get("author_login") or state.get("author"),
+                entry.get("author_login") or entry.get("reviewer_login") or state.get("author"),
             ):
                 continue
             code_entities.append(entry)
