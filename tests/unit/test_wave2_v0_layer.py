@@ -2325,3 +2325,221 @@ class TestWave2AdversarialHardening:
         r2_row = next(r for r in rev_rows if r["review_id"] == "r2")
         assert r2_row["state"] == "CHANGES_REQUESTED"
         assert r2_row["submitted_at"] == "2026-02-06T11:00:00Z"
+
+    def test_lifecycle_transitions_period_delta_metadata_and_cross_repo_alignments(
+        self, tmp_path: Path
+    ) -> None:
+        """Targeted investigate surfaces lifecycle/transitions/cross-repo metadata; deltas carry title/dates."""
+        from shadow_orbit.evidence_types import CrossSystemStateAlignment
+
+        w1_doc = _make_jira_doc(
+            org_key="acme",
+            project_key="LIFE",
+            label="2026-W06",
+            starts_at="2026-02-02T09:00:00Z",
+            ends_at_exclusive="2026-02-09T00:00:00Z",
+            review_cutoff_at="2026-02-09T09:00:00Z",
+            source_cutoff_at="2026-02-09T09:00:00Z",
+            work_items=[
+                _make_item(
+                    "LIFE-1",
+                    title="Persisted active item",
+                    status="Active",
+                    created_at="2026-02-01T08:00:00Z",
+                    updated_at="2026-02-04T10:00:00Z",
+                ),
+                _make_item(
+                    "LIFE-2",
+                    title="Completes in W07",
+                    status="Active",
+                    created_at="2026-02-03T10:00:00Z",
+                    updated_at="2026-02-04T10:00:00Z",
+                ),
+            ],
+        )
+        w2_doc = _make_jira_doc(
+            org_key="acme",
+            project_key="LIFE",
+            label="2026-W07",
+            starts_at="2026-02-09T09:00:00Z",
+            ends_at_exclusive="2026-02-16T00:00:00Z",
+            review_cutoff_at="2026-02-16T09:00:00Z",
+            source_cutoff_at="2026-02-16T09:00:00Z",
+            work_items=[
+                _make_item(
+                    "LIFE-1",
+                    title="Persisted active item",
+                    status="Active",
+                    created_at="2026-02-01T08:00:00Z",
+                    updated_at="2026-02-04T10:00:00Z",
+                ),
+                _make_item(
+                    "LIFE-2",
+                    title="Completes in W07",
+                    status="Shipped",
+                    created_at="2026-02-03T10:00:00Z",
+                    updated_at="2026-02-12T15:00:00Z",
+                    resolved_at="2026-02-12T15:00:00Z",
+                    due_at="2026-02-15T00:00:00Z",
+                    changes=[
+                        {
+                            "field": "status",
+                            "from": "Queued",
+                            "to": "Active",
+                            "changed_at": "2026-02-04T09:00:00Z",
+                        },
+                        {
+                            "field": "status",
+                            "from": "Active",
+                            "to": "Shipped",
+                            "changed_at": "2026-02-12T15:00:00Z",
+                        },
+                    ],
+                ),
+            ],
+        )
+        gh_doc = {
+            "contract_version": "shadow-github-fixture-v1",
+            "fixture_id": "gh-acme-life-w07",
+            "source_instance": {"source_kind": "github", "instance_id": "github-prod"},
+            "observation_context": {
+                "observation_id": "obs-gh-life",
+                "source_cutoff_at": "2026-02-16T09:00:00Z",
+            },
+            "repositories": [
+                {
+                    "repo_id": "external-org/legacy-repo",
+                    "owner": "external-org",
+                    "name": "legacy-repo",
+                    "default_branch": "main",
+                    "branches": [{"name": "main"}],
+                    "commits": [],
+                    "pull_requests": [
+                        {
+                            "number": 254,
+                            "title": "Redirected external PR for LIFE-2",
+                            "state": "merged",
+                            "source_branch": "main",
+                            "target_branch": "main",
+                            "created_at": "2026-02-10T10:00:00Z",
+                            "merged_at": "2026-02-12T14:00:00Z",
+                        }
+                    ],
+                }
+            ],
+        }
+
+        val_w1 = validate_fixture(w1_doc)
+        norm_w1 = normalize_fixture(val_w1)
+        val_w2 = validate_fixture(w2_doc)
+        norm_w2 = normalize_fixture(val_w2)
+        val_g = validate_github_fixture(gh_doc)
+        norm_g = normalize_github_fixture(val_g)
+        j_ctx, j_obs, j_qi = adapt_jira_evidence(
+            norm_w2,
+            source_instance=SourceInstance("jira", "jira-prod"),
+            observation_id="obs-jira-life",
+            fixture_id=w2_doc["fixture_id"],
+            source_cutoff_at=_dt(2026, 2, 16, 9),
+        )
+        g_rels, g_unres = resolve_github_relationships(norm_g)
+        life2_obs = next(o for o in j_obs if o.entity_ref.entity_id == "LIFE-2")
+        pr254_obs = next(o for o in norm_g.observations if o.entity_ref.entity_id == "external-org/legacy-repo/254")
+        ext_rel = EvidenceRelationship(
+            subject_ref=pr254_obs.entity_ref,
+            object_ref=life2_obs.entity_ref,
+            kind="explicit_link",
+            basis="explicit_metadata",
+            subject_observation_id=pr254_obs.observation_context.observation_id,
+            object_observation_id=life2_obs.observation_context.observation_id,
+            provenance_refs=pr254_obs.provenance_refs,
+        )
+        ext_align = CrossSystemStateAlignment(
+            subject_ref=life2_obs.entity_ref,
+            corroborating_ref=pr254_obs.entity_ref,
+            relationship_kind="description_pr_url",
+            state_comparison="CONSISTENT",
+            temporal_comparison="COHERENT",
+            rationale="basis=description_pr_url; repo=external-org/legacy-repo; redirect_status=REDIRECTED",
+            provenance_refs=pr254_obs.provenance_refs,
+        )
+        bundle = assemble_evidence_bundle(
+            bundle_id="b-acme-life-w07",
+            bundle_version="1.0.0",
+            jira_context=j_ctx,
+            jira_observations=j_obs,
+            jira_quality_issues=j_qi,
+            github_fixture=norm_g,
+            github_structural_relationships=g_rels,
+            github_structural_unresolved=g_unres,
+            github_mention_relationships=(ext_rel,),
+            github_mention_unresolved=(),
+            cross_system_alignments=(ext_align,),
+        )
+        fixtures_by_id = {w2_doc["fixture_id"]: w2_doc, gh_doc["fixture_id"]: gh_doc}
+        proj_w1 = build_v0_review_projection(
+            validated_jira=val_w1,
+            normalized_jira=norm_w1,
+            source_coverage=SourceCoverage("OBSERVED", "NOT_REQUESTED", source_cutoff_at=_dt(2026, 2, 9, 9)),
+        )
+        proj_w2 = build_v0_review_projection(
+            validated_jira=val_w2,
+            normalized_jira=norm_w2,
+            source_coverage=SourceCoverage("OBSERVED", "OBSERVED", source_cutoff_at=_dt(2026, 2, 16, 9)),
+            evidence_bundle=bundle,
+            fixtures_by_id=fixtures_by_id,
+            prior_normalized_jira=norm_w1,
+        )
+        store = LocalOrbitStore(tmp_path)
+        store.save_review_snapshot("acme", "LIFE", "2026-W06", proj_w1)
+        store.save_review_snapshot(
+            "acme",
+            "LIFE",
+            "2026-W07",
+            proj_w2,
+            evidence_bundle_dict=serialize_evidence_bundle(bundle),
+            fixtures_by_id=fixtures_by_id,
+        )
+        toolkit = OrbitV0Toolkit(store)
+
+        # 1. get_review_summary exposes resolved_at only when non-null
+        sum_w2 = toolkit.get_review_summary("acme", "LIFE", "2026-W07")["data"]
+        dig = {r["key"]: r for r in sum_w2["work_item_digest"]}
+        assert "resolved_at" not in dig["LIFE-1"]
+        assert dig["LIFE-2"]["resolved_at"] == "2026-02-12T15:00:00Z"
+
+        # 2. Targeted investigate_delivery_question exposes created_at, resolved_at, due_at, title, transitions
+        inv_life2 = toolkit.investigate_delivery_question("acme", "LIFE", "2026-W07", entity_ids=["LIFE-2"])["data"]
+        wi2 = inv_life2["work_items"][0]
+        assert wi2["title"] == "Completes in W07"
+        assert wi2["created_at"] == "2026-02-03T10:00:00Z"
+        assert wi2["resolved_at"] == "2026-02-12T15:00:00Z"
+        assert wi2["due_at"] == "2026-02-15T00:00:00Z"
+        assert wi2["status_transitions"] == [
+            {"at": "2026-02-04T09:00:00Z", "from": "Queued", "to": "Active"},
+            {"at": "2026-02-12T15:00:00Z", "from": "Active", "to": "Shipped"},
+        ]
+
+        # 3. cross_system_relationships surfaces external repo/redirect metadata for Jira OR repo/PR filter
+        for filter_ids in (["LIFE-2"], ["external-org/legacy-repo"], ["external-org/legacy-repo/254"]):
+            inv_rel = toolkit.investigate_delivery_question(
+                "acme", "LIFE", "2026-W07", entity_ids=filter_ids
+            )["data"]
+            links = inv_rel["cross_system_relationships"]["explicit_and_structural_links"]
+            assert len(links) == 1
+            assert links[0]["source_id"] == "external-org/legacy-repo/254"
+            assert links[0]["target_id"] == "LIFE-2"
+            assert links[0]["repo_id"] == "external-org/legacy-repo"
+            assert links[0]["basis"] == "description_pr_url"
+            assert links[0]["redirect_status"] == "REDIRECTED"
+
+        # 4. compare_review_periods enriches deltas + still_open_items summary
+        cmp_life = toolkit.compare_review_periods("acme", "LIFE", "2026-W06", "2026-W07")["data"]
+        d2 = next(d for d in cmp_life["work_item_deltas"] if d["subject_key"] == "LIFE-2")
+        assert d2["title"] == "Completes in W07"
+        assert d2["created_at"] == "2026-02-03T10:00:00Z"
+        assert d2["prior_status"] == "Active"
+        assert d2["current_status"] == "Shipped"
+        assert d2["resolved_at"] == "2026-02-12T15:00:00Z"
+        assert cmp_life["unchanged_in_progress_count"] == 1
+        assert [s["key"] for s in cmp_life["still_open_items"]] == ["LIFE-1"]

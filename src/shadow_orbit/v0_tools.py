@@ -310,6 +310,115 @@ _VALID_CODE_ENTITY_KINDS: frozenset[str] = frozenset(
 _CANONICAL_REVIEW_STATES: tuple[str, ...] = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")
 
 
+def _repo_id_from_entity_id(entity_id: str | None) -> str | None:
+    """Extract canonical 'owner/repo' identifier from a GitHub entity ID when present."""
+    if not entity_id or "/" not in entity_id:
+        return None
+    parts = [p for p in str(entity_id).split("/") if p]
+    if len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    return None
+
+
+def _normalize_status_transitions(raw_entries: Any) -> list[dict[str, Any]]:
+    """Convert fixture changes / status_transitions rows into compact chronological transitions."""
+    if not isinstance(raw_entries, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for ch in raw_entries:
+        if not isinstance(ch, dict):
+            continue
+        field = ch.get("field")
+        if field is not None and str(field) != "status":
+            continue
+        at = ch.get("changed_at") or ch.get("at")
+        to_val = ch.get("to") if "to" in ch else ch.get("to_value")
+        from_val = ch.get("from") if "from" in ch else ch.get("from_value")
+        if at is None and to_val is None and from_val is None:
+            continue
+        out.append({"at": at, "from": from_val, "to": to_val})
+    out.sort(key=lambda t: (str(t.get("at") or ""), str(t.get("from") or ""), str(t.get("to") or "")))
+    return out
+
+
+def _extract_work_item_lifecycle_maps(
+    bundle_dict: dict[str, Any],
+    fixtures_by_id: dict[str, Any],
+    proj_fixture_id: str | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Build per-key fallback metadata from bundle observations and raw fixture status transitions."""
+    obs_meta: dict[str, dict[str, Any]] = {}
+    transitions_by_key: dict[str, list[dict[str, Any]]] = {}
+
+    for obs in bundle_dict.get("observations", []):
+        if not isinstance(obs, dict):
+            continue
+        ref = obs.get("entity_ref") or {}
+        if ref.get("entity_kind") not in {"jira_issue", "work_item"}:
+            continue
+        state = obs.get("observed_state") or {}
+        key = str(state.get("key") or state.get("identifier") or ref.get("entity_id") or "")
+        if not key:
+            continue
+        extra = state.get("extra_properties") if isinstance(state.get("extra_properties"), dict) else {}
+        obs_meta[key] = {
+            "title": state.get("title") or extra.get("title") or extra.get("summary"),
+            "created_at": state.get("created_at"),
+            "updated_at": state.get("updated_at"),
+            "resolved_at": state.get("resolved_at"),
+            "due_at": state.get("due_at"),
+            "source_status": state.get("source_status"),
+            "status_category": state.get("status_category"),
+            "source_priority": state.get("source_priority"),
+            "priority_band": state.get("priority_band"),
+            "assignee": state.get("assignee"),
+        }
+        raw_tr = (
+            state.get("status_transitions")
+            or state.get("status_history")
+            or extra.get("status_transitions")
+            or extra.get("status_history")
+        )
+        norm_tr = _normalize_status_transitions(raw_tr)
+        if norm_tr:
+            transitions_by_key[key] = norm_tr
+
+    candidate_fixtures: list[dict[str, Any]] = []
+    if proj_fixture_id and isinstance(fixtures_by_id.get(proj_fixture_id), dict):
+        candidate_fixtures.append(fixtures_by_id[proj_fixture_id])
+    for fid, fdoc in fixtures_by_id.items():
+        if fid != proj_fixture_id and isinstance(fdoc, dict):
+            candidate_fixtures.append(fdoc)
+
+    for fdoc in candidate_fixtures:
+        raw_items = fdoc.get("work_items")
+        if not isinstance(raw_items, list):
+            continue
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            key = str(raw.get("key") or "")
+            if not key:
+                continue
+            if key not in obs_meta:
+                obs_meta[key] = {
+                    "title": raw.get("title") or raw.get("summary"),
+                    "created_at": raw.get("created_at"),
+                    "updated_at": raw.get("updated_at"),
+                    "resolved_at": raw.get("resolved_at"),
+                    "due_at": raw.get("due_at"),
+                }
+            elif not obs_meta[key].get("title") and (raw.get("title") or raw.get("summary")):
+                obs_meta[key]["title"] = raw.get("title") or raw.get("summary")
+            if key not in transitions_by_key:
+                raw_tr = raw.get("status_transitions") or raw.get("status_history") or raw.get("changes")
+                norm_tr = _normalize_status_transitions(raw_tr)
+                if norm_tr:
+                    transitions_by_key[key] = norm_tr
+
+    return obs_meta, transitions_by_key
+
+
 def _extract_pr_review_metadata(
     bundle_dict: dict[str, Any],
 ) -> tuple[dict[str, dict[str, int]], dict[str, str]]:
@@ -635,15 +744,17 @@ class OrbitV0Toolkit:
         all_work_items = list(proj.get("work_items_index", []))
         work_item_digest_total = len(all_work_items)
         work_item_digest_truncated = work_item_digest_total > 25
-        work_item_digest = [
-            {
+        work_item_digest: list[dict[str, Any]] = []
+        for row in all_work_items[:25]:
+            digest_entry: dict[str, Any] = {
                 "key": row.get("key"),
                 "priority": row.get("source_priority"),
                 "status": row.get("source_status"),
                 "due_at": row.get("due_at"),
             }
-            for row in all_work_items[:25]
-        ]
+            if row.get("resolved_at") is not None:
+                digest_entry["resolved_at"] = row["resolved_at"]
+            work_item_digest.append(digest_entry)
 
         raw_supporting_facts = proj.get("supporting_facts") or {}
         compact_supporting_facts = {
@@ -849,12 +960,58 @@ class OrbitV0Toolkit:
             and changes.get("prior_review_label") == prior_review_label
         ):
             comparison_mode = "precomputed_adjacent"
-            work_item_deltas = list(changes.get("work_item_deltas", []))
+            raw_work_item_deltas = list(changes.get("work_item_deltas", []))
         else:
             comparison_mode = "snapshot_index_fallback"
-            work_item_deltas = self._fallback_snapshot_work_item_deltas(
+            raw_work_item_deltas = self._fallback_snapshot_work_item_deltas(
                 prior_proj, current_proj
             )
+
+        prior_idx_by_key = {
+            row["key"]: row for row in prior_proj.get("work_items_index", []) if row.get("key")
+        }
+        curr_idx_by_key = {
+            row["key"]: row for row in current_proj.get("work_items_index", []) if row.get("key")
+        }
+        work_item_deltas: list[dict[str, Any]] = []
+        for raw_delta in raw_work_item_deltas:
+            enriched = dict(raw_delta)
+            dkey = enriched.get("subject_key")
+            p_item = prior_idx_by_key.get(dkey) if dkey else None
+            c_item = curr_idx_by_key.get(dkey) if dkey else None
+            ref_item = c_item or p_item
+            if ref_item is not None:
+                if "title" not in enriched and ref_item.get("title") is not None:
+                    enriched["title"] = ref_item.get("title")
+                if "created_at" not in enriched and ref_item.get("created_at") is not None:
+                    enriched["created_at"] = ref_item.get("created_at")
+            if "prior_status" not in enriched:
+                enriched["prior_status"] = p_item.get("source_status") if p_item is not None else None
+            if "current_status" not in enriched:
+                enriched["current_status"] = c_item.get("source_status") if c_item is not None else None
+            if "resolved_at" not in enriched:
+                enriched["resolved_at"] = c_item.get("resolved_at") if c_item is not None else None
+            work_item_deltas.append(enriched)
+
+        still_open_items: list[dict[str, Any]] = []
+        unchanged_in_progress_count = 0
+        for key in sorted(set(prior_idx_by_key) & set(curr_idx_by_key)):
+            p_item = prior_idx_by_key[key]
+            c_item = curr_idx_by_key[key]
+            if c_item.get("status_category") != "done":
+                still_open_items.append(
+                    {
+                        "key": key,
+                        "title": c_item.get("title"),
+                        "source_status": c_item.get("source_status"),
+                        "status_category": c_item.get("status_category"),
+                        "created_at": c_item.get("created_at"),
+                        "updated_at": c_item.get("updated_at"),
+                        "due_at": c_item.get("due_at"),
+                    }
+                )
+                if p_item.get("source_status") == c_item.get("source_status"):
+                    unchanged_in_progress_count += 1
 
         prior_a = {_track_a_logical_key(f): f for f in prior_proj.get("track_a_findings", [])}
         curr_a = {_track_a_logical_key(f): f for f in current_proj.get("track_a_findings", [])}
@@ -965,6 +1122,8 @@ class OrbitV0Toolkit:
                 "current_review_label": current_review_label,
                 "comparison_mode": comparison_mode,
                 "work_item_deltas": work_item_deltas,
+                "still_open_items": still_open_items[:25],
+                "unchanged_in_progress_count": unchanged_in_progress_count,
                 "newly_appeared_findings": newly_appeared,
                 "resolved_findings": resolved,
                 "persisting_findings": persisting,
@@ -1208,6 +1367,12 @@ class OrbitV0Toolkit:
 
         proj = snap["projection"]
         bundle_dict = snap.get("evidence_bundle") or {}
+        fixtures_by_id = snap.get("fixtures_by_id") or {}
+        obs_lifecycle_meta, transitions_by_key = _extract_work_item_lifecycle_maps(
+            bundle_dict,
+            fixtures_by_id,
+            proj.get("fixture_id"),
+        )
 
         entity_filter = {e.strip() for e in (entity_ids or ()) if e.strip()}
         status_filter = {s.strip() for s in (status_categories or ()) if s.strip()}
@@ -1287,29 +1452,157 @@ class OrbitV0Toolkit:
         excluded_mentions_count = 0
         structural_links_omitted_count = 0
 
-        for rel in bundle_dict.get("relationships", []):
-            subj_id = rel["subject_ref"]["entity_id"]
-            obj_id = rel["object_ref"]["entity_id"]
-            if entity_filter and subj_id not in entity_filter and obj_id not in entity_filter:
+        # Index cross-system alignments & repository routing metadata for deterministic enrichment
+        alignment_meta_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+        repo_redirect_by_id: dict[str, dict[str, Any]] = {}
+        for rrel in bundle_dict.get("repository_relationships", []):
+            if not isinstance(rrel, dict):
                 continue
-            if not _text_match(subj_id, obj_id, rel["kind"], rel["basis"]):
+            src_r = str((rrel.get("source_repository") or {}).get("entity_id") or "")
+            tgt_r = str((rrel.get("target_repository") or {}).get("entity_id") or "")
+            fpayload = rrel.get("family_payload") if isinstance(rrel.get("family_payload"), dict) else {}
+            rstatus = rrel.get("redirect_status") or fpayload.get("redirect_status") or rrel.get("relationship_type")
+            if src_r:
+                repo_redirect_by_id[src_r] = {
+                    "redirect_status": rstatus,
+                    "target_repo_id": tgt_r or None,
+                    "relationship_family": rrel.get("relationship_family"),
+                }
+
+        for al in bundle_dict.get("cross_system_alignments", []):
+            if not isinstance(al, dict):
                 continue
-            is_mention = rel.get("kind") == "mentions" or rel.get("basis") in {
-                "lexical_match",
-                "declared_mention",
+            s_id = str((al.get("subject_ref") or {}).get("entity_id") or "")
+            c_id = str((al.get("corroborating_ref") or {}).get("entity_id") or "")
+            if not s_id or not c_id:
+                continue
+            rkind = str(al.get("relationship_kind") or "")
+            rationale = str(al.get("rationale") or "")
+            meta: dict[str, Any] = {
+                "relationship_kind": rkind,
+                "state_comparison": al.get("state_comparison"),
+                "temporal_comparison": al.get("temporal_comparison"),
+                "rationale": rationale,
             }
+            if al.get("basis"):
+                meta["basis"] = al["basis"]
+            elif "basis=description_pr_url" in rationale or rkind == "description_pr_url":
+                meta["basis"] = "description_pr_url"
+            if al.get("redirect_status"):
+                meta["redirect_status"] = al["redirect_status"]
+            elif "redirect_status=REDIRECTED" in rationale:
+                meta["redirect_status"] = "REDIRECTED"
+            elif "redirect_status=DIRECT" in rationale:
+                meta["redirect_status"] = "DIRECT"
+            alignment_meta_by_pair[(s_id, c_id)] = meta
+            alignment_meta_by_pair[(c_id, s_id)] = meta
+
+        raw_rel_entries = list(bundle_dict.get("relationships", [])) + [
+            r for r in bundle_dict.get("relationship_edges", []) if isinstance(r, dict)
+        ]
+        seen_rel_pairs: set[tuple[str, str, str, str]] = set()
+        for rel in raw_rel_entries:
+            subj_ref = rel.get("subject_ref") if isinstance(rel.get("subject_ref"), dict) else {}
+            obj_ref = rel.get("object_ref") if isinstance(rel.get("object_ref"), dict) else {}
+            subj_id = str(subj_ref.get("entity_id") or rel.get("source_id") or "")
+            obj_id = str(obj_ref.get("entity_id") or rel.get("target_id") or "")
+            repo_id = (
+                rel.get("repo_id")
+                or _repo_id_from_entity_id(subj_id)
+                or _repo_id_from_entity_id(obj_id)
+            )
+            match_rel_ids = {x for x in (subj_id, obj_id, repo_id) if x}
+            if entity_filter and not (match_rel_ids & entity_filter):
+                continue
+
+            al_meta = alignment_meta_by_pair.get((subj_id, obj_id), {})
+            eff_basis = str(al_meta.get("basis") or rel.get("basis") or "")
+            eff_kind = str(rel.get("kind") or "mentions")
+            eff_redirect = (
+                rel.get("redirect_status")
+                or al_meta.get("redirect_status")
+                or (repo_redirect_by_id.get(repo_id or "", {}).get("redirect_status") if repo_id else None)
+            )
+            if not _text_match(subj_id, obj_id, repo_id, eff_kind, eff_basis, eff_redirect, al_meta.get("rationale")):
+                continue
+
+            dedup_rel_key = (subj_id, obj_id, eff_kind, eff_basis)
+            if dedup_rel_key in seen_rel_pairs:
+                continue
+            seen_rel_pairs.add(dedup_rel_key)
+
+            enriched_rel = dict(rel)
+            if "subject_ref" not in enriched_rel and subj_id:
+                enriched_rel["subject_ref"] = {"entity_kind": rel.get("source_kind") or "github_pull_request", "entity_id": subj_id}
+            if "object_ref" not in enriched_rel and obj_id:
+                enriched_rel["object_ref"] = {"entity_kind": rel.get("target_kind") or "jira_issue", "entity_id": obj_id}
+            enriched_rel["source_id"] = subj_id
+            enriched_rel["target_id"] = obj_id
+            enriched_rel["basis"] = eff_basis
+            if repo_id:
+                enriched_rel["repo_id"] = repo_id
+            if eff_redirect is not None:
+                enriched_rel["redirect_status"] = eff_redirect
+            if al_meta.get("state_comparison") and eff_basis in {"explicit_metadata", "description_pr_url"}:
+                enriched_rel["state_comparison"] = al_meta["state_comparison"]
+
+            is_explicit_or_url = eff_kind == "explicit_link" or eff_basis in {"explicit_metadata", "description_pr_url"}
+            is_mention = not is_explicit_or_url and (
+                eff_kind == "mentions" or eff_basis in {"lexical_match", "declared_mention"}
+            )
             if is_mention:
                 if include_unconfirmed_mentions:
-                    unconfirmed_mentions.append(rel)
+                    unconfirmed_mentions.append(enriched_rel)
                 else:
                     excluded_mentions_count += 1
-            elif rel.get("basis") in {"structural_association", "structural_containment"}:
+            elif eff_basis in {"structural_association", "structural_containment"}:
                 if include_structural_links:
-                    explicit_and_structural.append(rel)
+                    explicit_and_structural.append(enriched_rel)
                 else:
                     structural_links_omitted_count += 1
             else:
-                explicit_and_structural.append(rel)
+                explicit_and_structural.append(enriched_rel)
+
+        # Also surface standalone cross_system_alignments whose pair had no relationship entry
+        for al in bundle_dict.get("cross_system_alignments", []):
+            if not isinstance(al, dict):
+                continue
+            s_ref = al.get("subject_ref") or {}
+            c_ref = al.get("corroborating_ref") or {}
+            s_id = str(s_ref.get("entity_id") or "")
+            c_id = str(c_ref.get("entity_id") or "")
+            if not s_id or not c_id:
+                continue
+            al_meta = alignment_meta_by_pair.get((s_id, c_id), {})
+            eff_basis = str(al_meta.get("basis") or al.get("relationship_kind") or "")
+            if eff_basis not in {"explicit_metadata", "description_pr_url", "EXPLICIT_LINK"} and not al_meta.get("redirect_status"):
+                continue
+            if any(
+                {r.get("source_id"), r.get("target_id")} == {s_id, c_id}
+                for r in explicit_and_structural
+            ):
+                continue
+            repo_id = al.get("repo_id") or _repo_id_from_entity_id(c_id) or _repo_id_from_entity_id(s_id)
+            match_al_ids = {x for x in (s_id, c_id, repo_id) if x}
+            if entity_filter and not (match_al_ids & entity_filter):
+                continue
+            if not _text_match(s_id, c_id, repo_id, eff_basis, al_meta.get("redirect_status"), al.get("rationale")):
+                continue
+            entry_al: dict[str, Any] = {
+                "subject_ref": c_ref,
+                "object_ref": s_ref,
+                "source_id": c_id,
+                "target_id": s_id,
+                "kind": "explicit_link",
+                "basis": eff_basis,
+                "state_comparison": al.get("state_comparison"),
+                "temporal_comparison": al.get("temporal_comparison"),
+            }
+            if repo_id:
+                entry_al["repo_id"] = repo_id
+            if al_meta.get("redirect_status"):
+                entry_al["redirect_status"] = al_meta["redirect_status"]
+            explicit_and_structural.append(entry_al)
 
         review_counts_by_pr, review_to_pr = _extract_pr_review_metadata(bundle_dict)
 
@@ -1486,6 +1779,7 @@ class OrbitV0Toolkit:
             "source_priority",
             "priority_band",
             "due_at",
+            "created_at",
             "updated_at",
             "resolved_at",
             "history_complete",
@@ -1515,11 +1809,20 @@ class OrbitV0Toolkit:
             return out
 
         def _compact_work_item(item: dict[str, Any]) -> dict[str, Any]:
+            key = str(item.get("key") or "")
+            meta = obs_lifecycle_meta.get(key, {})
+            transitions = transitions_by_key.get(key)
             if include_provenance:
-                return item
-            row = {k: item.get(k) for k in compact_work_item_keys}
-            if item.get("assignee") is not None:
-                row["assignee"] = item["assignee"]
+                row = dict(item)
+            else:
+                row = {
+                    k: (item.get(k) if item.get(k) is not None else meta.get(k))
+                    for k in compact_work_item_keys
+                }
+                if item.get("assignee") is not None:
+                    row["assignee"] = item["assignee"]
+            if entity_filter and transitions:
+                row["status_transitions"] = transitions[-10:]
             return row
 
         compact_work_items_all = [_compact_work_item(w) for w in work_items]
