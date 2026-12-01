@@ -1531,22 +1531,23 @@ class OrbitV0Toolkit:
                 continue
             seen_rel_pairs.add(dedup_rel_key)
 
+            is_explicit_or_url = eff_kind == "explicit_link" or eff_basis in {"explicit_metadata", "description_pr_url"}
             enriched_rel = dict(rel)
             if "subject_ref" not in enriched_rel and subj_id:
                 enriched_rel["subject_ref"] = {"entity_kind": rel.get("source_kind") or "github_pull_request", "entity_id": subj_id}
             if "object_ref" not in enriched_rel and obj_id:
                 enriched_rel["object_ref"] = {"entity_kind": rel.get("target_kind") or "jira_issue", "entity_id": obj_id}
-            enriched_rel["source_id"] = subj_id
-            enriched_rel["target_id"] = obj_id
             enriched_rel["basis"] = eff_basis
-            if repo_id:
-                enriched_rel["repo_id"] = repo_id
-            if eff_redirect is not None:
-                enriched_rel["redirect_status"] = eff_redirect
+            if is_explicit_or_url or entity_filter or eff_redirect is not None:
+                enriched_rel["source_id"] = subj_id
+                enriched_rel["target_id"] = obj_id
+                if repo_id:
+                    enriched_rel["repo_id"] = repo_id
+                if eff_redirect is not None:
+                    enriched_rel["redirect_status"] = eff_redirect
             if al_meta.get("state_comparison") and eff_basis in {"explicit_metadata", "description_pr_url"}:
                 enriched_rel["state_comparison"] = al_meta["state_comparison"]
 
-            is_explicit_or_url = eff_kind == "explicit_link" or eff_basis in {"explicit_metadata", "description_pr_url"}
             is_mention = not is_explicit_or_url and (
                 eff_kind == "mentions" or eff_basis in {"lexical_match", "declared_mention"}
             )
