@@ -1778,7 +1778,6 @@ class OrbitV0Toolkit:
             "source_status",
             "status_category",
             "source_priority",
-            "priority_band",
             "due_at",
             "created_at",
             "updated_at",
