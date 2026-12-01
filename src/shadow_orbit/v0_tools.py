@@ -1614,6 +1614,17 @@ class OrbitV0Toolkit:
             "github_review",
             "code_change",
         }
+        linked_code_entity_ids: set[str] = set()
+        if entity_filter:
+            for rel in explicit_and_structural + unconfirmed_mentions:
+                for ref_key, flat_key in (("subject_ref", "source_id"), ("object_ref", "target_id")):
+                    r_obj = rel.get(ref_key) if isinstance(rel.get(ref_key), dict) else {}
+                    r_kind = str(r_obj.get("entity_kind") or "")
+                    r_id = str(r_obj.get("entity_id") or rel.get(flat_key) or "")
+                    if r_id and r_kind in all_code_entity_kinds:
+                        linked_code_entity_ids.add(r_id)
+        effective_code_entity_filter = entity_filter | linked_code_entity_ids
+
         if code_entity_kinds is not None:
             allowed_code_kinds = {k.strip() for k in code_entity_kinds if k.strip()}
         elif not entity_filter and query_lower is None:
@@ -1659,6 +1670,10 @@ class OrbitV0Toolkit:
                     "author_login",
                 ):
                     entry[k] = state.get(k)
+                if entity_filter:
+                    pr_repo_id = _repo_id_from_entity_id(entity_id)
+                    if pr_repo_id:
+                        entry["repo_id"] = pr_repo_id
                 if entity_id in review_counts_by_pr:
                     entry["review_state_counts"] = review_counts_by_pr[entity_id]
             elif kind == "github_commit":
@@ -1706,7 +1721,7 @@ class OrbitV0Toolkit:
                 if entity_id in review_counts_by_pr:
                     entry["review_state_counts"] = review_counts_by_pr[entity_id]
 
-            if entity_filter and not (match_ids & entity_filter):
+            if effective_code_entity_filter and not (match_ids & effective_code_entity_filter):
                 continue
             if not _text_match(
                 entity_id,

@@ -2519,6 +2519,14 @@ class TestWave2AdversarialHardening:
             {"at": "2026-02-04T09:00:00Z", "from": "Queued", "to": "Active"},
             {"at": "2026-02-12T15:00:00Z", "from": "Active", "to": "Shipped"},
         ]
+        # Jira-key lookup expands linked PR into code_entities in 1 call with repo_id, state, merged_at, title
+        assert len(inv_life2["code_entities"]) == 1
+        linked_pr_ce = inv_life2["code_entities"][0]
+        assert linked_pr_ce["entity_id"] == "external-org/legacy-repo/254"
+        assert linked_pr_ce["repo_id"] == "external-org/legacy-repo"
+        assert linked_pr_ce["state"] == "merged"
+        assert linked_pr_ce["merged_at"] == "2026-02-12T14:00:00Z"
+        assert linked_pr_ce["title"] == "Redirected external PR for LIFE-2"
 
         # 3. cross_system_relationships surfaces external repo/redirect metadata for Jira OR repo/PR filter
         for filter_ids in (["LIFE-2"], ["external-org/legacy-repo"], ["external-org/legacy-repo/254"]):
