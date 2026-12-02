@@ -15,6 +15,7 @@ from shadow_orbit.provenance_dereference import (
     dereference_locator,
     dereference_provenance_ref,
 )
+from shadow_orbit.v0_review import POST_CUTOFF_EXCLUDED_NOTE
 from shadow_orbit.v0_store import (
     IdempotencyConflictError,
     ImmutableHistoryViolationError,
@@ -29,6 +30,21 @@ from shadow_orbit.validation import parse_aware_datetime
 
 def _ok(data: Any) -> dict[str, Any]:
     return {"ok": True, "data": data}
+
+
+def _format_scope_warning(
+    organization_key: str,
+    project_key: str,
+    siblings: list[str],
+) -> str:
+    """Explain single-project scoping and surface other sibling projects in the same org."""
+    total_projects = 1 + len(siblings)
+    sib_list = ", ".join(siblings)
+    return (
+        f"Results are scoped strictly to project '{project_key}' (1 of {total_projects} "
+        f"projects in org '{organization_key}'). Other projects in this org ({sib_list}) "
+        "were NOT included; call again with project_key='ALL' for organization-wide results."
+    )
 
 
 def _err(code: str, message: str) -> dict[str, Any]:
@@ -140,7 +156,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": (
             "Return compact, progressive-retrieval review metadata, source coverage, "
             "supporting facts, linkage overview, finding summaries, commitment counts, and limitation counts. "
-            "Pass project_key='*' or 'ALL' to aggregate across all projects in organization_key."
+            "Defaults to project_key='ALL' (single-tenant portfolio across organization_key); pass a specific project_key to scope to one project."
         ),
         "inputSchema": {
             "type": "object",
@@ -148,11 +164,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "organization_key": {"type": "string"},
                 "project_key": {
                     "type": "string",
-                    "description": "Single project key or '*'/'ALL' for full single-tenant portfolio summary.",
+                    "default": "ALL",
+                    "description": "Single project key or '*'/'ALL' (default) for full single-tenant portfolio summary.",
                 },
                 "review_label": {"type": "string"},
             },
-            "required": ["organization_key", "project_key", "review_label"],
+            "required": ["organization_key", "review_label"],
             "additionalProperties": False,
         },
     },
@@ -184,19 +201,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": (
             "Compare two persisted review snapshots: work-item deltas (including pre-existing "
             "newly_blocked), newly appeared vs. resolved findings, and commitment progression. "
-            "Supports project_key='*' or 'ALL' for single-tenant portfolio comparison."
+            "Defaults to project_key='ALL' for single-tenant portfolio comparison."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "organization_key": {"type": "string"},
-                "project_key": {"type": "string"},
+                "project_key": {
+                    "type": "string",
+                    "default": "ALL",
+                    "description": "Single project key or '*'/'ALL' (default) for single-tenant portfolio comparison.",
+                },
                 "prior_review_label": {"type": "string"},
                 "current_review_label": {"type": "string"},
             },
             "required": [
                 "organization_key",
-                "project_key",
                 "prior_review_label",
                 "current_review_label",
             ],
@@ -216,7 +236,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "organization_key": {"type": "string"},
-                "project_key": {"type": "string"},
+                "project_key": {
+                    "type": "string",
+                    "default": "ALL",
+                    "description": "Single project key or '*'/'ALL' (default) for organization-wide retrieval.",
+                },
                 "review_label": {"type": "string"},
                 "entity_ids": {
                     "type": ["array", "null"],
@@ -256,7 +280,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "include_structural_links": {"type": "boolean", "default": False},
                 "include_provenance": {"type": "boolean", "default": False},
             },
-            "required": ["organization_key", "project_key", "review_label"],
+            "required": ["organization_key", "review_label"],
             "additionalProperties": False,
         },
     },
@@ -954,7 +978,7 @@ class OrbitV0Toolkit:
             if not (isinstance(v, list) and k.endswith("_keys"))
         }
 
-        src_cov = proj.get("source_coverage") or {}
+        src_cov = dict(proj.get("source_coverage") or {})
         post_cutoff_count = int(
             src_cov.get("post_cutoff_excluded_count")
             or limitations.get("post_cutoff_excluded_count")
@@ -965,10 +989,35 @@ class OrbitV0Toolkit:
             or limitations.get("post_cutoff_excluded_keys")
             or []
         )
+        accepted_in_window = int(
+            compact_supporting_facts.get("accepted_in_window_work_item_count")
+            if compact_supporting_facts.get("accepted_in_window_work_item_count") is not None
+            else compact_supporting_facts.get("accepted_work_item_count", len(all_work_items))
+        )
+        missing_due_in_window = int(
+            compact_supporting_facts.get("missing_due_date_in_window_count")
+            if compact_supporting_facts.get("missing_due_date_in_window_count") is not None
+            else limitations.get("missing_due_date_count", compact_supporting_facts.get("missing_due_date_count", 0))
+        )
+        populated_due_entries = limitations.get("populated_due_date_work_item_keys")
+        if not isinstance(populated_due_entries, list):
+            populated_due_entries = [
+                {"key": str(row.get("key")), "due_at": str(row.get("due_at"))}
+                for row in sorted(all_work_items, key=lambda r: str(r.get("key") or ""))
+                if row.get("due_at") is not None
+            ][:50]
+        populated_due_in_window = int(
+            compact_supporting_facts.get("populated_due_date_in_window_count")
+            if compact_supporting_facts.get("populated_due_date_in_window_count") is not None
+            else max(0, accepted_in_window - missing_due_in_window)
+        )
+        compact_supporting_facts["accepted_in_window_work_item_count"] = accepted_in_window
+        compact_supporting_facts["missing_due_date_in_window_count"] = missing_due_in_window
+        compact_supporting_facts["populated_due_date_in_window_count"] = populated_due_in_window
 
         payload: dict[str, Any] = {
             "review": proj["review"],
-            "source_coverage": proj["source_coverage"],
+            "source_coverage": src_cov,
             "supporting_facts": compact_supporting_facts,
             "work_item_breakdowns": work_item_breakdowns,
             "work_item_digest": work_item_digest,
@@ -980,6 +1029,7 @@ class OrbitV0Toolkit:
                 "unlinked_work_item_keys": sorted(unlinked_item_keys)[:50],
                 "cross_repo_and_alias_links": cross_repo_and_alias_links,
             },
+            "populated_due_date_work_item_keys": populated_due_entries,
             "reopened_work_item_keys": sorted(reopened_work_item_keys),
             "post_cutoff_excluded_count": post_cutoff_count,
             "post_cutoff_excluded_keys": sorted(post_cutoff_keys),
@@ -1017,16 +1067,30 @@ class OrbitV0Toolkit:
                 "post_cutoff_excluded_count": post_cutoff_count,
             },
         }
+        if post_cutoff_count > 0 or post_cutoff_keys:
+            note = str(limitations.get("post_cutoff_excluded_note") or POST_CUTOFF_EXCLUDED_NOTE)
+            compact_supporting_facts["post_cutoff_excluded_note"] = note
+            src_cov["post_cutoff_excluded_note"] = note
+            payload["post_cutoff_excluded_note"] = note
         if sibling_projects:
             payload["sibling_projects_in_org"] = sibling_projects
+            payload["scope_warning"] = _format_scope_warning(
+                str(snap.get("organization_key") or (proj.get("review") or {}).get("organization_key") or ""),
+                project_key,
+                sibling_projects,
+            )
         return payload
 
     def get_review_summary(
         self,
         organization_key: str,
-        project_key: str,
-        review_label: str,
+        project_key: str = "ALL",
+        review_label: str = "",
     ) -> dict[str, Any]:
+        if not isinstance(review_label, str) or not review_label.strip():
+            return _err("INVALID_INPUT", "review_label must be a non-empty string.")
+        if project_key is None or not str(project_key).strip():
+            project_key = "ALL"
         if _is_portfolio_project_key(project_key):
             try:
                 snaps = self._load_portfolio_snapshots(organization_key, review_label)
@@ -1043,12 +1107,13 @@ class OrbitV0Toolkit:
             all_cross_links: list[dict[str, Any]] = []
             all_reopened_keys: list[str] = []
             all_post_cutoff_keys: list[str] = []
+            all_populated_due_keys: list[dict[str, Any]] = []
 
             merged_status: dict[str, int] = {}
             merged_cat: dict[str, int] = {}
             merged_prio: dict[str, int] = {}
             merged_pb: dict[str, int] = {}
-            merged_facts: dict[str, int] = {}
+            merged_facts: dict[str, Any] = {}
             merged_commits: dict[str, int] = {}
             merged_limits: dict[str, int] = {}
             merged_code_counts: dict[str, int] = {
@@ -1091,7 +1156,7 @@ class OrbitV0Toolkit:
                         bmap[k] = bmap.get(k, 0) + int(v)
                 for k, v in part["supporting_facts"].items():
                     if isinstance(v, int) and not isinstance(v, bool):
-                        merged_facts[k] = merged_facts.get(k, 0) + v
+                        merged_facts[k] = int(merged_facts.get(k, 0)) + v
                 if part["code_entity_counts"] is not None:
                     has_any_code_counts = True
                     for k, v in part["code_entity_counts"].items():
@@ -1110,6 +1175,7 @@ class OrbitV0Toolkit:
                 all_cross_links.extend(lo["cross_repo_and_alias_links"])
                 all_reopened_keys.extend(part["reopened_work_item_keys"])
                 all_post_cutoff_keys.extend(part["post_cutoff_excluded_keys"])
+                all_populated_due_keys.extend(part.get("populated_due_date_work_item_keys", []))
 
             assert first_review is not None and first_cov is not None
             first_review["project_key"] = project_key.strip()
@@ -1117,46 +1183,51 @@ class OrbitV0Toolkit:
             first_review["team_name"] = f"{organization_key} Portfolio ({len(snaps)} projects)"
             all_digest.sort(key=lambda r: str(r.get("key") or ""))
             all_cross_links.sort(key=lambda x: (str(x.get("work_item_key")), str(x.get("pr_id"))))
+            all_populated_due_keys.sort(key=lambda x: str(x.get("key") or ""))
             post_keys_sorted = sorted(set(all_post_cutoff_keys))
             post_cnt_total = max(merged_limits.get("post_cutoff_excluded_count", 0), len(post_keys_sorted))
             first_cov["post_cutoff_excluded_count"] = post_cnt_total
             first_cov["post_cutoff_excluded_keys"] = post_keys_sorted
 
-            return _ok(
-                {
-                    "review": first_review,
-                    "projects_included": sorted(snaps),
-                    "per_project": per_project,
-                    "source_coverage": first_cov,
-                    "supporting_facts": merged_facts,
-                    "work_item_breakdowns": {
-                        "by_status": {k: merged_status[k] for k in sorted(merged_status)},
-                        "by_status_category": {k: merged_cat[k] for k in sorted(merged_cat)},
-                        "by_priority": {k: merged_prio[k] for k in sorted(merged_prio)},
-                        "by_priority_band": {k: merged_pb[k] for k in sorted(merged_pb)},
-                    },
-                    "work_item_digest": all_digest[:60],
-                    "work_item_digest_total": total_items_count,
-                    "work_item_digest_truncated": total_items_count > 60,
-                    "linkage_overview": {
-                        "linked_work_item_count": linked_item_total,
-                        "unlinked_work_item_count": unlinked_item_total,
-                        "unlinked_work_item_keys": sorted(set(all_unlinked_keys))[:50],
-                        "cross_repo_and_alias_links": all_cross_links,
-                    },
-                    "reopened_work_item_keys": sorted(set(all_reopened_keys)),
-                    "post_cutoff_excluded_count": post_cnt_total,
-                    "post_cutoff_excluded_keys": post_keys_sorted,
-                    "code_entity_counts": merged_code_counts if has_any_code_counts else None,
-                    "pull_request_summaries": all_prs[:40],
-                    "pull_requests_truncated": len(all_prs) > 40,
-                    "unresolved_reference_summary": all_unres[:30],
-                    "suppressed_track_b_summaries": all_sup_b[:30],
-                    "finding_summaries": all_findings,
-                    "commitment_counts": merged_commits,
-                    "limitation_counts": merged_limits,
-                }
-            )
+            portfolio_data: dict[str, Any] = {
+                "review": first_review,
+                "projects_included": sorted(snaps),
+                "per_project": per_project,
+                "source_coverage": first_cov,
+                "supporting_facts": merged_facts,
+                "work_item_breakdowns": {
+                    "by_status": {k: merged_status[k] for k in sorted(merged_status)},
+                    "by_status_category": {k: merged_cat[k] for k in sorted(merged_cat)},
+                    "by_priority": {k: merged_prio[k] for k in sorted(merged_prio)},
+                    "by_priority_band": {k: merged_pb[k] for k in sorted(merged_pb)},
+                },
+                "work_item_digest": all_digest[:60],
+                "work_item_digest_total": total_items_count,
+                "work_item_digest_truncated": total_items_count > 60,
+                "linkage_overview": {
+                    "linked_work_item_count": linked_item_total,
+                    "unlinked_work_item_count": unlinked_item_total,
+                    "unlinked_work_item_keys": sorted(set(all_unlinked_keys))[:50],
+                    "cross_repo_and_alias_links": all_cross_links,
+                },
+                "populated_due_date_work_item_keys": all_populated_due_keys[:50],
+                "reopened_work_item_keys": sorted(set(all_reopened_keys)),
+                "post_cutoff_excluded_count": post_cnt_total,
+                "post_cutoff_excluded_keys": post_keys_sorted,
+                "code_entity_counts": merged_code_counts if has_any_code_counts else None,
+                "pull_request_summaries": all_prs[:40],
+                "pull_requests_truncated": len(all_prs) > 40,
+                "unresolved_reference_summary": all_unres[:30],
+                "suppressed_track_b_summaries": all_sup_b[:30],
+                "finding_summaries": all_findings,
+                "commitment_counts": merged_commits,
+                "limitation_counts": merged_limits,
+            }
+            if post_cnt_total > 0 or post_keys_sorted:
+                first_cov["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
+                merged_facts["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
+                portfolio_data["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
+            return _ok(portfolio_data)
 
         try:
             snap = self._store.load_review_snapshot(
@@ -1493,15 +1564,24 @@ class OrbitV0Toolkit:
         }
         if sibling_projects:
             out_payload["sibling_projects_in_org"] = sibling_projects
+            out_payload["scope_warning"] = _format_scope_warning(
+                organization_key, project_key, sibling_projects
+            )
         return out_payload
 
     def compare_review_periods(
         self,
         organization_key: str,
-        project_key: str,
-        prior_review_label: str,
-        current_review_label: str,
+        project_key: str = "ALL",
+        prior_review_label: str = "",
+        current_review_label: str = "",
     ) -> dict[str, Any]:
+        if not isinstance(prior_review_label, str) or not prior_review_label.strip():
+            return _err("INVALID_INPUT", "prior_review_label must be a non-empty string.")
+        if not isinstance(current_review_label, str) or not current_review_label.strip():
+            return _err("INVALID_INPUT", "current_review_label must be a non-empty string.")
+        if project_key is None or not str(project_key).strip():
+            project_key = "ALL"
         if prior_review_label == current_review_label:
             return _err(
                 "INVALID_INPUT",
@@ -2401,8 +2481,8 @@ class OrbitV0Toolkit:
     def investigate_delivery_question(
         self,
         organization_key: str,
-        project_key: str,
-        review_label: str,
+        project_key: str = "ALL",
+        review_label: str = "",
         entity_ids: list[str] | tuple[str, ...] | None = None,
         status_categories: list[str] | tuple[str, ...] | None = None,
         text_query: str | None = None,
@@ -2417,6 +2497,10 @@ class OrbitV0Toolkit:
         has_approved_review: bool | None = None,
         has_changes_requested: bool | None = None,
     ) -> dict[str, Any]:
+        if not isinstance(review_label, str) or not review_label.strip():
+            return _err("INVALID_INPUT", "review_label must be a non-empty string.")
+        if project_key is None or not str(project_key).strip():
+            project_key = "ALL"
         if entity_ids is not None:
             if not isinstance(entity_ids, (list, tuple)) or not all(
                 isinstance(x, str) for x in entity_ids
@@ -2501,6 +2585,7 @@ class OrbitV0Toolkit:
         query_lower = text_query.strip().lower() if text_query and text_query.strip() else None
 
         is_portfolio = _is_portfolio_project_key(project_key)
+        siblings: list[str] = []
         try:
             if is_portfolio:
                 snaps_map = self._load_portfolio_snapshots(organization_key, review_label)
@@ -2510,6 +2595,12 @@ class OrbitV0Toolkit:
                     self._store.load_review_snapshot(
                         organization_key, project_key, review_label
                     )
+                ]
+                siblings = [
+                    p
+                    for p in self._store.list_projects(organization_key)
+                    if p != project_key
+                    and review_label in self._store.list_review_labels(organization_key, p)
                 ]
         except Exception as exc:
             return self._map_store_error(
@@ -2667,6 +2758,11 @@ class OrbitV0Toolkit:
         if is_portfolio:
             data_out["projects_included"] = sorted(
                 {str((s["projection"].get("review") or {}).get("project_key") or s.get("project_key") or "") for s in snaps_ordered}
+            )
+        elif siblings:
+            data_out["sibling_projects_in_org"] = siblings
+            data_out["scope_warning"] = _format_scope_warning(
+                organization_key, project_key, siblings
             )
         return _ok(data_out)
 

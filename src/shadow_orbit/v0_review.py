@@ -69,6 +69,11 @@ DEFAULT_OUT_OF_BAND_NOTE = (
     "Out-of-band channels (deployment telemetry, CI/CD logs, chat, and "
     "client email or verbal approvals) are not captured."
 )
+POST_CUTOFF_EXCLUDED_NOTE = (
+    "Excluded post-cutoff items were created after source_cutoff_at; "
+    "their fields (including due_at and resolution) are not evaluated in this "
+    "cutoff snapshot and must not be inferred."
+)
 
 _RULE_PHRASES: dict[str, str] = {
     "BLOCKED_HIGH_PRIORITY": "blocked high-priority work",
@@ -936,9 +941,18 @@ def _build_limitations_section(
             }
         )
 
+    in_window_count = len(normalized_jira.work_items)
     missing_due_keys = sorted(
         item.key for item in normalized_jira.work_items if item.due_at is None
     )
+    populated_due_items = sorted(
+        (item for item in normalized_jira.work_items if item.due_at is not None),
+        key=lambda item: item.key,
+    )
+    populated_due_entries = [
+        {"key": item.key, "due_at": _iso(item.due_at)}  # type: ignore[arg-type]
+        for item in populated_due_items[:50]
+    ]
     if missing_due_keys:
         conditions.append(
             {
@@ -947,8 +961,8 @@ def _build_limitations_section(
                 "affected_keys": missing_due_keys,
                 "count": len(missing_due_keys),
                 "message": (
-                    f"{len(missing_due_keys)} work item(s) have no due_at timestamp; "
-                    "overdue evaluation is unavailable for those items."
+                    f"{len(missing_due_keys)} of {in_window_count} accepted in-window work item(s) "
+                    "have no due_at timestamp; overdue evaluation is unavailable for those items."
                 ),
             }
         )
@@ -1028,7 +1042,7 @@ def _build_limitations_section(
             }
         )
 
-    return {
+    out: dict[str, Any] = {
         "condition_count": len(conditions),
         "conditions": conditions,
         "quarantined_record_count": len(quarantined),
@@ -1039,6 +1053,8 @@ def _build_limitations_section(
         "data_quality_conditions": data_quality_conditions,
         "missing_due_date_count": len(missing_due_keys),
         "missing_due_date_keys": missing_due_keys,
+        "populated_due_date_count": len(populated_due_items),
+        "populated_due_date_work_item_keys": populated_due_entries,
         "suppressed_track_a_count": len(suppressed_a),
         "suppressed_track_a_evaluations": suppressed_a,
         "suppressed_track_b_count": len(suppressed_b),
@@ -1048,6 +1064,9 @@ def _build_limitations_section(
         "source_coverage_gaps": coverage_gaps,
         "out_of_band_note": source_coverage.out_of_band_note,
     }
+    if source_coverage.post_cutoff_excluded_count > 0 or source_coverage.post_cutoff_excluded_keys:
+        out["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
+    return out
 
 
 def _repo_id_from_pr_entity_id(entity_id: str | None) -> str | None:
@@ -1493,8 +1512,15 @@ def build_v0_review_projection(
     work_items_index = _work_item_index_rows(in_window_jira, evidence_bundle=evidence_bundle)
     reopened_count = sum(1 for r in work_items_index if r.get("reopen_count", 0) > 0)
     supporting_facts = dict(calculate_supporting_facts(in_window_jira))
+    supporting_facts["accepted_in_window_work_item_count"] = len(in_window_jira.work_items)
+    supporting_facts["missing_due_date_in_window_count"] = limitations_section["missing_due_date_count"]
+    supporting_facts["populated_due_date_in_window_count"] = limitations_section["populated_due_date_count"]
     supporting_facts["reopened_work_item_count"] = reopened_count
     supporting_facts["post_cutoff_excluded_count"] = effective_source_coverage.post_cutoff_excluded_count
+    source_cov_dict = effective_source_coverage.to_dict()
+    if effective_source_coverage.post_cutoff_excluded_count > 0 or effective_source_coverage.post_cutoff_excluded_keys:
+        supporting_facts["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
+        source_cov_dict["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
 
     org = raw_doc.get("organization", {})
     team = raw_doc.get("team", {})
@@ -1531,7 +1557,7 @@ def build_v0_review_projection(
                 sorted(config.get("status_mapping", {}).items())
             ),
         },
-        "source_coverage": effective_source_coverage.to_dict(),
+        "source_coverage": source_cov_dict,
         "supporting_facts": supporting_facts,
         "work_items_index": work_items_index,
         "track_a_findings": track_a_findings,
@@ -1693,6 +1719,8 @@ def render_v0_review_markdown(projection: dict[str, Any]) -> str:
         )
     for gap in limitations.get("source_coverage_gaps", []):
         lines.append(f"- Source gap (`{gap['source_kind']}`={gap['status']}): {gap['message']}")
+    if limitations.get("post_cutoff_excluded_note"):
+        lines.append(f"- {limitations['post_cutoff_excluded_note']}")
     lines.append(f"- {limitations.get('out_of_band_note')}")
 
     return "\n".join(lines).rstrip() + "\n"
