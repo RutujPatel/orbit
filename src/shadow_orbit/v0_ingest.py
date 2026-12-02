@@ -26,7 +26,7 @@ from shadow_orbit.github_relationships import resolve_github_relationships
 from shadow_orbit.github_validation import validate_github_fixture
 from shadow_orbit.jira_evidence_adapter import adapt_jira_evidence
 from shadow_orbit.normalization import normalize_fixture
-from shadow_orbit.types import NormalizedFixture
+from shadow_orbit.types import NormalizedFixture, WorkItem
 from shadow_orbit.v0_review import (
     DEFAULT_OUT_OF_BAND_NOTE,
     SourceCoverage,
@@ -86,6 +86,38 @@ def ingest_v0_snapshot(
     validated_jira = validate_fixture(jira_doc)
     normalized_jira = normalize_fixture(validated_jira)
 
+    source_cutoff = normalized_jira.review_period.source_cutoff_at
+    post_cutoff_items: list[WorkItem] = [
+        item for item in normalized_jira.work_items if item.created_at > source_cutoff
+    ]
+    raw_completeness = jira_doc.get("source_completeness") or {}
+    declared_post_cutoff = (
+        raw_completeness.get("post_cutoff_excluded_keys")
+        if isinstance(raw_completeness.get("post_cutoff_excluded_keys"), list)
+        else []
+    )
+    post_cutoff_keys = tuple(
+        sorted({*(str(k) for k in declared_post_cutoff if k), *(w.key for w in post_cutoff_items)})
+    )
+    declared_post_count = raw_completeness.get("post_cutoff_excluded_count")
+    post_cutoff_count = max(
+        int(declared_post_count) if isinstance(declared_post_count, int) and declared_post_count >= 0 else 0,
+        len(post_cutoff_keys),
+    )
+    in_window_normalized_jira = (
+        NormalizedFixture(
+            raw_document=normalized_jira.raw_document,
+            review_period=normalized_jira.review_period,
+            work_items=tuple(
+                item for item in normalized_jira.work_items if item.created_at <= source_cutoff
+            ),
+            quarantined_records=normalized_jira.quarantined_records,
+            data_quality_conditions=normalized_jira.data_quality_conditions,
+        )
+        if post_cutoff_items
+        else normalized_jira
+    )
+
     org_key = jira_doc["organization"]["external_key"]
     project_key = jira_doc["project"]["project_key"]
     review_label = normalized_jira.review_period.label
@@ -94,7 +126,7 @@ def ingest_v0_snapshot(
     resolved_jira_status: SourceCoverageStatus = (
         jira_status
         if jira_status is not None
-        else ("OBSERVED" if len(normalized_jira.work_items) > 0 else "EMPTY")
+        else ("OBSERVED" if len(in_window_normalized_jira.work_items) > 0 else "EMPTY")
     )
 
     evidence_bundle: EvidenceBundle | None = None
@@ -112,7 +144,7 @@ def ingest_v0_snapshot(
 
         jira_instance = SourceInstance("jira", site_id)
         j_ctx, j_obs, j_qi = adapt_jira_evidence(
-            normalized_jira,
+            in_window_normalized_jira,
             source_instance=jira_instance,
             observation_id=f"obs-jira-{review_label}",
             fixture_id=jira_doc["fixture_id"],
@@ -198,11 +230,13 @@ def ingest_v0_snapshot(
         github_status=resolved_github_status,
         source_cutoff_at=normalized_jira.review_period.source_cutoff_at,
         out_of_band_note=out_of_band_note or DEFAULT_OUT_OF_BAND_NOTE,
+        post_cutoff_excluded_count=post_cutoff_count,
+        post_cutoff_excluded_keys=post_cutoff_keys,
     )
 
     projection = build_v0_review_projection(
         validated_jira=validated_jira,
-        normalized_jira=normalized_jira,
+        normalized_jira=in_window_normalized_jira,
         source_coverage=source_coverage,
         evidence_bundle=evidence_bundle,
         fixtures_by_id=fixtures_by_id,

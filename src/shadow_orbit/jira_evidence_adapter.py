@@ -34,6 +34,7 @@ from shadow_orbit.evidence_types import (
     QualityIssue,
     SourceInstance,
 )
+from shadow_orbit.normalization import canonicalize_status_category
 from shadow_orbit.types import (
     DataQualityCondition,
     NormalizedFixture,
@@ -44,6 +45,7 @@ from shadow_orbit.types import (
 
 _QUALITY_CODE_MAP: dict[str, str] = {
     "UNKNOWN_STATUS": "unsupported_value",
+    "UNSUPPORTED_STATUS_CATEGORY": "unsupported_value",
     "UNKNOWN_PRIORITY": "unsupported_value",
     "PARTIAL_HISTORY": "incomplete",
     "INVALID_OPTIONAL_TIMESTAMP": "invalid",
@@ -307,11 +309,12 @@ def adapt_jira_evidence(
     for work_item in normalized.work_items:
         key = work_item.key
 
+        canon_status_cat, _ = canonicalize_status_category(work_item.status_category)
         state = JiraIssueState(
             key=key,
             source_status=work_item.source_status,
             source_priority=work_item.source_priority,
-            status_category=work_item.status_category,
+            status_category=canon_status_cat,
             priority_band=work_item.priority_band,
             assignee=work_item.assignee,
             created_at=work_item.created_at,
