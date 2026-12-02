@@ -845,3 +845,173 @@ class TestWave3AEngineHardening:
         assert [w["key"] for w in inv_data["work_items"]] == ["CORE-1"]
         assert inv_data["filters_applied"]["linkage_filter"] == "unlinked"
         assert inv_data["filters_applied"]["had_reopen_cycle"] is True
+
+    def test_wave3c_denominator_clarity_post_cutoff_note_and_due_date_keys(self, tmp_path: Path) -> None:
+        from shadow_orbit.v0_review import POST_CUTOFF_EXCLUDED_NOTE
+
+        jira_doc = _make_jira_doc(
+            org_key="acme",
+            project_key="KAN",
+            label="2026-W06",
+            work_items=[
+                {
+                    "source_id": "1", "key": "KAN-1", "title": "In window with due date",
+                    "item_type": "Story", "priority": "Major", "status": "Open",
+                    "created_at": "2026-02-01T10:00:00Z", "updated_at": "2026-02-02T10:00:00Z",
+                    "due_at": "2026-02-12T00:00:00Z",
+                    "planned_at_period_start": True, "history_complete": True, "changes": [],
+                },
+                {
+                    "source_id": "2", "key": "KAN-2", "title": "In window missing due date",
+                    "item_type": "Task", "priority": "Major", "status": "In Progress",
+                    "created_at": "2026-02-03T10:00:00Z", "updated_at": "2026-02-04T10:00:00Z",
+                    "due_at": None,
+                    "planned_at_period_start": True, "history_complete": True, "changes": [],
+                },
+                {
+                    "source_id": "3", "key": "KAN-3", "title": "Created after cutoff",
+                    "item_type": "Task", "priority": "Major", "status": "Done",
+                    "created_at": "2026-02-15T10:00:00Z", "updated_at": "2026-02-16T10:00:00Z",
+                    "resolved_at": "2026-02-16T10:00:00Z", "due_at": "2026-02-20T00:00:00Z",
+                    "planned_at_period_start": False, "history_complete": True, "changes": [],
+                },
+            ],
+        )
+        store = LocalOrbitStore(tmp_path / "store")
+        ingest_res = ingest_v0_snapshot(store=store, jira_fixture_path=_write_json(tmp_path / "j.json", jira_doc))
+        proj = ingest_res["projection"]
+        miss_cond = next(c for c in proj["limitations"]["conditions"] if c["code"] == "MISSING_DUE_DATES")
+        assert "1 of 2 accepted in-window work item(s) have no due_at timestamp" in miss_cond["message"]
+        assert proj["limitations"]["post_cutoff_excluded_note"] == POST_CUTOFF_EXCLUDED_NOTE
+        assert POST_CUTOFF_EXCLUDED_NOTE in ingest_res["markdown"]
+
+        toolkit = OrbitV0Toolkit(store)
+        summ = toolkit.get_review_summary(organization_key="acme", review_label="2026-W06")["data"]
+        sf = summ["supporting_facts"]
+        assert sf["accepted_in_window_work_item_count"] == 2
+        assert sf["missing_due_date_in_window_count"] == 1
+        assert sf["populated_due_date_in_window_count"] == 1
+        assert not any(k.endswith("_keys") for k in sf)
+        assert summ["populated_due_date_work_item_keys"] == [
+            {"key": "KAN-1", "due_at": "2026-02-12T00:00:00Z"}
+        ]
+        assert summ["post_cutoff_excluded_count"] == 1
+        assert summ["post_cutoff_excluded_keys"] == ["KAN-3"]
+        assert summ["post_cutoff_excluded_note"] == POST_CUTOFF_EXCLUDED_NOTE
+        assert summ["source_coverage"]["post_cutoff_excluded_note"] == POST_CUTOFF_EXCLUDED_NOTE
+
+    def test_wave3c_default_portfolio_scope_warning_and_mcp_optional_project_key(self, tmp_path: Path) -> None:
+        store_dir = tmp_path / "scope_store"
+        store = LocalOrbitStore(store_dir)
+        for pk, w1_status, w2_status in (("CORE", "Open", "Done"), ("OPS", "Open", "Open")):
+            w1 = _make_jira_doc(
+                org_key="org-a", project_key=pk, label="2026-W05",
+                starts_at="2026-01-25T00:00:00Z", ends_at_exclusive="2026-02-01T00:00:00Z",
+                review_cutoff_at="2026-01-31T23:59:59Z",
+                work_items=[
+                    {
+                        "source_id": "1", "key": f"{pk}-1", "title": f"{pk} item",
+                        "item_type": "Task", "priority": "Medium", "status": w1_status,
+                        "created_at": "2026-01-26T10:00:00Z", "updated_at": "2026-01-26T10:00:00Z",
+                        "planned_at_period_start": True, "history_complete": True, "changes": [],
+                    }
+                ],
+            )
+            w2 = _make_jira_doc(
+                org_key="org-a", project_key=pk, label="2026-W06",
+                work_items=[
+                    {
+                        "source_id": "1", "key": f"{pk}-1", "title": f"{pk} item",
+                        "item_type": "Task", "priority": "Medium", "status": w2_status,
+                        "created_at": "2026-01-26T10:00:00Z", "updated_at": "2026-02-05T10:00:00Z",
+                        "resolved_at": "2026-02-05T10:00:00Z" if w2_status == "Done" else None,
+                        "planned_at_period_start": True, "history_complete": True,
+                        "changes": ([{"field": "status", "from": "Open", "to": "Done", "changed_at": "2026-02-05T10:00:00Z"}] if w2_status == "Done" else []),
+                    }
+                ],
+            )
+            ingest_v0_snapshot(store=store, jira_fixture_path=_write_json(tmp_path / f"{pk}_w1.json", w1))
+            ingest_v0_snapshot(
+                store=store,
+                jira_fixture_path=_write_json(tmp_path / f"{pk}_w2.json", w2),
+                prior_jira_fixture_path=_write_json(tmp_path / f"{pk}_w1_prior.json", w1),
+            )
+        beta_doc = _make_jira_doc(
+            org_key="org-b", project_key="PRIV", label="2026-W06",
+            work_items=[
+                {
+                    "source_id": "9", "key": "PRIV-1", "title": "Isolated",
+                    "item_type": "Task", "priority": "Low", "status": "Open",
+                    "created_at": "2026-02-01T10:00:00Z", "updated_at": "2026-02-01T10:00:00Z",
+                    "planned_at_period_start": True, "history_complete": True, "changes": [],
+                }
+            ],
+        )
+        ingest_v0_snapshot(store=store, jira_fixture_path=_write_json(tmp_path / "beta.json", beta_doc))
+
+        toolkit = OrbitV0Toolkit(store)
+        # Default project_key="ALL" works without passing project_key across all 3 read tools
+        def_sum = toolkit.get_review_summary(organization_key="org-a", review_label="2026-W06")["data"]
+        assert def_sum["projects_included"] == ["CORE", "OPS"]
+        assert "scope_warning" not in def_sum
+
+        def_cmp = toolkit.compare_review_periods(
+            organization_key="org-a", prior_review_label="2026-W05", current_review_label="2026-W06"
+        )["data"]
+        assert def_cmp["projects_included"] == ["CORE", "OPS"]
+        assert "scope_warning" not in def_cmp
+
+        def_inv = toolkit.investigate_delivery_question(organization_key="org-a", review_label="2026-W06")["data"]
+        assert def_inv["projects_included"] == ["CORE", "OPS"]
+        assert "scope_warning" not in def_inv
+
+        # Single-project queries in multi-project org include explicit scope_warning + siblings
+        for res_data in (
+            toolkit.get_review_summary("org-a", "CORE", "2026-W06")["data"],
+            toolkit.compare_review_periods("org-a", "CORE", "2026-W05", "2026-W06")["data"],
+            toolkit.investigate_delivery_question("org-a", "CORE", "2026-W06")["data"],
+        ):
+            assert res_data["sibling_projects_in_org"] == ["OPS"]
+            warn = res_data["scope_warning"]
+            assert "Results are scoped strictly to project 'CORE' (1 of 2 projects in org 'org-a')." in warn
+            assert "Other projects in this org (OPS) were NOT included; call again with project_key='ALL'" in warn
+            assert "PRIV" not in warn
+
+        # Single-project org emits neither sibling_projects_in_org nor scope_warning
+        beta_sum = toolkit.get_review_summary("org-b", "PRIV", "2026-W06")["data"]
+        assert "sibling_projects_in_org" not in beta_sum
+        assert "scope_warning" not in beta_sum
+
+        # Live MCP stdio tools/list & tools/call omitting project_key cleanly default to "ALL"
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "get_review_summary", "arguments": {"organization_key": "org-a", "review_label": "2026-W06"}},
+            },
+            {
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "investigate_delivery_question", "arguments": {"organization_key": "org-a", "review_label": "2026-W06"}},
+            },
+            {
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "compare_review_periods", "arguments": {"organization_key": "org-a", "prior_review_label": "2026-W05", "current_review_label": "2026-W06"}},
+            },
+        ]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO_ROOT / "src")
+        proc = subprocess.run(
+            [sys.executable, "-m", "shadow_orbit.v0_mcp_server", "--store-dir", str(store_dir)],
+            input="\n".join(json.dumps(r) for r in reqs) + "\n",
+            text=True, capture_output=True, env=env, timeout=15, check=True,
+        )
+        replies = [json.loads(ln) for ln in proc.stdout.strip().splitlines() if ln.strip()]
+        tmap = {t["name"]: t for t in replies[1]["result"]["tools"]}
+        for tname in ("get_review_summary", "compare_review_periods", "investigate_delivery_question"):
+            assert "project_key" not in tmap[tname]["inputSchema"]["required"]
+            assert tmap[tname]["inputSchema"]["properties"]["project_key"]["default"] == "ALL"
+        for idx in (2, 3, 4):
+            assert replies[idx]["result"]["isError"] is False
+            assert replies[idx]["result"]["structuredContent"]["data"]["projects_included"] == ["CORE", "OPS"]
+
