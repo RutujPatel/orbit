@@ -30,6 +30,7 @@ from shadow_orbit.evidence_types import (
     serialize_quality_issue,
 )
 from shadow_orbit.human_state import Commitment, PriorHumanState
+from shadow_orbit.normalization import canonicalize_status_category
 from shadow_orbit.temporal import (
     blocked_since,
     completion_time,
@@ -93,7 +94,9 @@ def _iso_or_none(value: datetime | None) -> str | None:
     return _iso(value) if value is not None else None
 
 
-def _display_date(value: datetime) -> str:
+def _display_date(value: datetime, *, reference: datetime | None = None) -> str:
+    if reference is not None and value.year != reference.year:
+        return f"{value.day} {value.strftime('%B')} {value.year}"
     return f"{value.day} {value.strftime('%B')}"
 
 
@@ -111,6 +114,8 @@ class SourceCoverage:
     github_status: SourceCoverageStatus
     source_cutoff_at: datetime | None = None
     out_of_band_note: str = DEFAULT_OUT_OF_BAND_NOTE
+    post_cutoff_excluded_count: int = 0
+    post_cutoff_excluded_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.jira_status not in VALID_SOURCE_COVERAGE_STATUSES:
@@ -127,6 +132,12 @@ class SourceCoverage:
             _require_aware_datetime(self.source_cutoff_at, "source_cutoff_at")
         if not isinstance(self.out_of_band_note, str) or not self.out_of_band_note.strip():
             raise ValueError("out_of_band_note must be a non-empty string.")
+        if type(self.post_cutoff_excluded_count) is not int or self.post_cutoff_excluded_count < 0:
+            raise ValueError("post_cutoff_excluded_count must be a non-negative integer.")
+        if not isinstance(self.post_cutoff_excluded_keys, tuple) or not all(
+            isinstance(k, str) for k in self.post_cutoff_excluded_keys
+        ):
+            raise ValueError("post_cutoff_excluded_keys must be a tuple of strings.")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -134,6 +145,8 @@ class SourceCoverage:
             "github_status": self.github_status,
             "source_cutoff_at": _iso_or_none(self.source_cutoff_at),
             "out_of_band_note": self.out_of_band_note,
+            "post_cutoff_excluded_count": self.post_cutoff_excluded_count,
+            "post_cutoff_excluded_keys": list(self.post_cutoff_excluded_keys),
         }
 
 
@@ -385,7 +398,7 @@ def _compute_generic_work_item_deltas(
                         "subject_key": key,
                         "deterministic_explanation": (
                             f"{key} was created on "
-                            f"{_display_date(current_item.created_at)} "
+                            f"{_display_date(current_item.created_at, reference=current.review_period.review_cutoff_at)} "
                             "during this review period."
                         ),
                         "previous_values": None,
@@ -416,7 +429,7 @@ def _compute_generic_work_item_deltas(
                         "deterministic_explanation": (
                             f"{key} transitioned from {blocked_change.from_value} to "
                             f"{current_item.source_status} on "
-                            f"{_display_date(blocked_change.changed_at)} and remained blocked "
+                            f"{_display_date(blocked_change.changed_at, reference=current.review_period.review_cutoff_at)} and remained blocked "
                             "at the current source snapshot."
                         ),
                         "previous_values": {"status": blocked_change.from_value},
@@ -448,7 +461,7 @@ def _compute_generic_work_item_deltas(
                     "subject_key": key,
                     "deterministic_explanation": (
                         f"{key} moved from {prior_item.source_status} to "
-                        f"{current_item.source_status} on {_display_date(completed_at)} "
+                        f"{current_item.source_status} on {_display_date(completed_at, reference=current.review_period.review_cutoff_at)} "
                         "and became completed during this review period."
                     ),
                     "previous_values": {
@@ -484,7 +497,7 @@ def _compute_generic_work_item_deltas(
                     explanation = (
                         f"{key} moved from {blocked_change.from_value} to "
                         f"{current_item.source_status} on "
-                        f"{_display_date(blocked_change.changed_at)} and became blocked "
+                        f"{_display_date(blocked_change.changed_at, reference=current.review_period.review_cutoff_at)} and became blocked "
                         "in the current source snapshot."
                     )
                     ev_refs = [
@@ -542,7 +555,7 @@ def _compute_generic_work_item_deltas(
                     "deterministic_explanation": (
                         f"{key} changed from {prior_item.source_status} to "
                         f"{current_item.source_status} on "
-                        f"{_display_date(unblocked_change.changed_at)} and was no longer "
+                        f"{_display_date(unblocked_change.changed_at, reference=current.review_period.review_cutoff_at)} and was no longer "
                         "blocked in the current source snapshot."
                     ),
                     "previous_values": {
@@ -572,9 +585,16 @@ def _compute_generic_work_item_deltas(
             ]
             if due_changes:
                 due_change = max(due_changes, key=lambda c: c.changed_at)
-                prior_text = _display_date(prior_item.due_at) if prior_item.due_at else None
+                cutoff_ref = current.review_period.review_cutoff_at
+                prior_text = (
+                    _display_date(prior_item.due_at, reference=cutoff_ref)
+                    if prior_item.due_at
+                    else None
+                )
                 current_text = (
-                    _display_date(current_item.due_at) if current_item.due_at else None
+                    _display_date(current_item.due_at, reference=cutoff_ref)
+                    if current_item.due_at
+                    else None
                 )
                 if prior_text and current_text:
                     due_explanation = (
@@ -993,11 +1013,28 @@ def _build_limitations_section(
             }
         )
 
+    if source_coverage.post_cutoff_excluded_count > 0 or source_coverage.post_cutoff_excluded_keys:
+        conditions.append(
+            {
+                "code": "POST_CUTOFF_EXCLUDED",
+                "subject_key": None,
+                "affected_keys": list(source_coverage.post_cutoff_excluded_keys),
+                "count": source_coverage.post_cutoff_excluded_count,
+                "message": (
+                    f"{source_coverage.post_cutoff_excluded_count} work item(s) created after "
+                    f"source_cutoff_at ({_iso_or_none(source_coverage.source_cutoff_at)}) were "
+                    "excluded from this cutoff snapshot."
+                ),
+            }
+        )
+
     return {
         "condition_count": len(conditions),
         "conditions": conditions,
         "quarantined_record_count": len(quarantined),
         "quarantined_records": quarantined,
+        "post_cutoff_excluded_count": source_coverage.post_cutoff_excluded_count,
+        "post_cutoff_excluded_keys": list(source_coverage.post_cutoff_excluded_keys),
         "data_quality_condition_count": len(data_quality_conditions),
         "data_quality_conditions": data_quality_conditions,
         "missing_due_date_count": len(missing_due_keys),
@@ -1013,9 +1050,252 @@ def _build_limitations_section(
     }
 
 
-def _work_item_index_rows(fixture: NormalizedFixture) -> list[dict[str, Any]]:
+def _repo_id_from_pr_entity_id(entity_id: str | None) -> str | None:
+    if not entity_id or "/" not in entity_id:
+        return None
+    parts = [p for p in str(entity_id).split("/") if p]
+    if len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    return None
+
+
+def _extract_reopen_events(
+    item: WorkItem,
+    *,
+    status_mapping: dict[str, str],
+    source_cutoff_at: datetime,
+) -> list[dict[str, str]]:
+    """Detect chronological reopen cycles (done -> non-done / 'Reopened') up to cutoff."""
+    events: list[dict[str, str]] = []
+    status_changes = sorted(
+        (
+            ch
+            for ch in item.changes
+            if ch.field == "status" and ch.changed_at <= source_cutoff_at
+        ),
+        key=lambda c: (c.changed_at, str(c.from_value), str(c.to_value)),
+    )
+    for ch in status_changes:
+        from_val = str(ch.from_value or "")
+        to_val = str(ch.to_value or "")
+        from_cat, _ = canonicalize_status_category(status_mapping.get(from_val, "unknown"))
+        to_cat, _ = canonicalize_status_category(status_mapping.get(to_val, "unknown"))
+        is_reopened_label = to_val.strip().lower() == "reopened"
+        if (from_cat == "done" and (to_cat in {"todo", "in_progress", "blocked"} or is_reopened_label)) or (
+            is_reopened_label and to_cat != "done"
+        ):
+            events.append(
+                {
+                    "at": _iso(ch.changed_at),
+                    "from_status": from_val,
+                    "to_status": to_val,
+                }
+            )
+    return events
+
+
+def _extract_work_item_linkage_metadata(
+    fixture: NormalizedFixture,
+    evidence_bundle: EvidenceBundle | None,
+) -> dict[str, dict[str, Any]]:
+    """Compute per-work-item PR linkage and cross-repo/alias metadata from EvidenceBundle."""
+    work_keys = {w.key for w in fixture.work_items}
+    raw_doc = fixture.raw_document
+    org_key_lower = str((raw_doc.get("organization") or {}).get("external_key") or "").strip().lower()
+    proj_key_lower = str((raw_doc.get("project") or {}).get("project_key") or "").strip().lower()
+
+    empty_meta = lambda: {
+        "linked_pr_count": 0,
+        "linked_pr_ids": [],
+        "linked_repos": [],
+        "has_merged_pr": False,
+        "has_open_pr": False,
+        "has_closed_unmerged_pr": False,
+        "cross_repo_or_alias_links": [],
+    }
+    if evidence_bundle is None:
+        return {k: empty_meta() for k in work_keys}
+
+    pr_info: dict[str, dict[str, Any]] = {}
+    repo_counts: dict[str, int] = {}
+    owner_counts: dict[str, int] = {}
+    for obs in evidence_bundle.observations:
+        ref = obs.entity_ref
+        kind = ref.entity_kind
+        st = obs.observed_state
+        change_type = getattr(st, "change_type", None)
+        if kind != "github_pull_request" and not (kind == "code_change" and change_type == "pull_request"):
+            continue
+        pr_id = ref.entity_id
+        repo_id = _repo_id_from_pr_entity_id(pr_id)
+        pr_state = str(getattr(st, "state", "") or "").lower()
+        merged_at = getattr(st, "merged_at", None)
+        pr_info[pr_id] = {
+            "repo_id": repo_id,
+            "state": pr_state,
+            "merged_at": merged_at,
+        }
+        if repo_id:
+            repo_counts[repo_id] = repo_counts.get(repo_id, 0) + 1
+            owner = repo_id.split("/", 1)[0].lower()
+            owner_counts[owner] = owner_counts.get(owner, 0) + 1
+
+    repo_redirect_status: dict[str, str] = {}
+    for rrel in evidence_bundle.repository_relationships:
+        src_repo = rrel.source_repository.entity_id
+        rstatus = rrel.family_payload.get("redirect_status") or rrel.relationship_type
+        if src_repo and rstatus:
+            repo_redirect_status[src_repo] = str(rstatus)
+
+    alignment_meta: dict[tuple[str, str], dict[str, Any]] = {}
+    for al in evidence_bundle.cross_system_alignments:
+        w_id = al.subject_ref.entity_id
+        p_id = al.corroborating_ref.entity_id
+        rationale = str(al.rationale or "")
+        basis = al.relationship_kind or ""
+        if "basis=description_pr_url" in rationale or basis == "description_pr_url":
+            basis = "description_pr_url"
+        rstatus: str | None = None
+        if "redirect_status=REDIRECTED" in rationale:
+            rstatus = "REDIRECTED"
+        elif "redirect_status=DIRECT" in rationale:
+            rstatus = "DIRECT"
+        alignment_meta[(w_id, p_id)] = {"basis": basis, "redirect_status": rstatus}
+
+    distinct_owners = set(owner_counts)
+    primary_owner = (
+        org_key_lower
+        if org_key_lower and org_key_lower in distinct_owners
+        else (max(owner_counts, key=lambda o: (owner_counts[o], o)) if owner_counts else None)
+    )
+    distinct_repos = set(repo_counts)
+    primary_repo_candidates = [
+        r
+        for r in distinct_repos
+        if (primary_owner is None or r.split("/", 1)[0].lower() == primary_owner)
+        and proj_key_lower
+        and proj_key_lower in r.split("/", 1)[1].lower()
+    ]
+    primary_repo = (
+        max(primary_repo_candidates, key=lambda r: (repo_counts[r], r))
+        if primary_repo_candidates
+        else None
+    )
+
+    pair_links: dict[tuple[str, str], dict[str, Any]] = {}
+    for rel in evidence_bundle.relationships:
+        s_id = rel.subject_ref.entity_id
+        o_id = rel.object_ref.entity_id
+        if s_id in pr_info and o_id in work_keys:
+            pr_id, wk = s_id, o_id
+        elif o_id in pr_info and s_id in work_keys:
+            pr_id, wk = o_id, s_id
+        else:
+            continue
+        meta = alignment_meta.get((wk, pr_id), {})
+        basis = meta.get("basis") or (
+            "explicit_link" if rel.kind == "explicit_link" else rel.kind
+        )
+        r_id = pr_info[pr_id]["repo_id"]
+        rstatus = meta.get("redirect_status") or (repo_redirect_status.get(r_id) if r_id else None)
+        existing = pair_links.get((wk, pr_id))
+        if existing is None or basis in {"explicit_metadata", "description_pr_url", "explicit_link"}:
+            pair_links[(wk, pr_id)] = {
+                "pr_id": pr_id,
+                "repo_id": r_id,
+                "basis": basis,
+                "redirect_status": rstatus,
+            }
+
+    for (wk, pr_id), meta in alignment_meta.items():
+        if wk in work_keys and pr_id in pr_info and (wk, pr_id) not in pair_links:
+            r_id = pr_info[pr_id]["repo_id"]
+            rstatus = meta.get("redirect_status") or (repo_redirect_status.get(r_id) if r_id else None)
+            pair_links[(wk, pr_id)] = {
+                "pr_id": pr_id,
+                "repo_id": r_id,
+                "basis": meta.get("basis") or "explicit_metadata",
+                "redirect_status": rstatus,
+            }
+
+    by_work: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for (wk, _), info in pair_links.items():
+        by_work[wk].append(info)
+
+    out: dict[str, dict[str, Any]] = {}
+    for wk in work_keys:
+        links = sorted(by_work.get(wk, []), key=lambda x: x["pr_id"])
+        pr_ids = [lnk["pr_id"] for lnk in links]
+        repos = sorted({lnk["repo_id"] for lnk in links if lnk["repo_id"]})
+        has_merged = any(
+            pr_info[pid]["state"] == "merged" or pr_info[pid]["merged_at"] is not None
+            for pid in pr_ids
+        )
+        has_open = any(pr_info[pid]["state"] == "open" for pid in pr_ids)
+        has_closed_unm = any(
+            pr_info[pid]["state"] == "closed" and pr_info[pid]["merged_at"] is None
+            for pid in pr_ids
+        )
+        cross_links: list[dict[str, Any]] = []
+        for lnk in links:
+            r_id = lnk["repo_id"]
+            if not r_id:
+                continue
+            owner, repo_name = r_id.split("/", 1)
+            owner_l = owner.lower()
+            rname_l = repo_name.lower()
+            rstatus = lnk["redirect_status"]
+            is_redirected = rstatus is not None and str(rstatus).upper() != "DIRECT"
+            is_external_owner = bool(
+                org_key_lower
+                and owner_l != org_key_lower
+                and (
+                    (len(distinct_owners) > 1 and owner_l != primary_owner)
+                    or (proj_key_lower and proj_key_lower not in rname_l)
+                )
+            )
+            is_cross_proj = bool(
+                len(distinct_repos) > 1
+                and primary_repo != r_id
+                and (not proj_key_lower or proj_key_lower not in rname_l)
+            )
+            if is_redirected or is_external_owner or is_cross_proj:
+                cross_links.append(
+                    {
+                        "work_item_key": wk,
+                        "repo_id": r_id,
+                        "pr_id": lnk["pr_id"],
+                        "basis": lnk["basis"],
+                        "redirect_status": rstatus or "DIRECT",
+                    }
+                )
+        out[wk] = {
+            "linked_pr_count": len(pr_ids),
+            "linked_pr_ids": pr_ids,
+            "linked_repos": repos,
+            "has_merged_pr": has_merged,
+            "has_open_pr": has_open,
+            "has_closed_unmerged_pr": has_closed_unm,
+            "cross_repo_or_alias_links": cross_links,
+        }
+    return out
+
+
+def _work_item_index_rows(
+    fixture: NormalizedFixture,
+    evidence_bundle: EvidenceBundle | None = None,
+) -> list[dict[str, Any]]:
+    status_mapping = fixture.raw_document.get("configuration", {}).get("status_mapping", {})
+    cutoff = fixture.review_period.source_cutoff_at
+    linkage_by_key = _extract_work_item_linkage_metadata(fixture, evidence_bundle)
     rows: list[dict[str, Any]] = []
     for item in sorted(fixture.work_items, key=lambda w: w.key):
+        reopen_events = _extract_reopen_events(
+            item,
+            status_mapping=status_mapping,
+            source_cutoff_at=cutoff,
+        )
+        lnk = linkage_by_key.get(item.key, {})
         rows.append(
             {
                 "key": item.key,
@@ -1033,6 +1313,15 @@ def _work_item_index_rows(fixture: NormalizedFixture) -> list[dict[str, Any]]:
                 "due_at": _iso_or_none(item.due_at),
                 "planned_at_period_start": item.planned_at_period_start,
                 "history_complete": item.history_complete,
+                "reopen_count": len(reopen_events),
+                "reopen_events": reopen_events,
+                "linked_pr_count": lnk.get("linked_pr_count", 0),
+                "linked_pr_ids": lnk.get("linked_pr_ids", []),
+                "linked_repos": lnk.get("linked_repos", []),
+                "has_merged_pr": lnk.get("has_merged_pr", False),
+                "has_open_pr": lnk.get("has_open_pr", False),
+                "has_closed_unmerged_pr": lnk.get("has_closed_unmerged_pr", False),
+                "cross_repo_or_alias_links": lnk.get("cross_repo_or_alias_links", []),
             }
         )
     return rows
@@ -1058,9 +1347,64 @@ def build_v0_review_projection(
         src_val for src_val, band in priority_mapping.items() if band == "high"
     )
 
-    matches, suppressed_track_a = evaluate_week_one_rules(normalized_jira)
+    # Partition post-cutoff work items so raw post-cutoff records never leak into in-window
+    # counts while remaining explicitly disclosed via post_cutoff_excluded_count / _keys.
+    post_cutoff_items = [
+        item for item in normalized_jira.work_items if item.created_at > period.source_cutoff_at
+    ]
+    raw_comp = raw_doc.get("source_completeness") or {}
+    declared_post_keys = (
+        raw_comp.get("post_cutoff_excluded_keys")
+        if isinstance(raw_comp.get("post_cutoff_excluded_keys"), list)
+        else []
+    )
+    post_cutoff_keys = tuple(
+        sorted(
+            {
+                *(str(k) for k in source_coverage.post_cutoff_excluded_keys if k),
+                *(str(k) for k in declared_post_keys if k),
+                *(item.key for item in post_cutoff_items),
+            }
+        )
+    )
+    declared_post_count = raw_comp.get("post_cutoff_excluded_count")
+    post_cutoff_count = max(
+        source_coverage.post_cutoff_excluded_count,
+        int(declared_post_count) if isinstance(declared_post_count, int) and declared_post_count >= 0 else 0,
+        len(post_cutoff_keys),
+    )
+    effective_source_coverage = (
+        SourceCoverage(
+            jira_status=source_coverage.jira_status,
+            github_status=source_coverage.github_status,
+            source_cutoff_at=source_coverage.source_cutoff_at,
+            out_of_band_note=source_coverage.out_of_band_note,
+            post_cutoff_excluded_count=post_cutoff_count,
+            post_cutoff_excluded_keys=post_cutoff_keys,
+        )
+        if (
+            post_cutoff_count != source_coverage.post_cutoff_excluded_count
+            or post_cutoff_keys != source_coverage.post_cutoff_excluded_keys
+        )
+        else source_coverage
+    )
+    in_window_jira = (
+        NormalizedFixture(
+            raw_document=normalized_jira.raw_document,
+            review_period=normalized_jira.review_period,
+            work_items=tuple(
+                item for item in normalized_jira.work_items if item.created_at <= period.source_cutoff_at
+            ),
+            quarantined_records=normalized_jira.quarantined_records,
+            data_quality_conditions=normalized_jira.data_quality_conditions,
+        )
+        if post_cutoff_items
+        else normalized_jira
+    )
+
+    matches, suppressed_track_a = evaluate_week_one_rules(in_window_jira)
     track_a_findings = _build_track_a_findings(
-        normalized_jira,
+        in_window_jira,
         matches,
         prior_human_state,
     )
@@ -1091,9 +1435,20 @@ def build_v0_review_projection(
         }
 
     if prior_normalized_jira is not None:
+        prior_in_window = NormalizedFixture(
+            raw_document=prior_normalized_jira.raw_document,
+            review_period=prior_normalized_jira.review_period,
+            work_items=tuple(
+                item
+                for item in prior_normalized_jira.work_items
+                if item.created_at <= prior_normalized_jira.review_period.source_cutoff_at
+            ),
+            quarantined_records=prior_normalized_jira.quarantined_records,
+            data_quality_conditions=prior_normalized_jira.data_quality_conditions,
+        )
         work_deltas = _compute_generic_work_item_deltas(
-            prior_normalized_jira,
-            normalized_jira,
+            prior_in_window,
+            in_window_jira,
         )
         commitment_deltas = _compute_generic_commitment_deltas(
             prior_human_state,
@@ -1123,17 +1478,23 @@ def build_v0_review_projection(
 
     commitments_section = _build_commitments_section(
         prior_human_state,
-        normalized_jira,
+        in_window_jira,
     )
 
     limitations_section = _build_limitations_section(
         validated_jira,
-        normalized_jira,
-        source_coverage,
+        in_window_jira,
+        effective_source_coverage,
         suppressed_track_a,
         track_b_result,
         bundle_quality_issues,
     )
+
+    work_items_index = _work_item_index_rows(in_window_jira, evidence_bundle=evidence_bundle)
+    reopened_count = sum(1 for r in work_items_index if r.get("reopen_count", 0) > 0)
+    supporting_facts = dict(calculate_supporting_facts(in_window_jira))
+    supporting_facts["reopened_work_item_count"] = reopened_count
+    supporting_facts["post_cutoff_excluded_count"] = effective_source_coverage.post_cutoff_excluded_count
 
     org = raw_doc.get("organization", {})
     team = raw_doc.get("team", {})
@@ -1170,9 +1531,9 @@ def build_v0_review_projection(
                 sorted(config.get("status_mapping", {}).items())
             ),
         },
-        "source_coverage": source_coverage.to_dict(),
-        "supporting_facts": calculate_supporting_facts(normalized_jira),
-        "work_items_index": _work_item_index_rows(normalized_jira),
+        "source_coverage": effective_source_coverage.to_dict(),
+        "supporting_facts": supporting_facts,
+        "work_items_index": work_items_index,
         "track_a_findings": track_a_findings,
         "track_b_findings": track_b_findings,
         "track_b_summary": track_b_summary,
@@ -1226,7 +1587,6 @@ def render_v0_review_markdown(projection: dict[str, Any]) -> str:
             f"{facts.get('blocked_at_source_cutoff_count', 0)} blocked | "
             f"{facts.get('indeterminate_at_period_end_count', 0)} indeterminate"
         ),
-        f"- **Out-of-Band Note:** {cov.get('out_of_band_note')}",
         "",
         "## Attention Items",
         f"### Track A ({len(track_a)} item(s))",

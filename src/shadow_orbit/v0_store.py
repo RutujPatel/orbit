@@ -540,6 +540,26 @@ class LocalOrbitStore:
             ) from exc
         return self._verify_snapshot_envelope(raw, org, proj, label)
 
+    def list_projects(self, organization_key: str) -> list[str]:
+        """List project keys stored strictly inside a single `organization_key` (S-033)."""
+        org = validate_tenant_identifier(organization_key, "organization_key")
+        org_dir = (self._root / "orgs" / org).resolve()
+        if not org_dir.is_relative_to(self._root):
+            raise TenantIsolationError("Resolved organization directory escapes store root.")
+        projects_dir = (org_dir / "projects").resolve()
+        if not projects_dir.is_relative_to(org_dir):
+            raise TenantIsolationError("Resolved projects directory escapes organization boundary.")
+        if not projects_dir.is_dir():
+            return []
+        return sorted(
+            p.name
+            for p in projects_dir.iterdir()
+            if p.is_dir()
+            and not p.is_symlink()
+            and _SAFE_IDENTIFIER_PATTERN.match(p.name)
+            and p.resolve().is_relative_to(projects_dir)
+        )
+
     def list_review_labels(
         self,
         organization_key: str,

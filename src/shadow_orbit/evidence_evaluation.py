@@ -51,6 +51,7 @@ from shadow_orbit.evidence_types import (
     serialize_provenance_ref,
     serialize_quality_issue,
 )
+from shadow_orbit.normalization import canonicalize_status_category
 from shadow_orbit.temporal import elapsed_complete_days
 from shadow_orbit.types import ReviewPeriod
 
@@ -503,6 +504,11 @@ def evaluate_evidence_bundle(
 
         work_state = as_work_item_state(subject_obs.observed_state)
         code_state = as_code_change_state(corr_obs.observed_state)
+        work_cat = (
+            canonicalize_status_category(work_state.status_category)[0]
+            if work_state is not None
+            else "unknown"
+        )
         is_raw_jira = isinstance(subject_obs.observed_state, JiraIssueState)
         is_raw_gh_pr = isinstance(corr_obs.observed_state, GitHubPullRequestState)
 
@@ -562,7 +568,7 @@ def evaluate_evidence_bundle(
                         quality_issues=combined_qi,
                     )
                 )
-            elif work_state.status_category == "done" and code_state.state == "open":
+            elif work_cat == "done" and code_state.state == "open":
                 finding_sufficiency = "STALE" if is_stale else base_sufficiency
                 finding_disposition = (
                     "SUPPRESSED" if is_stale else "TRIGGERED"
@@ -632,7 +638,7 @@ def evaluate_evidence_bundle(
         if is_pr_like:
             if work_state is not None and code_state is not None:
                 if code_state.state == "merged" or code_state.merged_at is not None:
-                    if work_state.status_category in {
+                    if work_cat in {
                         "todo",
                         "in_progress",
                         "blocked",
@@ -762,7 +768,7 @@ def evaluate_evidence_bundle(
                                 suppressed_evaluations.append(finding)
                             else:
                                 findings.append(finding)
-                    elif work_state.status_category != "done":
+                    elif work_cat != "done":
                         # Unknown or unmapped Jira status category
                         fid = _generate_finding_id(
                             "ORBIT-XB-02",
@@ -983,7 +989,7 @@ def evaluate_evidence_bundle(
                         )
                 else:
                     # work_state resolved_at is None
-                    if work_state.status_category == "done":
+                    if work_cat == "done":
                         fid = _generate_finding_id(
                             "ORBIT-XB-03",
                             subject_ref,

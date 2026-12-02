@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from shadow_orbit.evidence_types import EntityRef, ProvenanceRef, SourceInstance
+from shadow_orbit.normalization import canonicalize_status_category
 from shadow_orbit.provenance_dereference import (
     dereference_locator,
     dereference_provenance_ref,
@@ -21,6 +22,7 @@ from shadow_orbit.v0_store import (
     OrbitStoreError,
     SnapshotNotFoundError,
     TenantIsolationError,
+    validate_tenant_identifier,
 )
 from shadow_orbit.validation import parse_aware_datetime
 
@@ -137,13 +139,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "get_review_summary",
         "description": (
             "Return compact, progressive-retrieval review metadata, source coverage, "
-            "supporting facts, finding summaries, commitment counts, and limitation counts."
+            "supporting facts, linkage overview, finding summaries, commitment counts, and limitation counts. "
+            "Pass project_key='*' or 'ALL' to aggregate across all projects in organization_key."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "organization_key": {"type": "string"},
-                "project_key": {"type": "string"},
+                "project_key": {
+                    "type": "string",
+                    "description": "Single project key or '*'/'ALL' for full single-tenant portfolio summary.",
+                },
                 "review_label": {"type": "string"},
             },
             "required": ["organization_key", "project_key", "review_label"],
@@ -177,7 +183,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "compare_review_periods",
         "description": (
             "Compare two persisted review snapshots: work-item deltas (including pre-existing "
-            "newly_blocked), newly appeared vs. resolved findings, and commitment progression."
+            "newly_blocked), newly appeared vs. resolved findings, and commitment progression. "
+            "Supports project_key='*' or 'ALL' for single-tenant portfolio comparison."
         ),
         "inputSchema": {
             "type": "object",
@@ -202,7 +209,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "Bounded deterministic retrieval across snapshot work items, compact code_entities "
             "(pull requests, commits, branches, reviews), findings, cross-system relationships (omitting "
             "intra-system structural edges by default unless include_structural_links=true), "
-            "unresolved references, and explicit evidence coverage boundaries."
+            "unresolved references, and explicit evidence coverage boundaries. Supports project_key='*'/'ALL' "
+            "and targeted filters for linkage_filter, had_reopen_cycle, and PR review governance."
         ),
         "inputSchema": {
             "type": "object",
@@ -222,6 +230,26 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "code_entity_kinds": {
                     "type": ["array", "null"],
                     "items": {"type": "string"},
+                },
+                "linkage_filter": {
+                    "type": ["string", "null"],
+                    "description": "Optional filter: 'all', 'linked', 'unlinked', or 'cross_repo'.",
+                },
+                "had_reopen_cycle": {
+                    "type": ["boolean", "null"],
+                    "description": "Optional boolean filter for work items with Done -> Non-Done/Reopened cycles.",
+                },
+                "pr_state": {
+                    "type": ["string", "null"],
+                    "description": "Optional PR state filter: 'open', 'merged', or 'closed_unmerged'.",
+                },
+                "has_approved_review": {
+                    "type": ["boolean", "null"],
+                    "description": "Optional filter for PRs with observed reviews having APPROVED > 0 (true) or APPROVED == 0 (false).",
+                },
+                "has_changes_requested": {
+                    "type": ["boolean", "null"],
+                    "description": "Optional filter for PRs with observed reviews having CHANGES_REQUESTED > 0 (true) or 0 (false).",
                 },
                 "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
                 "include_unconfirmed_mentions": {"type": "boolean", "default": True},
@@ -419,8 +447,22 @@ def _extract_work_item_lifecycle_maps(
     return obs_meta, transitions_by_key
 
 
+_VALID_LINKAGE_FILTERS: frozenset[str] = frozenset(
+    {"all", "linked", "unlinked", "cross_repo"}
+)
+_VALID_PR_STATE_FILTERS: frozenset[str] = frozenset(
+    {"open", "merged", "closed_unmerged"}
+)
+_PORTFOLIO_PROJECT_KEYS: frozenset[str] = frozenset({"*", "ALL"})
+
+
+def _is_portfolio_project_key(project_key: Any) -> bool:
+    return isinstance(project_key, str) and project_key.strip() in _PORTFOLIO_PROJECT_KEYS
+
+
 def _extract_pr_review_metadata(
     bundle_dict: dict[str, Any],
+    fixtures_by_id: dict[str, Any] | None = None,
 ) -> tuple[dict[str, dict[str, int]], dict[str, str]]:
     """Aggregate deterministic review_state_counts per PR and review->PR mapping from evidence_bundle."""
     review_to_pr: dict[str, str] = {}
@@ -458,7 +500,7 @@ def _extract_pr_review_metadata(
         pr_bucket = raw_counts_by_pr.setdefault(pr_eid, {})
         pr_bucket[canon_state] = pr_bucket.get(canon_state, 0) + 1
 
-    # Fallback: honor pre-aggregated review_state_counts or embedded reviews on PR state if no github_review obs exist
+    # Fallback 1: honor pre-aggregated review_state_counts or embedded reviews on PR state
     for obs in bundle_dict.get("observations", []):
         if not isinstance(obs, dict):
             continue
@@ -484,7 +526,7 @@ def _extract_pr_review_metadata(
                 pr_bucket[norm_k] = pr_bucket.get(norm_k, 0) + v
             if pr_bucket or embedded_counts.get("total") == 0:
                 raw_counts_by_pr[pr_eid] = pr_bucket
-        elif isinstance(state_obj.get("reviews"), list) and state_obj.get("reviews"):
+        elif isinstance(state_obj.get("reviews"), list):
             pr_bucket = {}
             for rev in state_obj["reviews"]:
                 if not isinstance(rev, dict):
@@ -496,8 +538,26 @@ def _extract_pr_review_metadata(
                     else "unknown"
                 )
                 pr_bucket[norm_state] = pr_bucket.get(norm_state, 0) + 1
-            if pr_bucket:
-                raw_counts_by_pr[pr_eid] = pr_bucket
+            raw_counts_by_pr[pr_eid] = pr_bucket
+
+    # Fallback 2: check raw GitHub fixture in fixtures_by_id for explicitly empty `reviews: []`
+    # (never conflate omitted reviews field with observed 0 reviews)
+    if isinstance(fixtures_by_id, dict):
+        for fdoc in fixtures_by_id.values():
+            if not isinstance(fdoc, dict):
+                continue
+            for repo_obj in fdoc.get("repositories", []):
+                if not isinstance(repo_obj, dict):
+                    continue
+                repo_id = repo_obj.get("repo_id")
+                if not repo_id:
+                    continue
+                for raw_pr in repo_obj.get("pull_requests", []):
+                    if not isinstance(raw_pr, dict) or raw_pr.get("number") is None:
+                        continue
+                    pr_eid = f"{repo_id}/{raw_pr['number']}"
+                    if pr_eid not in raw_counts_by_pr and isinstance(raw_pr.get("reviews"), list):
+                        raw_counts_by_pr[pr_eid] = {}
 
     formatted: dict[str, dict[str, int]] = {}
     for pr_eid, counts in raw_counts_by_pr.items():
@@ -508,6 +568,58 @@ def _extract_pr_review_metadata(
         summary["total"] = sum(counts.values())
         formatted[pr_eid] = summary
     return formatted, review_to_pr
+
+
+def _extract_pr_to_work_maps(
+    proj: dict[str, Any],
+    bundle_dict: dict[str, Any],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Return sorted work_item_keys per PR entity_id and PR entity_ids per work_item_key."""
+    pr_to_work: dict[str, set[str]] = {}
+    work_to_pr: dict[str, set[str]] = {}
+
+    for row in proj.get("work_items_index", []):
+        wk = str(row.get("key") or "")
+        if not wk:
+            continue
+        for pr_id in row.get("linked_pr_ids", []):
+            pid = str(pr_id)
+            if pid:
+                pr_to_work.setdefault(pid, set()).add(wk)
+                work_to_pr.setdefault(wk, set()).add(pid)
+
+    work_keys = {str(r.get("key")) for r in proj.get("work_items_index", []) if r.get("key")}
+    if isinstance(bundle_dict, dict):
+        pr_ids_in_bundle = {
+            str((obs.get("entity_ref") or {}).get("entity_id") or "")
+            for obs in bundle_dict.get("observations", [])
+            if isinstance(obs, dict)
+            and (obs.get("entity_ref") or {}).get("entity_kind") in {"github_pull_request", "code_change"}
+        }
+        for rel in bundle_dict.get("relationships", []):
+            if not isinstance(rel, dict):
+                continue
+            s_id = str((rel.get("subject_ref") or {}).get("entity_id") or "")
+            o_id = str((rel.get("object_ref") or {}).get("entity_id") or "")
+            if s_id in pr_ids_in_bundle and o_id in work_keys:
+                pr_to_work.setdefault(s_id, set()).add(o_id)
+                work_to_pr.setdefault(o_id, set()).add(s_id)
+            elif o_id in pr_ids_in_bundle and s_id in work_keys:
+                pr_to_work.setdefault(o_id, set()).add(s_id)
+                work_to_pr.setdefault(s_id, set()).add(o_id)
+        for al in bundle_dict.get("cross_system_alignments", []):
+            if not isinstance(al, dict):
+                continue
+            w_id = str((al.get("subject_ref") or {}).get("entity_id") or "")
+            p_id = str((al.get("corroborating_ref") or {}).get("entity_id") or "")
+            if w_id in work_keys and p_id in pr_ids_in_bundle:
+                pr_to_work.setdefault(p_id, set()).add(w_id)
+                work_to_pr.setdefault(w_id, set()).add(p_id)
+
+    return (
+        {k: sorted(v) for k, v in pr_to_work.items()},
+        {k: sorted(v) for k, v in work_to_pr.items()},
+    )
 
 
 class OrbitV0Toolkit:
@@ -543,49 +655,69 @@ class OrbitV0Toolkit:
             return _err("INVALID_INPUT", str(exc))
         return _err("INTERNAL_ERROR", "An unexpected internal error occurred.")
 
-    def get_review_summary(
+    def _list_available_labels_in_org(self, organization_key: str) -> list[str]:
+        labels: set[str] = set()
+        for pk in self._store.list_projects(organization_key):
+            labels.update(self._store.list_review_labels(organization_key, pk))
+        return sorted(labels)
+
+    def _load_portfolio_snapshots(
         self,
         organization_key: str,
-        project_key: str,
         review_label: str,
-    ) -> dict[str, Any]:
-        try:
-            snap = self._store.load_review_snapshot(
-                organization_key, project_key, review_label
+    ) -> dict[str, dict[str, Any]]:
+        """Load snapshots strictly within a single `organization_key` for `review_label` (S-033)."""
+        org = validate_tenant_identifier(organization_key, "organization_key")
+        label = validate_tenant_identifier(review_label, "review_label")
+        snaps: dict[str, dict[str, Any]] = {}
+        for pk in self._store.list_projects(org):
+            if label in self._store.list_review_labels(org, pk):
+                snaps[pk] = self._store.load_review_snapshot(org, pk, label)
+        if not snaps:
+            avail = self._list_available_labels_in_org(org)
+            raise SnapshotNotFoundError(
+                f"No snapshots found for {org}/*/{label}. Available review labels in {org}: {avail}."
             )
-        except Exception as exc:
-            return self._map_store_error(
-                exc, organization_key=organization_key, project_key=project_key
-            )
+        return snaps
 
+    def _summarize_single_snapshot(
+        self,
+        snap: dict[str, Any],
+        *,
+        include_project_key_tag: bool = False,
+        sibling_projects: list[str] | None = None,
+    ) -> dict[str, Any]:
         proj = snap["projection"]
+        project_key = str((proj.get("review") or {}).get("project_key") or snap.get("project_key") or "")
         finding_summaries: list[dict[str, Any]] = []
         for f in proj.get("track_a_findings", []):
-            finding_summaries.append(
-                {
-                    "finding_id": f["finding_id"],
-                    "track": "A",
-                    "rule": ", ".join(f["rule_keys"]),
-                    "subject": f["subject_key"],
-                    "sufficiency": (
-                        "PROVEN"
-                        if f.get("data_quality_state") == "complete"
-                        else "PARTIAL"
-                    ),
-                    "one_line_summary": f["condition_summary"],
-                }
-            )
+            row_a: dict[str, Any] = {
+                "finding_id": f["finding_id"],
+                "track": "A",
+                "rule": ", ".join(f["rule_keys"]),
+                "subject": f["subject_key"],
+                "sufficiency": (
+                    "PROVEN"
+                    if f.get("data_quality_state") == "complete"
+                    else "PARTIAL"
+                ),
+                "one_line_summary": f["condition_summary"],
+            }
+            if include_project_key_tag and project_key:
+                row_a["project_key"] = project_key
+            finding_summaries.append(row_a)
         for f in proj.get("track_b_findings", []):
-            finding_summaries.append(
-                {
-                    "finding_id": f["finding_id"],
-                    "track": "B",
-                    "rule": f["rule_id"],
-                    "subject": f["subject_ref"]["entity_id"],
-                    "sufficiency": f["sufficiency"],
-                    "one_line_summary": f["deterministic_explanation"],
-                }
-            )
+            row_b: dict[str, Any] = {
+                "finding_id": f["finding_id"],
+                "track": "B",
+                "rule": f["rule_id"],
+                "subject": f["subject_ref"]["entity_id"],
+                "sufficiency": f["sufficiency"],
+                "one_line_summary": f["deterministic_explanation"],
+            }
+            if include_project_key_tag and project_key:
+                row_b["project_key"] = project_key
+            finding_summaries.append(row_b)
 
         commitments = proj.get("commitments", {})
         limitations = proj.get("limitations", {})
@@ -627,24 +759,27 @@ class OrbitV0Toolkit:
                 covered_pairs.add((subj_id, cid))
                 covered_pairs.add((cid, subj_id))
             summary_text = str(f.get("deterministic_explanation") or "")
-            suppressed_track_b_summaries.append(
-                {
-                    "finding_id": f.get("finding_id"),
-                    "rule_id": f.get("rule_id"),
-                    "subject": subj_id,
-                    "corroborating": corr_ids,
-                    "sufficiency": f.get("sufficiency"),
-                    "summary": summary_text,
-                }
-            )
+            sup_row: dict[str, Any] = {
+                "finding_id": f.get("finding_id"),
+                "rule_id": f.get("rule_id"),
+                "subject": subj_id,
+                "corroborating": corr_ids,
+                "sufficiency": f.get("sufficiency"),
+                "summary": summary_text,
+            }
+            if include_project_key_tag and project_key:
+                sup_row["project_key"] = project_key
+            suppressed_track_b_summaries.append(sup_row)
 
         bundle_dict = snap.get("evidence_bundle")
+        fixtures_by_id = snap.get("fixtures_by_id") if isinstance(snap.get("fixtures_by_id"), dict) else None
+        pr_to_work, _ = _extract_pr_to_work_maps(proj, bundle_dict if isinstance(bundle_dict, dict) else {})
         code_entity_counts: dict[str, int] | None = None
         unresolved_reference_summary: list[dict[str, Any]] = []
         pull_request_summaries: list[dict[str, Any]] = []
         pull_requests_truncated = False
         if isinstance(bundle_dict, dict):
-            review_counts_by_pr, _ = _extract_pr_review_metadata(bundle_dict)
+            review_counts_by_pr, _ = _extract_pr_review_metadata(bundle_dict, fixtures_by_id=fixtures_by_id)
             pr_total = 0
             pr_open = 0
             pr_merged = 0
@@ -652,6 +787,7 @@ class OrbitV0Toolkit:
             commits_total = 0
             branches_total = 0
             raw_pr_rows: list[dict[str, Any]] = []
+            seen_pr_repos: set[str] = set()
             for obs in bundle_dict.get("observations", []):
                 ref = obs.get("entity_ref") or {}
                 kind = ref.get("entity_kind")
@@ -668,6 +804,9 @@ class OrbitV0Toolkit:
                     elif pr_state == "closed":
                         pr_closed_unmerged += 1
                     pr_entity_id = str(ref.get("entity_id") or "")
+                    pr_repo = _repo_id_from_entity_id(pr_entity_id)
+                    if pr_repo:
+                        seen_pr_repos.add(pr_repo)
                     pr_row: dict[str, Any] = {
                         "number": state.get("number")
                         if state.get("number") is not None
@@ -679,6 +818,11 @@ class OrbitV0Toolkit:
                     }
                     if pr_entity_id in review_counts_by_pr:
                         pr_row["review_state_counts"] = review_counts_by_pr[pr_entity_id]
+                    linked_wks = pr_to_work.get(pr_entity_id, [])
+                    if linked_wks:
+                        pr_row["linked_work_item_keys"] = linked_wks
+                    if include_project_key_tag and pr_repo:
+                        pr_row["repo_id"] = pr_repo
                     raw_pr_rows.append(pr_row)
                 elif kind == "github_commit" or (
                     kind == "code_change" and state.get("change_type") == "commit"
@@ -686,6 +830,22 @@ class OrbitV0Toolkit:
                     commits_total += 1
                 elif kind == "github_branch":
                     branches_total += 1
+            if len(seen_pr_repos) > 1 and not include_project_key_tag:
+                for pr_row, obs_eid in zip(
+                    raw_pr_rows,
+                    [
+                        str((o.get("entity_ref") or {}).get("entity_id") or "")
+                        for o in bundle_dict.get("observations", [])
+                        if (o.get("entity_ref") or {}).get("entity_kind") == "github_pull_request"
+                        or (
+                            (o.get("entity_ref") or {}).get("entity_kind") == "code_change"
+                            and (o.get("observed_state") or {}).get("change_type", "pull_request") == "pull_request"
+                        )
+                    ],
+                ):
+                    r_id = _repo_id_from_entity_id(obs_eid)
+                    if r_id:
+                        pr_row["repo_id"] = r_id
             code_entity_counts = {
                 "pull_requests_total": pr_total,
                 "pull_requests_open": pr_open,
@@ -745,6 +905,26 @@ class OrbitV0Toolkit:
         work_item_digest_total = len(all_work_items)
         work_item_digest_truncated = work_item_digest_total > 25
         work_item_digest: list[dict[str, Any]] = []
+        linked_item_keys: list[str] = []
+        unlinked_item_keys: list[str] = []
+        cross_repo_and_alias_links: list[dict[str, Any]] = []
+        reopened_work_item_keys: list[str] = []
+
+        for row in all_work_items:
+            wk = str(row.get("key") or "")
+            l_cnt = int(row.get("linked_pr_count") or 0)
+            if l_cnt > 0:
+                linked_item_keys.append(wk)
+            else:
+                unlinked_item_keys.append(wk)
+            for cr in row.get("cross_repo_or_alias_links", []):
+                entry_cr = dict(cr)
+                if include_project_key_tag and project_key:
+                    entry_cr["project_key"] = project_key
+                cross_repo_and_alias_links.append(entry_cr)
+            if int(row.get("reopen_count") or 0) > 0:
+                reopened_work_item_keys.append(wk)
+
         for row in all_work_items[:25]:
             digest_entry: dict[str, Any] = {
                 "key": row.get("key"),
@@ -754,6 +934,17 @@ class OrbitV0Toolkit:
             }
             if row.get("resolved_at") is not None:
                 digest_entry["resolved_at"] = row["resolved_at"]
+            l_cnt = int(row.get("linked_pr_count") or 0)
+            if l_cnt > 0:
+                digest_entry["linked_pr_count"] = l_cnt
+                l_repos = row.get("linked_repos") or []
+                if l_repos:
+                    digest_entry["linked_repos"] = list(l_repos)
+            r_cnt = int(row.get("reopen_count") or 0)
+            if r_cnt > 0:
+                digest_entry["reopen_count"] = r_cnt
+            if include_project_key_tag and project_key:
+                digest_entry["project_key"] = project_key
             work_item_digest.append(digest_entry)
 
         raw_supporting_facts = proj.get("supporting_facts") or {}
@@ -763,49 +954,225 @@ class OrbitV0Toolkit:
             if not (isinstance(v, list) and k.endswith("_keys"))
         }
 
-        return _ok(
-            {
-                "review": proj["review"],
-                "source_coverage": proj["source_coverage"],
-                "supporting_facts": compact_supporting_facts,
-                "work_item_breakdowns": work_item_breakdowns,
-                "work_item_digest": work_item_digest,
-                "work_item_digest_total": work_item_digest_total,
-                "work_item_digest_truncated": work_item_digest_truncated,
-                "code_entity_counts": code_entity_counts,
-                "pull_request_summaries": pull_request_summaries,
-                "pull_requests_truncated": pull_requests_truncated,
-                "unresolved_reference_summary": unresolved_reference_summary,
-                "suppressed_track_b_summaries": suppressed_track_b_summaries,
-                "finding_summaries": finding_summaries,
-                "commitment_counts": {
-                    "total_count": commitments.get("total_count", 0),
-                    "open_count": commitments.get("open_count", 0),
-                    "overdue_open_count": commitments.get("overdue_open_count", 0),
-                    "completed_count": commitments.get("completed_count", 0),
-                    "cancelled_count": commitments.get("cancelled_count", 0),
-                    "superseded_count": commitments.get("superseded_count", 0),
-                },
-                "limitation_counts": {
-                    "condition_count": limitations.get("condition_count", 0),
-                    "quarantined_record_count": limitations.get(
-                        "quarantined_record_count", 0
-                    ),
-                    "missing_due_date_count": limitations.get(
-                        "missing_due_date_count", 0
-                    ),
-                    "suppressed_track_a_count": limitations.get(
-                        "suppressed_track_a_count", 0
-                    ),
-                    "suppressed_track_b_count": limitations.get(
-                        "suppressed_track_b_count", 0
-                    ),
-                    "bundle_quality_issue_count": limitations.get(
-                        "bundle_quality_issue_count", 0
-                    ),
-                },
-            }
+        src_cov = proj.get("source_coverage") or {}
+        post_cutoff_count = int(
+            src_cov.get("post_cutoff_excluded_count")
+            or limitations.get("post_cutoff_excluded_count")
+            or 0
         )
+        post_cutoff_keys = list(
+            src_cov.get("post_cutoff_excluded_keys")
+            or limitations.get("post_cutoff_excluded_keys")
+            or []
+        )
+
+        payload: dict[str, Any] = {
+            "review": proj["review"],
+            "source_coverage": proj["source_coverage"],
+            "supporting_facts": compact_supporting_facts,
+            "work_item_breakdowns": work_item_breakdowns,
+            "work_item_digest": work_item_digest,
+            "work_item_digest_total": work_item_digest_total,
+            "work_item_digest_truncated": work_item_digest_truncated,
+            "linkage_overview": {
+                "linked_work_item_count": len(linked_item_keys),
+                "unlinked_work_item_count": len(unlinked_item_keys),
+                "unlinked_work_item_keys": sorted(unlinked_item_keys)[:50],
+                "cross_repo_and_alias_links": cross_repo_and_alias_links,
+            },
+            "reopened_work_item_keys": sorted(reopened_work_item_keys),
+            "post_cutoff_excluded_count": post_cutoff_count,
+            "post_cutoff_excluded_keys": sorted(post_cutoff_keys),
+            "code_entity_counts": code_entity_counts,
+            "pull_request_summaries": pull_request_summaries,
+            "pull_requests_truncated": pull_requests_truncated,
+            "unresolved_reference_summary": unresolved_reference_summary,
+            "suppressed_track_b_summaries": suppressed_track_b_summaries,
+            "finding_summaries": finding_summaries,
+            "commitment_counts": {
+                "total_count": commitments.get("total_count", 0),
+                "open_count": commitments.get("open_count", 0),
+                "overdue_open_count": commitments.get("overdue_open_count", 0),
+                "completed_count": commitments.get("completed_count", 0),
+                "cancelled_count": commitments.get("cancelled_count", 0),
+                "superseded_count": commitments.get("superseded_count", 0),
+            },
+            "limitation_counts": {
+                "condition_count": limitations.get("condition_count", 0),
+                "quarantined_record_count": limitations.get(
+                    "quarantined_record_count", 0
+                ),
+                "missing_due_date_count": limitations.get(
+                    "missing_due_date_count", 0
+                ),
+                "suppressed_track_a_count": limitations.get(
+                    "suppressed_track_a_count", 0
+                ),
+                "suppressed_track_b_count": limitations.get(
+                    "suppressed_track_b_count", 0
+                ),
+                "bundle_quality_issue_count": limitations.get(
+                    "bundle_quality_issue_count", 0
+                ),
+                "post_cutoff_excluded_count": post_cutoff_count,
+            },
+        }
+        if sibling_projects:
+            payload["sibling_projects_in_org"] = sibling_projects
+        return payload
+
+    def get_review_summary(
+        self,
+        organization_key: str,
+        project_key: str,
+        review_label: str,
+    ) -> dict[str, Any]:
+        if _is_portfolio_project_key(project_key):
+            try:
+                snaps = self._load_portfolio_snapshots(organization_key, review_label)
+            except Exception as exc:
+                return self._map_store_error(exc, organization_key=organization_key)
+
+            per_project: dict[str, Any] = {}
+            all_findings: list[dict[str, Any]] = []
+            all_sup_b: list[dict[str, Any]] = []
+            all_unres: list[dict[str, Any]] = []
+            all_prs: list[dict[str, Any]] = []
+            all_digest: list[dict[str, Any]] = []
+            all_unlinked_keys: list[str] = []
+            all_cross_links: list[dict[str, Any]] = []
+            all_reopened_keys: list[str] = []
+            all_post_cutoff_keys: list[str] = []
+
+            merged_status: dict[str, int] = {}
+            merged_cat: dict[str, int] = {}
+            merged_prio: dict[str, int] = {}
+            merged_pb: dict[str, int] = {}
+            merged_facts: dict[str, int] = {}
+            merged_commits: dict[str, int] = {}
+            merged_limits: dict[str, int] = {}
+            merged_code_counts: dict[str, int] = {
+                "pull_requests_total": 0,
+                "pull_requests_open": 0,
+                "pull_requests_merged": 0,
+                "pull_requests_closed_unmerged": 0,
+                "commits_total": 0,
+                "branches_total": 0,
+            }
+            has_any_code_counts = False
+            linked_item_total = 0
+            unlinked_item_total = 0
+            total_items_count = 0
+
+            first_review: dict[str, Any] | None = None
+            first_cov: dict[str, Any] | None = None
+            for pk in sorted(snaps):
+                part = self._summarize_single_snapshot(snaps[pk], include_project_key_tag=True)
+                if first_review is None:
+                    first_review = dict(part["review"])
+                    first_cov = dict(part["source_coverage"])
+                per_project[pk] = {
+                    "accepted_work_item_count": part["supporting_facts"].get("accepted_work_item_count", 0),
+                    "completed_during_period_count": part["supporting_facts"].get("completed_during_period_count", 0),
+                    "missing_due_date_count": part["limitation_counts"].get("missing_due_date_count", 0),
+                    "finding_count": len(part["finding_summaries"]),
+                    "by_status": part["work_item_breakdowns"]["by_status"],
+                    "code_entity_counts": part["code_entity_counts"],
+                }
+                for bmap, src in (
+                    (merged_status, part["work_item_breakdowns"]["by_status"]),
+                    (merged_cat, part["work_item_breakdowns"]["by_status_category"]),
+                    (merged_prio, part["work_item_breakdowns"]["by_priority"]),
+                    (merged_pb, part["work_item_breakdowns"]["by_priority_band"]),
+                    (merged_commits, part["commitment_counts"]),
+                    (merged_limits, part["limitation_counts"]),
+                ):
+                    for k, v in src.items():
+                        bmap[k] = bmap.get(k, 0) + int(v)
+                for k, v in part["supporting_facts"].items():
+                    if isinstance(v, int) and not isinstance(v, bool):
+                        merged_facts[k] = merged_facts.get(k, 0) + v
+                if part["code_entity_counts"] is not None:
+                    has_any_code_counts = True
+                    for k, v in part["code_entity_counts"].items():
+                        merged_code_counts[k] = merged_code_counts.get(k, 0) + int(v)
+
+                all_findings.extend(part["finding_summaries"])
+                all_sup_b.extend(part["suppressed_track_b_summaries"])
+                all_unres.extend(part["unresolved_reference_summary"])
+                all_prs.extend(part["pull_request_summaries"])
+                all_digest.extend(part["work_item_digest"])
+                total_items_count += part["work_item_digest_total"]
+                lo = part["linkage_overview"]
+                linked_item_total += lo["linked_work_item_count"]
+                unlinked_item_total += lo["unlinked_work_item_count"]
+                all_unlinked_keys.extend(lo["unlinked_work_item_keys"])
+                all_cross_links.extend(lo["cross_repo_and_alias_links"])
+                all_reopened_keys.extend(part["reopened_work_item_keys"])
+                all_post_cutoff_keys.extend(part["post_cutoff_excluded_keys"])
+
+            assert first_review is not None and first_cov is not None
+            first_review["project_key"] = project_key.strip()
+            first_review["team_key"] = None
+            first_review["team_name"] = f"{organization_key} Portfolio ({len(snaps)} projects)"
+            all_digest.sort(key=lambda r: str(r.get("key") or ""))
+            all_cross_links.sort(key=lambda x: (str(x.get("work_item_key")), str(x.get("pr_id"))))
+            post_keys_sorted = sorted(set(all_post_cutoff_keys))
+            post_cnt_total = max(merged_limits.get("post_cutoff_excluded_count", 0), len(post_keys_sorted))
+            first_cov["post_cutoff_excluded_count"] = post_cnt_total
+            first_cov["post_cutoff_excluded_keys"] = post_keys_sorted
+
+            return _ok(
+                {
+                    "review": first_review,
+                    "projects_included": sorted(snaps),
+                    "per_project": per_project,
+                    "source_coverage": first_cov,
+                    "supporting_facts": merged_facts,
+                    "work_item_breakdowns": {
+                        "by_status": {k: merged_status[k] for k in sorted(merged_status)},
+                        "by_status_category": {k: merged_cat[k] for k in sorted(merged_cat)},
+                        "by_priority": {k: merged_prio[k] for k in sorted(merged_prio)},
+                        "by_priority_band": {k: merged_pb[k] for k in sorted(merged_pb)},
+                    },
+                    "work_item_digest": all_digest[:60],
+                    "work_item_digest_total": total_items_count,
+                    "work_item_digest_truncated": total_items_count > 60,
+                    "linkage_overview": {
+                        "linked_work_item_count": linked_item_total,
+                        "unlinked_work_item_count": unlinked_item_total,
+                        "unlinked_work_item_keys": sorted(set(all_unlinked_keys))[:50],
+                        "cross_repo_and_alias_links": all_cross_links,
+                    },
+                    "reopened_work_item_keys": sorted(set(all_reopened_keys)),
+                    "post_cutoff_excluded_count": post_cnt_total,
+                    "post_cutoff_excluded_keys": post_keys_sorted,
+                    "code_entity_counts": merged_code_counts if has_any_code_counts else None,
+                    "pull_request_summaries": all_prs[:40],
+                    "pull_requests_truncated": len(all_prs) > 40,
+                    "unresolved_reference_summary": all_unres[:30],
+                    "suppressed_track_b_summaries": all_sup_b[:30],
+                    "finding_summaries": all_findings,
+                    "commitment_counts": merged_commits,
+                    "limitation_counts": merged_limits,
+                }
+            )
+
+        try:
+            snap = self._store.load_review_snapshot(
+                organization_key, project_key, review_label
+            )
+            siblings = [
+                p
+                for p in self._store.list_projects(organization_key)
+                if p != project_key
+                and review_label in self._store.list_review_labels(organization_key, p)
+            ]
+        except Exception as exc:
+            return self._map_store_error(
+                exc, organization_key=organization_key, project_key=project_key
+            )
+        return _ok(self._summarize_single_snapshot(snap, sibling_projects=siblings or None))
 
     def get_finding_evidence(
         self,
@@ -927,30 +1294,18 @@ class OrbitV0Toolkit:
             f"Finding {finding_id!r} not found in snapshot {organization_key}/{project_key}/{review_label}.",
         )
 
-    def compare_review_periods(
+    def _compare_single_project_snaps(
         self,
+        *,
+        prior_snap: dict[str, Any],
+        current_snap: dict[str, Any],
         organization_key: str,
         project_key: str,
         prior_review_label: str,
         current_review_label: str,
+        include_project_key_tag: bool = False,
+        sibling_projects: list[str] | None = None,
     ) -> dict[str, Any]:
-        if prior_review_label == current_review_label:
-            return _err(
-                "INVALID_INPUT",
-                "prior_review_label and current_review_label must differ.",
-            )
-        try:
-            prior_snap = self._store.load_review_snapshot(
-                organization_key, project_key, prior_review_label
-            )
-            current_snap = self._store.load_review_snapshot(
-                organization_key, project_key, current_review_label
-            )
-        except Exception as exc:
-            return self._map_store_error(
-                exc, organization_key=organization_key, project_key=project_key
-            )
-
         prior_proj = prior_snap["projection"]
         current_proj = current_snap["projection"]
 
@@ -991,6 +1346,8 @@ class OrbitV0Toolkit:
                 enriched["current_status"] = c_item.get("source_status") if c_item is not None else None
             if "resolved_at" not in enriched:
                 enriched["resolved_at"] = c_item.get("resolved_at") if c_item is not None else None
+            if include_project_key_tag:
+                enriched["project_key"] = project_key
             work_item_deltas.append(enriched)
 
         still_open_items: list[dict[str, Any]] = []
@@ -999,17 +1356,18 @@ class OrbitV0Toolkit:
             p_item = prior_idx_by_key[key]
             c_item = curr_idx_by_key[key]
             if c_item.get("status_category") != "done":
-                still_open_items.append(
-                    {
-                        "key": key,
-                        "title": c_item.get("title"),
-                        "source_status": c_item.get("source_status"),
-                        "status_category": c_item.get("status_category"),
-                        "created_at": c_item.get("created_at"),
-                        "updated_at": c_item.get("updated_at"),
-                        "due_at": c_item.get("due_at"),
-                    }
-                )
+                open_row: dict[str, Any] = {
+                    "key": key,
+                    "title": c_item.get("title"),
+                    "source_status": c_item.get("source_status"),
+                    "status_category": c_item.get("status_category"),
+                    "created_at": c_item.get("created_at"),
+                    "updated_at": c_item.get("updated_at"),
+                    "due_at": c_item.get("due_at"),
+                }
+                if include_project_key_tag:
+                    open_row["project_key"] = project_key
+                still_open_items.append(open_row)
                 if p_item.get("source_status") == c_item.get("source_status"):
                     unchanged_in_progress_count += 1
 
@@ -1022,67 +1380,72 @@ class OrbitV0Toolkit:
         resolved: list[dict[str, Any]] = []
         persisting: list[dict[str, Any]] = []
 
+        def _tag_proj(d: dict[str, Any]) -> dict[str, Any]:
+            if include_project_key_tag:
+                d["project_key"] = project_key
+            return d
+
         for key in sorted(set(prior_a) | set(curr_a)):
             if key in curr_a and key not in prior_a:
                 newly_appeared.append(
-                    {
+                    _tag_proj({
                         "track": "A",
                         "finding_id": curr_a[key]["finding_id"],
                         "subject": curr_a[key]["subject_key"],
                         "rules": curr_a[key]["rule_keys"],
-                    }
+                    })
                 )
             elif key in prior_a and key not in curr_a:
                 resolved.append(
-                    {
+                    _tag_proj({
                         "track": "A",
                         "prior_finding_id": prior_a[key]["finding_id"],
                         "subject": prior_a[key]["subject_key"],
                         "rules": prior_a[key]["rule_keys"],
-                    }
+                    })
                 )
             else:
                 persisting.append(
-                    {
+                    _tag_proj({
                         "track": "A",
                         "prior_finding_id": prior_a[key]["finding_id"],
                         "current_finding_id": curr_a[key]["finding_id"],
                         "subject": curr_a[key]["subject_key"],
                         "rules": curr_a[key]["rule_keys"],
-                    }
+                    })
                 )
 
         for key in sorted(set(prior_b) | set(curr_b)):
             if key in curr_b and key not in prior_b:
                 newly_appeared.append(
-                    {
+                    _tag_proj({
                         "track": "B",
                         "finding_id": curr_b[key]["finding_id"],
                         "subject": curr_b[key]["subject_ref"]["entity_id"],
                         "subject_ref": curr_b[key]["subject_ref"],
                         "rules": [curr_b[key]["rule_id"]],
-                    }
+                    })
                 )
             elif key in prior_b and key not in curr_b:
                 resolved.append(
-                    {
+                    _tag_proj({
                         "track": "B",
                         "prior_finding_id": prior_b[key]["finding_id"],
                         "subject": prior_b[key]["subject_ref"]["entity_id"],
                         "subject_ref": prior_b[key]["subject_ref"],
                         "rules": [prior_b[key]["rule_id"]],
-                    }
+                    })
                 )
             else:
                 persisting.append(
-                    {
+                    _tag_proj({
                         "track": "B",
                         "prior_finding_id": prior_b[key]["finding_id"],
                         "current_finding_id": curr_b[key]["finding_id"],
                         "subject": curr_b[key]["subject_ref"]["entity_id"],
                         "subject_ref": curr_b[key]["subject_ref"],
                         "rules": [curr_b[key]["rule_id"]],
-                    }
+                    })
                 )
 
         prior_c = {
@@ -1098,7 +1461,7 @@ class OrbitV0Toolkit:
             p_entry = prior_c.get(cid)
             c_entry = curr_c.get(cid)
             commitment_progression.append(
-                {
+                _tag_proj({
                     "external_key": cid,
                     "origin_review_label": (c_entry or p_entry)["origin_review_label"],  # type: ignore[index]
                     "summary": (c_entry or p_entry)["summary"],  # type: ignore[index]
@@ -1111,24 +1474,137 @@ class OrbitV0Toolkit:
                     "overdue_in_current": (
                         c_entry.get("overdue", False) if c_entry is not None else False
                     ),
+                })
+            )
+
+        out_payload: dict[str, Any] = {
+            "organization_key": organization_key,
+            "project_key": project_key,
+            "prior_review_label": prior_review_label,
+            "current_review_label": current_review_label,
+            "comparison_mode": comparison_mode,
+            "work_item_deltas": work_item_deltas,
+            "still_open_items": still_open_items[:25],
+            "unchanged_in_progress_count": unchanged_in_progress_count,
+            "newly_appeared_findings": newly_appeared,
+            "resolved_findings": resolved,
+            "persisting_findings": persisting,
+            "commitment_progression": commitment_progression,
+        }
+        if sibling_projects:
+            out_payload["sibling_projects_in_org"] = sibling_projects
+        return out_payload
+
+    def compare_review_periods(
+        self,
+        organization_key: str,
+        project_key: str,
+        prior_review_label: str,
+        current_review_label: str,
+    ) -> dict[str, Any]:
+        if prior_review_label == current_review_label:
+            return _err(
+                "INVALID_INPUT",
+                "prior_review_label and current_review_label must differ.",
+            )
+
+        if _is_portfolio_project_key(project_key):
+            try:
+                prior_snaps = self._load_portfolio_snapshots(organization_key, prior_review_label)
+                curr_snaps = self._load_portfolio_snapshots(organization_key, current_review_label)
+            except Exception as exc:
+                return self._map_store_error(exc, organization_key=organization_key)
+
+            all_pks = sorted(set(prior_snaps) & set(curr_snaps))
+            if not all_pks:
+                return _err(
+                    "NOT_FOUND",
+                    f"No projects in organization {organization_key!r} share both {prior_review_label!r} and {current_review_label!r}.",
+                )
+
+            all_deltas: list[dict[str, Any]] = []
+            all_open: list[dict[str, Any]] = []
+            all_new_f: list[dict[str, Any]] = []
+            all_res_f: list[dict[str, Any]] = []
+            all_per_f: list[dict[str, Any]] = []
+            all_commits: list[dict[str, Any]] = []
+            unchanged_tot = 0
+            modes: set[str] = set()
+            per_project: dict[str, Any] = {}
+
+            for pk in all_pks:
+                sub = self._compare_single_project_snaps(
+                    prior_snap=prior_snaps[pk],
+                    current_snap=curr_snaps[pk],
+                    organization_key=organization_key,
+                    project_key=pk,
+                    prior_review_label=prior_review_label,
+                    current_review_label=current_review_label,
+                    include_project_key_tag=True,
+                )
+                modes.add(sub["comparison_mode"])
+                all_deltas.extend(sub["work_item_deltas"])
+                all_open.extend(sub["still_open_items"])
+                all_new_f.extend(sub["newly_appeared_findings"])
+                all_res_f.extend(sub["resolved_findings"])
+                all_per_f.extend(sub["persisting_findings"])
+                all_commits.extend(sub["commitment_progression"])
+                unchanged_tot += sub["unchanged_in_progress_count"]
+                per_project[pk] = {
+                    "comparison_mode": sub["comparison_mode"],
+                    "work_item_deltas": sub["work_item_deltas"],
+                    "still_open_count": len(sub["still_open_items"]),
+                    "unchanged_in_progress_count": sub["unchanged_in_progress_count"],
+                }
+
+            all_open.sort(key=lambda r: str(r.get("key") or ""))
+            return _ok(
+                {
+                    "organization_key": organization_key,
+                    "project_key": project_key.strip(),
+                    "projects_included": all_pks,
+                    "per_project": per_project,
+                    "prior_review_label": prior_review_label,
+                    "current_review_label": current_review_label,
+                    "comparison_mode": sorted(modes)[0] if len(modes) == 1 else "mixed",
+                    "work_item_deltas": all_deltas,
+                    "still_open_items": all_open[:50],
+                    "unchanged_in_progress_count": unchanged_tot,
+                    "newly_appeared_findings": all_new_f,
+                    "resolved_findings": all_res_f,
+                    "persisting_findings": all_per_f,
+                    "commitment_progression": all_commits,
                 }
             )
 
+        try:
+            prior_snap = self._store.load_review_snapshot(
+                organization_key, project_key, prior_review_label
+            )
+            current_snap = self._store.load_review_snapshot(
+                organization_key, project_key, current_review_label
+            )
+            siblings = [
+                p
+                for p in self._store.list_projects(organization_key)
+                if p != project_key
+                and current_review_label in self._store.list_review_labels(organization_key, p)
+            ]
+        except Exception as exc:
+            return self._map_store_error(
+                exc, organization_key=organization_key, project_key=project_key
+            )
+
         return _ok(
-            {
-                "organization_key": organization_key,
-                "project_key": project_key,
-                "prior_review_label": prior_review_label,
-                "current_review_label": current_review_label,
-                "comparison_mode": comparison_mode,
-                "work_item_deltas": work_item_deltas,
-                "still_open_items": still_open_items[:25],
-                "unchanged_in_progress_count": unchanged_in_progress_count,
-                "newly_appeared_findings": newly_appeared,
-                "resolved_findings": resolved,
-                "persisting_findings": persisting,
-                "commitment_progression": commitment_progression,
-            }
+            self._compare_single_project_snaps(
+                prior_snap=prior_snap,
+                current_snap=current_snap,
+                organization_key=organization_key,
+                project_key=project_key,
+                prior_review_label=prior_review_label,
+                current_review_label=current_review_label,
+                sibling_projects=siblings or None,
+            )
         )
 
     @staticmethod
@@ -1289,83 +1765,27 @@ class OrbitV0Toolkit:
         deltas.sort(key=lambda d: (order.get(d["delta_key"], 99), d["subject_key"]))
         return deltas
 
-    def investigate_delivery_question(
+    def _investigate_single_snapshot(
         self,
-        organization_key: str,
-        project_key: str,
+        *,
+        snap: dict[str, Any],
         review_label: str,
-        entity_ids: list[str] | tuple[str, ...] | None = None,
-        status_categories: list[str] | tuple[str, ...] | None = None,
-        text_query: str | None = None,
-        code_entity_kinds: list[str] | tuple[str, ...] | None = None,
-        limit: int = 20,
-        include_unconfirmed_mentions: bool = True,
-        include_structural_links: bool = False,
-        include_provenance: bool = False,
+        entity_filter: set[str],
+        status_filter: set[str],
+        query_lower: str | None,
+        code_entity_kinds: list[str] | tuple[str, ...] | None,
+        linkage_filter_norm: str | None,
+        had_reopen_cycle: bool | None,
+        pr_state_norm: str | None,
+        has_approved_review: bool | None,
+        has_changes_requested: bool | None,
+        include_unconfirmed_mentions: bool,
+        include_structural_links: bool,
+        include_provenance: bool,
+        include_project_key_tag: bool = False,
     ) -> dict[str, Any]:
-        if entity_ids is not None:
-            if not isinstance(entity_ids, (list, tuple)) or not all(
-                isinstance(x, str) for x in entity_ids
-            ):
-                return _err(
-                    "INVALID_INPUT", "entity_ids must be a list of strings or null."
-                )
-        if status_categories is not None:
-            if not isinstance(status_categories, (list, tuple)) or not all(
-                isinstance(x, str) for x in status_categories
-            ):
-                return _err(
-                    "INVALID_INPUT",
-                    "status_categories must be a list of strings or null.",
-                )
-        if text_query is not None and not isinstance(text_query, str):
-            return _err("INVALID_INPUT", "text_query must be a string or null.")
-        if code_entity_kinds is not None:
-            if not isinstance(code_entity_kinds, (list, tuple)) or not all(
-                isinstance(x, str) for x in code_entity_kinds
-            ):
-                return _err(
-                    "INVALID_INPUT",
-                    "code_entity_kinds must be a list of strings or null.",
-                )
-            cleaned_kinds = [k.strip() for k in code_entity_kinds if k.strip()]
-            invalid_kinds = sorted(set(cleaned_kinds) - _VALID_CODE_ENTITY_KINDS)
-            if invalid_kinds:
-                return _err(
-                    "INVALID_INPUT",
-                    (
-                        f"Unsupported code_entity_kinds: {invalid_kinds}. "
-                        f"Valid values: {sorted(_VALID_CODE_ENTITY_KINDS)}. "
-                        "Jira issues are returned automatically in work_items."
-                    ),
-                )
-        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 100:
-            return _err(
-                "INVALID_INPUT", "limit must be an integer between 1 and 100."
-            )
-        if not isinstance(include_unconfirmed_mentions, bool):
-            return _err(
-                "INVALID_INPUT", "include_unconfirmed_mentions must be a boolean."
-            )
-        if not isinstance(include_structural_links, bool):
-            return _err(
-                "INVALID_INPUT", "include_structural_links must be a boolean."
-            )
-        if not isinstance(include_provenance, bool):
-            return _err(
-                "INVALID_INPUT", "include_provenance must be a boolean."
-            )
-
-        try:
-            snap = self._store.load_review_snapshot(
-                organization_key, project_key, review_label
-            )
-        except Exception as exc:
-            return self._map_store_error(
-                exc, organization_key=organization_key, project_key=project_key
-            )
-
         proj = snap["projection"]
+        snap_project_key = str((proj.get("review") or {}).get("project_key") or snap.get("project_key") or "")
         bundle_dict = snap.get("evidence_bundle") or {}
         fixtures_by_id = snap.get("fixtures_by_id") or {}
         obs_lifecycle_meta, transitions_by_key = _extract_work_item_lifecycle_maps(
@@ -1373,10 +1793,10 @@ class OrbitV0Toolkit:
             fixtures_by_id,
             proj.get("fixture_id"),
         )
-
-        entity_filter = {e.strip() for e in (entity_ids or ()) if e.strip()}
-        status_filter = {s.strip() for s in (status_categories or ()) if s.strip()}
-        query_lower = text_query.strip().lower() if text_query and text_query.strip() else None
+        pr_to_work, work_to_pr = _extract_pr_to_work_maps(proj, bundle_dict)
+        review_counts_by_pr, review_to_pr = _extract_pr_review_metadata(
+            bundle_dict, fixtures_by_id=fixtures_by_id
+        )
 
         def _text_match(*fields_to_search: Any) -> bool:
             if query_lower is None:
@@ -1386,73 +1806,55 @@ class OrbitV0Toolkit:
 
         work_items: list[dict[str, Any]] = []
         for item in proj.get("work_items_index", []):
-            if entity_filter and item["key"] not in entity_filter:
+            wk = str(item.get("key") or "")
+            if entity_filter and wk not in entity_filter:
                 continue
             if status_filter and item["status_category"] not in status_filter:
                 continue
             if not _text_match(item["key"], item["title"], item["source_status"], item["assignee"]):
                 continue
+            l_cnt = int(item.get("linked_pr_count") if "linked_pr_count" in item else len(work_to_pr.get(wk, [])))
+            if linkage_filter_norm == "linked" and l_cnt <= 0:
+                continue
+            if linkage_filter_norm == "unlinked" and l_cnt != 0:
+                continue
+            if linkage_filter_norm == "cross_repo" and not item.get("cross_repo_or_alias_links"):
+                continue
+            if had_reopen_cycle is not None:
+                r_cnt = int(item.get("reopen_count") or 0)
+                if bool(r_cnt > 0) != had_reopen_cycle:
+                    continue
             work_items.append(item)
+
+        has_pr_gov_filter = any(
+            x is not None for x in (pr_state_norm, has_approved_review, has_changes_requested)
+        )
+        work_filter_active = (
+            linkage_filter_norm in {"linked", "unlinked", "cross_repo"}
+            or had_reopen_cycle is not None
+        )
+        matched_work_keys = {str(w.get("key") or "") for w in work_items}
+        focused_cross_pr_ids: set[str] = set()
+        if linkage_filter_norm == "cross_repo":
+            for w in work_items:
+                for cr in w.get("cross_repo_or_alias_links", []):
+                    if cr.get("pr_id"):
+                        focused_cross_pr_ids.add(str(cr["pr_id"]))
+        elif work_filter_active:
+            for w in work_items:
+                wk = str(w.get("key") or "")
+                for pid in (w.get("linked_pr_ids") or work_to_pr.get(wk, [])):
+                    focused_cross_pr_ids.add(str(pid))
 
         work_items_status_by_key = {
             row["key"]: row["status_category"] for row in proj.get("work_items_index", [])
         }
-
-        matched_track_a: list[dict[str, Any]] = []
-        for f in proj.get("track_a_findings", []):
-            if entity_filter and f["subject_key"] not in entity_filter:
-                continue
-            cat = f.get("material_values", {}).get("status_category") or work_items_status_by_key.get(
-                f["subject_key"]
-            )
-            if status_filter and cat not in status_filter:
-                continue
-            if not _text_match(
-                f["subject_key"],
-                f["title"],
-                f["condition_summary"],
-                f["deterministic_explanation"],
-                " ".join(f["rule_keys"]),
-            ):
-                continue
-            matched_track_a.append(f)
-
-        def _filter_track_b_list(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            matched: list[dict[str, Any]] = []
-            for f in entries:
-                subj_id = f["subject_ref"]["entity_id"]
-                corr_ids = {c["entity_id"] for c in f.get("corroborating_refs", [])}
-                all_ids = {subj_id} | corr_ids
-                if entity_filter and not (all_ids & entity_filter):
-                    continue
-                if status_filter:
-                    item_cat = work_items_status_by_key.get(subj_id)
-                    if item_cat is not None and item_cat not in status_filter:
-                        continue
-                    if item_cat is None:
-                        continue
-                if not _text_match(
-                    f["rule_id"],
-                    subj_id,
-                    " ".join(sorted(corr_ids)),
-                    f["deterministic_explanation"],
-                    f.get("sufficiency", ""),
-                ):
-                    continue
-                matched.append(f)
-            return matched
-
-        matched_track_b = _filter_track_b_list(proj.get("track_b_findings", []))
-        matched_suppressed_track_b = _filter_track_b_list(
-            proj.get("limitations", {}).get("suppressed_track_b_evaluations", [])
-        )
 
         explicit_and_structural: list[dict[str, Any]] = []
         unconfirmed_mentions: list[dict[str, Any]] = []
         excluded_mentions_count = 0
         structural_links_omitted_count = 0
 
-        # Index cross-system alignments & repository routing metadata for deterministic enrichment
         alignment_meta_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
         repo_redirect_by_id: dict[str, dict[str, Any]] = {}
         for rrel in bundle_dict.get("repository_relationships", []):
@@ -1497,116 +1899,6 @@ class OrbitV0Toolkit:
             alignment_meta_by_pair[(s_id, c_id)] = meta
             alignment_meta_by_pair[(c_id, s_id)] = meta
 
-        raw_rel_entries = list(bundle_dict.get("relationships", [])) + [
-            r for r in bundle_dict.get("relationship_edges", []) if isinstance(r, dict)
-        ]
-        seen_rel_pairs: set[tuple[str, str, str, str]] = set()
-        for rel in raw_rel_entries:
-            subj_ref = rel.get("subject_ref") if isinstance(rel.get("subject_ref"), dict) else {}
-            obj_ref = rel.get("object_ref") if isinstance(rel.get("object_ref"), dict) else {}
-            subj_id = str(subj_ref.get("entity_id") or rel.get("source_id") or "")
-            obj_id = str(obj_ref.get("entity_id") or rel.get("target_id") or "")
-            repo_id = (
-                rel.get("repo_id")
-                or _repo_id_from_entity_id(subj_id)
-                or _repo_id_from_entity_id(obj_id)
-            )
-            match_rel_ids = {x for x in (subj_id, obj_id, repo_id) if x}
-            if entity_filter and not (match_rel_ids & entity_filter):
-                continue
-
-            al_meta = alignment_meta_by_pair.get((subj_id, obj_id), {})
-            eff_basis = str(al_meta.get("basis") or rel.get("basis") or "")
-            eff_kind = str(rel.get("kind") or "mentions")
-            eff_redirect = (
-                rel.get("redirect_status")
-                or al_meta.get("redirect_status")
-                or (repo_redirect_by_id.get(repo_id or "", {}).get("redirect_status") if repo_id else None)
-            )
-            if not _text_match(subj_id, obj_id, repo_id, eff_kind, eff_basis, eff_redirect, al_meta.get("rationale")):
-                continue
-
-            dedup_rel_key = (subj_id, obj_id, eff_kind, eff_basis)
-            if dedup_rel_key in seen_rel_pairs:
-                continue
-            seen_rel_pairs.add(dedup_rel_key)
-
-            is_explicit_or_url = eff_kind == "explicit_link" or eff_basis in {"explicit_metadata", "description_pr_url"}
-            enriched_rel = dict(rel)
-            if "subject_ref" not in enriched_rel and subj_id:
-                enriched_rel["subject_ref"] = {"entity_kind": rel.get("source_kind") or "github_pull_request", "entity_id": subj_id}
-            if "object_ref" not in enriched_rel and obj_id:
-                enriched_rel["object_ref"] = {"entity_kind": rel.get("target_kind") or "jira_issue", "entity_id": obj_id}
-            enriched_rel["basis"] = eff_basis
-            if is_explicit_or_url or entity_filter or eff_redirect is not None:
-                enriched_rel["source_id"] = subj_id
-                enriched_rel["target_id"] = obj_id
-                if repo_id:
-                    enriched_rel["repo_id"] = repo_id
-                if eff_redirect is not None:
-                    enriched_rel["redirect_status"] = eff_redirect
-            if al_meta.get("state_comparison") and eff_basis in {"explicit_metadata", "description_pr_url"}:
-                enriched_rel["state_comparison"] = al_meta["state_comparison"]
-
-            is_mention = not is_explicit_or_url and (
-                eff_kind == "mentions" or eff_basis in {"lexical_match", "declared_mention"}
-            )
-            if is_mention:
-                if include_unconfirmed_mentions:
-                    unconfirmed_mentions.append(enriched_rel)
-                else:
-                    excluded_mentions_count += 1
-            elif eff_basis in {"structural_association", "structural_containment"}:
-                if include_structural_links:
-                    explicit_and_structural.append(enriched_rel)
-                else:
-                    structural_links_omitted_count += 1
-            else:
-                explicit_and_structural.append(enriched_rel)
-
-        # Also surface standalone cross_system_alignments whose pair had no relationship entry
-        for al in bundle_dict.get("cross_system_alignments", []):
-            if not isinstance(al, dict):
-                continue
-            s_ref = al.get("subject_ref") or {}
-            c_ref = al.get("corroborating_ref") or {}
-            s_id = str(s_ref.get("entity_id") or "")
-            c_id = str(c_ref.get("entity_id") or "")
-            if not s_id or not c_id:
-                continue
-            al_meta = alignment_meta_by_pair.get((s_id, c_id), {})
-            eff_basis = str(al_meta.get("basis") or al.get("relationship_kind") or "")
-            if eff_basis not in {"explicit_metadata", "description_pr_url", "EXPLICIT_LINK"} and not al_meta.get("redirect_status"):
-                continue
-            if any(
-                {r.get("source_id"), r.get("target_id")} == {s_id, c_id}
-                for r in explicit_and_structural
-            ):
-                continue
-            repo_id = al.get("repo_id") or _repo_id_from_entity_id(c_id) or _repo_id_from_entity_id(s_id)
-            match_al_ids = {x for x in (s_id, c_id, repo_id) if x}
-            if entity_filter and not (match_al_ids & entity_filter):
-                continue
-            if not _text_match(s_id, c_id, repo_id, eff_basis, al_meta.get("redirect_status"), al.get("rationale")):
-                continue
-            entry_al: dict[str, Any] = {
-                "subject_ref": c_ref,
-                "object_ref": s_ref,
-                "source_id": c_id,
-                "target_id": s_id,
-                "kind": "explicit_link",
-                "basis": eff_basis,
-                "state_comparison": al.get("state_comparison"),
-                "temporal_comparison": al.get("temporal_comparison"),
-            }
-            if repo_id:
-                entry_al["repo_id"] = repo_id
-            if al_meta.get("redirect_status"):
-                entry_al["redirect_status"] = al_meta["redirect_status"]
-            explicit_and_structural.append(entry_al)
-
-        review_counts_by_pr, review_to_pr = _extract_pr_review_metadata(bundle_dict)
-
         all_code_entity_kinds = {
             "github_pull_request",
             "github_commit",
@@ -1614,27 +1906,59 @@ class OrbitV0Toolkit:
             "github_review",
             "code_change",
         }
-        linked_code_entity_ids: set[str] = set()
-        if entity_filter:
-            for rel in explicit_and_structural + unconfirmed_mentions:
-                for ref_key, flat_key in (("subject_ref", "source_id"), ("object_ref", "target_id")):
-                    r_obj = rel.get(ref_key) if isinstance(rel.get(ref_key), dict) else {}
-                    r_kind = str(r_obj.get("entity_kind") or "")
-                    r_id = str(r_obj.get("entity_id") or rel.get(flat_key) or "")
-                    if r_id and r_kind in all_code_entity_kinds:
-                        linked_code_entity_ids.add(r_id)
-        effective_code_entity_filter = entity_filter | linked_code_entity_ids
 
         if code_entity_kinds is not None:
             allowed_code_kinds = {k.strip() for k in code_entity_kinds if k.strip()}
-        elif not entity_filter and query_lower is None:
-            # Progressive retrieval: omit granular commits/branches/reviews from unfiltered scans
+        elif (not entity_filter and query_lower is None) or has_pr_gov_filter or work_filter_active:
+            # Progressive retrieval: omit granular commits/branches/reviews from unfiltered or focused PR/linkage scans
             allowed_code_kinds = {"github_pull_request", "code_change"}
         else:
             allowed_code_kinds = set(all_code_entity_kinds)
 
+        # Build code_entities first when PR governance filters are active so matched PR IDs can scope work items
+        prelim_linked_code_ids: set[str] = set()
+        raw_rel_entries = list(bundle_dict.get("relationships", [])) + [
+            r for r in bundle_dict.get("relationship_edges", []) if isinstance(r, dict)
+        ]
+        if entity_filter:
+            for rel in raw_rel_entries:
+                subj_ref = rel.get("subject_ref") if isinstance(rel.get("subject_ref"), dict) else {}
+                obj_ref = rel.get("object_ref") if isinstance(rel.get("object_ref"), dict) else {}
+                s_id = str(subj_ref.get("entity_id") or rel.get("source_id") or "")
+                o_id = str(obj_ref.get("entity_id") or rel.get("target_id") or "")
+                repo_id = rel.get("repo_id") or _repo_id_from_entity_id(s_id) or _repo_id_from_entity_id(o_id)
+                if {x for x in (s_id, o_id, repo_id) if x} & entity_filter:
+                    if str(subj_ref.get("entity_kind") or "") in all_code_entity_kinds and s_id:
+                        prelim_linked_code_ids.add(s_id)
+                    if str(obj_ref.get("entity_kind") or "") in all_code_entity_kinds and o_id:
+                        prelim_linked_code_ids.add(o_id)
+            for al in bundle_dict.get("cross_system_alignments", []):
+                if not isinstance(al, dict):
+                    continue
+                s_ref = al.get("subject_ref") or {}
+                c_ref = al.get("corroborating_ref") or {}
+                s_id = str(s_ref.get("entity_id") or "")
+                c_id = str(c_ref.get("entity_id") or "")
+                repo_id = al.get("repo_id") or _repo_id_from_entity_id(c_id) or _repo_id_from_entity_id(s_id)
+                if {x for x in (s_id, c_id, repo_id) if x} & entity_filter:
+                    if str(c_ref.get("entity_kind") or "") in all_code_entity_kinds and c_id:
+                        prelim_linked_code_ids.add(c_id)
+                    if str(s_ref.get("entity_kind") or "") in all_code_entity_kinds and s_id:
+                        prelim_linked_code_ids.add(s_id)
+
+        if linkage_filter_norm == "unlinked" and not entity_filter and not has_pr_gov_filter:
+            effective_code_entity_filter: set[str] | None = set()  # empty set matches zero PRs cleanly
+        elif work_filter_active and not entity_filter:
+            effective_code_entity_filter = set(focused_cross_pr_ids)
+        else:
+            comb = entity_filter | prelim_linked_code_ids | focused_cross_pr_ids
+            effective_code_entity_filter = comb if comb else None
+
         code_entities: list[dict[str, Any]] = []
         code_entities_omitted_by_kind_filter_count = 0
+        matched_pr_entity_ids: set[str] = set()
+        matched_pr_linked_work_keys: set[str] = set()
+
         for obs in bundle_dict.get("observations", []):
             ref = obs.get("entity_ref") or {}
             kind = ref.get("entity_kind")
@@ -1653,8 +1977,13 @@ class OrbitV0Toolkit:
                 "source_kind": src_inst.get("source_kind"),
                 "instance_id": src_inst.get("instance_id"),
             }
+            if include_project_key_tag and snap_project_key:
+                entry["project_key"] = snap_project_key
             match_ids: set[str] = {entity_id}
 
+            is_pr_entry = kind == "github_pull_request" or (
+                kind == "code_change" and state.get("change_type", "pull_request") == "pull_request"
+            )
             if kind == "github_pull_request":
                 num = state.get("number")
                 if num is not None:
@@ -1670,12 +1999,12 @@ class OrbitV0Toolkit:
                     "author_login",
                 ):
                     entry[k] = state.get(k)
-                if entity_filter:
-                    pr_repo_id = _repo_id_from_entity_id(entity_id)
-                    if pr_repo_id:
-                        entry["repo_id"] = pr_repo_id
+                pr_repo_id = _repo_id_from_entity_id(entity_id)
+                if pr_repo_id:
+                    entry["repo_id"] = pr_repo_id
                 if entity_id in review_counts_by_pr:
                     entry["review_state_counts"] = review_counts_by_pr[entity_id]
+                entry["linked_work_item_keys"] = pr_to_work.get(entity_id, [])
             elif kind == "github_commit":
                 sha = state.get("sha")
                 if sha:
@@ -1718,11 +2047,41 @@ class OrbitV0Toolkit:
                     "committed_at",
                 ):
                     entry[k] = state.get(k)
+                if is_pr_entry:
+                    pr_repo_id = _repo_id_from_entity_id(entity_id)
+                    if pr_repo_id:
+                        entry["repo_id"] = pr_repo_id
+                    entry["linked_work_item_keys"] = pr_to_work.get(entity_id, [])
                 if entity_id in review_counts_by_pr:
                     entry["review_state_counts"] = review_counts_by_pr[entity_id]
 
-            if effective_code_entity_filter and not (match_ids & effective_code_entity_filter):
+            if effective_code_entity_filter is not None and not (match_ids & effective_code_entity_filter):
                 continue
+
+            if has_pr_gov_filter:
+                if not is_pr_entry:
+                    continue
+                pr_s = str(state.get("state") or "").lower()
+                merged_at = state.get("merged_at")
+                if pr_state_norm == "open" and pr_s != "open":
+                    continue
+                if pr_state_norm == "merged" and not (pr_s == "merged" or merged_at is not None):
+                    continue
+                if pr_state_norm == "closed_unmerged" and not (pr_s == "closed" and merged_at is None):
+                    continue
+                if has_approved_review is not None:
+                    if entity_id not in review_counts_by_pr:
+                        continue
+                    approved_cnt = int(review_counts_by_pr[entity_id].get("APPROVED", 0))
+                    if bool(approved_cnt > 0) != has_approved_review:
+                        continue
+                if has_changes_requested is not None:
+                    if entity_id not in review_counts_by_pr:
+                        continue
+                    cr_cnt = int(review_counts_by_pr[entity_id].get("CHANGES_REQUESTED", 0))
+                    if bool(cr_cnt > 0) != has_changes_requested:
+                        continue
+
             if not _text_match(
                 entity_id,
                 entry.get("title") or entry.get("message") or entry.get("name") or entry.get("review_id"),
@@ -1734,8 +2093,190 @@ class OrbitV0Toolkit:
             ):
                 continue
             code_entities.append(entry)
+            if is_pr_entry:
+                matched_pr_entity_ids.add(entity_id)
+                matched_pr_linked_work_keys.update(pr_to_work.get(entity_id, []))
 
         code_entities.sort(key=lambda c: (c["entity_kind"], c["entity_id"]))
+
+        if has_pr_gov_filter and not entity_filter:
+            work_items = [w for w in work_items if str(w.get("key") or "") in matched_pr_linked_work_keys]
+            matched_work_keys = {str(w.get("key") or "") for w in work_items}
+
+        # Filter cross-system relationships and findings strictly consistently
+        if entity_filter:
+            rel_filter_ids: set[str] | None = set(entity_filter)
+        elif has_pr_gov_filter:
+            rel_filter_ids = matched_pr_entity_ids | matched_work_keys
+        elif work_filter_active:
+            rel_filter_ids = matched_work_keys | focused_cross_pr_ids
+        else:
+            rel_filter_ids = None
+
+        seen_rel_pairs: set[tuple[str, str, str, str]] = set()
+        for rel in raw_rel_entries:
+            subj_ref = rel.get("subject_ref") if isinstance(rel.get("subject_ref"), dict) else {}
+            obj_ref = rel.get("object_ref") if isinstance(rel.get("object_ref"), dict) else {}
+            subj_id = str(subj_ref.get("entity_id") or rel.get("source_id") or "")
+            obj_id = str(obj_ref.get("entity_id") or rel.get("target_id") or "")
+            repo_id = (
+                rel.get("repo_id")
+                or _repo_id_from_entity_id(subj_id)
+                or _repo_id_from_entity_id(obj_id)
+            )
+            match_rel_ids = {x for x in (subj_id, obj_id, repo_id) if x}
+            if rel_filter_ids is not None and not (match_rel_ids & rel_filter_ids):
+                continue
+
+            al_meta = alignment_meta_by_pair.get((subj_id, obj_id), {})
+            eff_basis = str(al_meta.get("basis") or rel.get("basis") or "")
+            eff_kind = str(rel.get("kind") or "mentions")
+            eff_redirect = (
+                rel.get("redirect_status")
+                or al_meta.get("redirect_status")
+                or (repo_redirect_by_id.get(repo_id or "", {}).get("redirect_status") if repo_id else None)
+            )
+            if not _text_match(subj_id, obj_id, repo_id, eff_kind, eff_basis, eff_redirect, al_meta.get("rationale")):
+                continue
+
+            dedup_rel_key = (subj_id, obj_id, eff_kind, eff_basis)
+            if dedup_rel_key in seen_rel_pairs:
+                continue
+            seen_rel_pairs.add(dedup_rel_key)
+
+            is_explicit_or_url = eff_kind == "explicit_link" or eff_basis in {"explicit_metadata", "description_pr_url"}
+            enriched_rel = dict(rel)
+            if "subject_ref" not in enriched_rel and subj_id:
+                enriched_rel["subject_ref"] = {"entity_kind": rel.get("source_kind") or "github_pull_request", "entity_id": subj_id}
+            if "object_ref" not in enriched_rel and obj_id:
+                enriched_rel["object_ref"] = {"entity_kind": rel.get("target_kind") or "jira_issue", "entity_id": obj_id}
+            enriched_rel["basis"] = eff_basis
+            if is_explicit_or_url or entity_filter or work_filter_active or eff_redirect is not None:
+                enriched_rel["source_id"] = subj_id
+                enriched_rel["target_id"] = obj_id
+                if repo_id:
+                    enriched_rel["repo_id"] = repo_id
+                if eff_redirect is not None:
+                    enriched_rel["redirect_status"] = eff_redirect
+            if al_meta.get("state_comparison") and eff_basis in {"explicit_metadata", "description_pr_url"}:
+                enriched_rel["state_comparison"] = al_meta["state_comparison"]
+            if include_project_key_tag and snap_project_key:
+                enriched_rel["project_key"] = snap_project_key
+
+            is_mention = not is_explicit_or_url and (
+                eff_kind == "mentions" or eff_basis in {"lexical_match", "declared_mention"}
+            )
+            if is_mention:
+                if include_unconfirmed_mentions:
+                    unconfirmed_mentions.append(enriched_rel)
+                else:
+                    excluded_mentions_count += 1
+            elif eff_basis in {"structural_association", "structural_containment"}:
+                if include_structural_links:
+                    explicit_and_structural.append(enriched_rel)
+                else:
+                    structural_links_omitted_count += 1
+            else:
+                explicit_and_structural.append(enriched_rel)
+
+        for al in bundle_dict.get("cross_system_alignments", []):
+            if not isinstance(al, dict):
+                continue
+            s_ref = al.get("subject_ref") or {}
+            c_ref = al.get("corroborating_ref") or {}
+            s_id = str(s_ref.get("entity_id") or "")
+            c_id = str(c_ref.get("entity_id") or "")
+            if not s_id or not c_id:
+                continue
+            al_meta = alignment_meta_by_pair.get((s_id, c_id), {})
+            eff_basis = str(al_meta.get("basis") or al.get("relationship_kind") or "")
+            if eff_basis not in {"explicit_metadata", "description_pr_url", "EXPLICIT_LINK"} and not al_meta.get("redirect_status"):
+                continue
+            if any(
+                {r.get("source_id"), r.get("target_id")} == {s_id, c_id}
+                for r in explicit_and_structural
+            ):
+                continue
+            repo_id = al.get("repo_id") or _repo_id_from_entity_id(c_id) or _repo_id_from_entity_id(s_id)
+            match_al_ids = {x for x in (s_id, c_id, repo_id) if x}
+            if rel_filter_ids is not None and not (match_al_ids & rel_filter_ids):
+                continue
+            if not _text_match(s_id, c_id, repo_id, eff_basis, al_meta.get("redirect_status"), al.get("rationale")):
+                continue
+            entry_al: dict[str, Any] = {
+                "subject_ref": c_ref,
+                "object_ref": s_ref,
+                "source_id": c_id,
+                "target_id": s_id,
+                "kind": "explicit_link",
+                "basis": eff_basis,
+                "state_comparison": al.get("state_comparison"),
+                "temporal_comparison": al.get("temporal_comparison"),
+            }
+            if repo_id:
+                entry_al["repo_id"] = repo_id
+            if al_meta.get("redirect_status"):
+                entry_al["redirect_status"] = al_meta["redirect_status"]
+            if include_project_key_tag and snap_project_key:
+                entry_al["project_key"] = snap_project_key
+            explicit_and_structural.append(entry_al)
+
+        matched_track_a: list[dict[str, Any]] = []
+        for f in proj.get("track_a_findings", []):
+            if entity_filter and f["subject_key"] not in entity_filter:
+                continue
+            if (work_filter_active or has_pr_gov_filter) and f["subject_key"] not in matched_work_keys:
+                continue
+            cat = f.get("material_values", {}).get("status_category") or work_items_status_by_key.get(
+                f["subject_key"]
+            )
+            if status_filter and cat not in status_filter:
+                continue
+            if not _text_match(
+                f["subject_key"],
+                f["title"],
+                f["condition_summary"],
+                f["deterministic_explanation"],
+                " ".join(f["rule_keys"]),
+            ):
+                continue
+            fc = dict(f)
+            if include_project_key_tag and snap_project_key:
+                fc["project_key"] = snap_project_key
+            matched_track_a.append(fc)
+
+        def _filter_track_b_list(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            matched: list[dict[str, Any]] = []
+            for f in entries:
+                subj_id = f["subject_ref"]["entity_id"]
+                corr_ids = {c["entity_id"] for c in f.get("corroborating_refs", [])}
+                all_ids = {subj_id} | corr_ids
+                if entity_filter and not (all_ids & entity_filter):
+                    continue
+                if rel_filter_ids is not None and not (all_ids & rel_filter_ids):
+                    continue
+                if status_filter:
+                    item_cat = work_items_status_by_key.get(subj_id)
+                    if item_cat is None or item_cat not in status_filter:
+                        continue
+                if not _text_match(
+                    f["rule_id"],
+                    subj_id,
+                    " ".join(sorted(corr_ids)),
+                    f["deterministic_explanation"],
+                    f.get("sufficiency", ""),
+                ):
+                    continue
+                fc = dict(f)
+                if include_project_key_tag and snap_project_key:
+                    fc["project_key"] = snap_project_key
+                matched.append(fc)
+            return matched
+
+        matched_track_b = _filter_track_b_list(proj.get("track_b_findings", []))
+        matched_suppressed_track_b = _filter_track_b_list(
+            proj.get("limitations", {}).get("suppressed_track_b_evaluations", [])
+        )
 
         unresolved_refs: list[dict[str, Any]] = []
         for unres in bundle_dict.get("unresolved_references", []):
@@ -1744,29 +2285,16 @@ class OrbitV0Toolkit:
             tgt_id = unres["target_identifier"]
             if entity_filter and src_id not in entity_filter and tgt_id not in entity_filter:
                 continue
+            if rel_filter_ids is not None and src_id not in rel_filter_ids and tgt_id not in rel_filter_ids:
+                continue
             if not entity_filter and query_lower is None and tgt_kind in all_code_entity_kinds and tgt_kind not in allowed_code_kinds:
                 continue
             if not _text_match(src_id, tgt_id, unres["relationship_kind"], unres["reason"]):
                 continue
-            unresolved_refs.append(unres)
-
-        cov = proj["source_coverage"]
-        observed_channels = [
-            name
-            for name, status in (
-                ("jira", cov["jira_status"]),
-                ("github", cov["github_status"]),
-            )
-            if status == "OBSERVED"
-        ]
-        non_observed_channels = {
-            name: status
-            for name, status in (
-                ("jira", cov["jira_status"]),
-                ("github", cov["github_status"]),
-            )
-            if status != "OBSERVED"
-        }
+            ur = dict(unres)
+            if include_project_key_tag and snap_project_key:
+                ur["project_key"] = snap_project_key
+            unresolved_refs.append(ur)
 
         finding_drop_keys = frozenset(
             {
@@ -1836,17 +2364,231 @@ class OrbitV0Toolkit:
                 }
                 if item.get("assignee") is not None:
                     row["assignee"] = item["assignee"]
-            if entity_filter and transitions:
+                if int(item.get("reopen_count") or 0) > 0 or had_reopen_cycle is True:
+                    row["reopen_count"] = int(item.get("reopen_count") or 0)
+                    row["reopen_events"] = list(item.get("reopen_events") or [])
+                if entity_filter or work_filter_active or has_pr_gov_filter:
+                    if "linked_pr_count" in item:
+                        row["linked_pr_count"] = item["linked_pr_count"]
+                    if item.get("linked_pr_ids"):
+                        row["linked_pr_ids"] = list(item["linked_pr_ids"])
+                    if item.get("linked_repos"):
+                        row["linked_repos"] = list(item["linked_repos"])
+                    if item.get("cross_repo_or_alias_links"):
+                        row["cross_repo_or_alias_links"] = list(item["cross_repo_or_alias_links"])
+            if include_project_key_tag and snap_project_key:
+                row["project_key"] = snap_project_key
+            if (entity_filter or had_reopen_cycle is True) and transitions:
                 row["status_transitions"] = transitions[-10:]
             return row
 
-        compact_work_items_all = [_compact_work_item(w) for w in work_items]
-        compact_track_a_all = [_compact_entry(f, finding_drop_keys) for f in matched_track_a]
-        compact_track_b_all = [_compact_entry(f, finding_drop_keys) for f in matched_track_b]
-        compact_sup_b_all = [
-            _compact_entry(f, finding_drop_keys) for f in matched_suppressed_track_b
+        return {
+            "proj": proj,
+            "allowed_code_kinds": allowed_code_kinds,
+            "code_entities_omitted_by_kind_filter_count": code_entities_omitted_by_kind_filter_count,
+            "work_items": [_compact_work_item(w) for w in work_items],
+            "code_entities": code_entities,
+            "track_a_findings": [_compact_entry(f, finding_drop_keys) for f in matched_track_a],
+            "track_b_findings": [_compact_entry(f, finding_drop_keys) for f in matched_track_b],
+            "suppressed_track_b_evaluations": [_compact_entry(f, finding_drop_keys) for f in matched_suppressed_track_b],
+            "explicit_and_structural_links": [_compact_entry(r, rel_drop_keys) for r in explicit_and_structural],
+            "structural_links_omitted_count": structural_links_omitted_count,
+            "unconfirmed_mentions": [_compact_entry(r, rel_drop_keys) for r in unconfirmed_mentions],
+            "unconfirmed_mentions_excluded_count": excluded_mentions_count,
+            "unresolved_references": [_compact_entry(u, rel_drop_keys) for u in unresolved_refs],
+        }
+
+    def investigate_delivery_question(
+        self,
+        organization_key: str,
+        project_key: str,
+        review_label: str,
+        entity_ids: list[str] | tuple[str, ...] | None = None,
+        status_categories: list[str] | tuple[str, ...] | None = None,
+        text_query: str | None = None,
+        code_entity_kinds: list[str] | tuple[str, ...] | None = None,
+        limit: int = 20,
+        include_unconfirmed_mentions: bool = True,
+        include_structural_links: bool = False,
+        include_provenance: bool = False,
+        linkage_filter: str | None = None,
+        had_reopen_cycle: bool | None = None,
+        pr_state: str | None = None,
+        has_approved_review: bool | None = None,
+        has_changes_requested: bool | None = None,
+    ) -> dict[str, Any]:
+        if entity_ids is not None:
+            if not isinstance(entity_ids, (list, tuple)) or not all(
+                isinstance(x, str) for x in entity_ids
+            ):
+                return _err(
+                    "INVALID_INPUT", "entity_ids must be a list of strings or null."
+                )
+        if status_categories is not None:
+            if not isinstance(status_categories, (list, tuple)) or not all(
+                isinstance(x, str) for x in status_categories
+            ):
+                return _err(
+                    "INVALID_INPUT",
+                    "status_categories must be a list of strings or null.",
+                )
+        if text_query is not None and not isinstance(text_query, str):
+            return _err("INVALID_INPUT", "text_query must be a string or null.")
+        if code_entity_kinds is not None:
+            if not isinstance(code_entity_kinds, (list, tuple)) or not all(
+                isinstance(x, str) for x in code_entity_kinds
+            ):
+                return _err(
+                    "INVALID_INPUT",
+                    "code_entity_kinds must be a list of strings or null.",
+                )
+            cleaned_kinds = [k.strip() for k in code_entity_kinds if k.strip()]
+            invalid_kinds = sorted(set(cleaned_kinds) - _VALID_CODE_ENTITY_KINDS)
+            if invalid_kinds:
+                return _err(
+                    "INVALID_INPUT",
+                    (
+                        f"Unsupported code_entity_kinds: {invalid_kinds}. "
+                        f"Valid values: {sorted(_VALID_CODE_ENTITY_KINDS)}. "
+                        "Jira issues are returned automatically in work_items."
+                    ),
+                )
+        linkage_filter_norm: str | None = None
+        if linkage_filter is not None:
+            if not isinstance(linkage_filter, str) or linkage_filter.strip().lower() not in _VALID_LINKAGE_FILTERS:
+                return _err(
+                    "INVALID_INPUT",
+                    f"linkage_filter must be one of {sorted(_VALID_LINKAGE_FILTERS)} or null.",
+                )
+            linkage_filter_norm = linkage_filter.strip().lower()
+        if had_reopen_cycle is not None and not isinstance(had_reopen_cycle, bool):
+            return _err("INVALID_INPUT", "had_reopen_cycle must be a boolean or null.")
+        pr_state_norm: str | None = None
+        if pr_state is not None:
+            if not isinstance(pr_state, str) or pr_state.strip().lower() not in _VALID_PR_STATE_FILTERS:
+                return _err(
+                    "INVALID_INPUT",
+                    f"pr_state must be one of {sorted(_VALID_PR_STATE_FILTERS)} or null.",
+                )
+            pr_state_norm = pr_state.strip().lower()
+        if has_approved_review is not None and not isinstance(has_approved_review, bool):
+            return _err("INVALID_INPUT", "has_approved_review must be a boolean or null.")
+        if has_changes_requested is not None and not isinstance(has_changes_requested, bool):
+            return _err("INVALID_INPUT", "has_changes_requested must be a boolean or null.")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 100:
+            return _err(
+                "INVALID_INPUT", "limit must be an integer between 1 and 100."
+            )
+        if not isinstance(include_unconfirmed_mentions, bool):
+            return _err(
+                "INVALID_INPUT", "include_unconfirmed_mentions must be a boolean."
+            )
+        if not isinstance(include_structural_links, bool):
+            return _err(
+                "INVALID_INPUT", "include_structural_links must be a boolean."
+            )
+        if not isinstance(include_provenance, bool):
+            return _err(
+                "INVALID_INPUT", "include_provenance must be a boolean."
+            )
+
+        entity_filter = {e.strip() for e in (entity_ids or ()) if e.strip()}
+        status_filter: set[str] = set()
+        for s in (status_categories or ()):
+            if s.strip():
+                canon_s, ok_s = canonicalize_status_category(s)
+                status_filter.add(canon_s if ok_s else s.strip())
+        query_lower = text_query.strip().lower() if text_query and text_query.strip() else None
+
+        is_portfolio = _is_portfolio_project_key(project_key)
+        try:
+            if is_portfolio:
+                snaps_map = self._load_portfolio_snapshots(organization_key, review_label)
+                snaps_ordered = [snaps_map[pk] for pk in sorted(snaps_map)]
+            else:
+                snaps_ordered = [
+                    self._store.load_review_snapshot(
+                        organization_key, project_key, review_label
+                    )
+                ]
+        except Exception as exc:
+            return self._map_store_error(
+                exc,
+                organization_key=organization_key,
+                project_key=None if is_portfolio else project_key,
+            )
+
+        compact_work_items_all: list[dict[str, Any]] = []
+        code_entities: list[dict[str, Any]] = []
+        compact_track_a_all: list[dict[str, Any]] = []
+        compact_track_b_all: list[dict[str, Any]] = []
+        compact_sup_b_all: list[dict[str, Any]] = []
+        compact_unresolved_all: list[dict[str, Any]] = []
+        explicit_and_structural_all: list[dict[str, Any]] = []
+        unconfirmed_mentions_all: list[dict[str, Any]] = []
+        allowed_code_kinds_union: set[str] = set()
+        code_entities_omitted_total = 0
+        structural_omitted_total = 0
+        excluded_mentions_total = 0
+        seen_ce_ids: set[tuple[str, str]] = set()
+
+        for snap in snaps_ordered:
+            part = self._investigate_single_snapshot(
+                snap=snap,
+                review_label=review_label,
+                entity_filter=entity_filter,
+                status_filter=status_filter,
+                query_lower=query_lower,
+                code_entity_kinds=code_entity_kinds,
+                linkage_filter_norm=linkage_filter_norm,
+                had_reopen_cycle=had_reopen_cycle,
+                pr_state_norm=pr_state_norm,
+                has_approved_review=has_approved_review,
+                has_changes_requested=has_changes_requested,
+                include_unconfirmed_mentions=include_unconfirmed_mentions,
+                include_structural_links=include_structural_links,
+                include_provenance=include_provenance,
+                include_project_key_tag=is_portfolio,
+            )
+            allowed_code_kinds_union.update(part["allowed_code_kinds"])
+            code_entities_omitted_total += part["code_entities_omitted_by_kind_filter_count"]
+            structural_omitted_total += part["structural_links_omitted_count"]
+            excluded_mentions_total += part["unconfirmed_mentions_excluded_count"]
+            compact_work_items_all.extend(part["work_items"])
+            for ce in part["code_entities"]:
+                ce_key = (str(ce.get("entity_kind")), str(ce.get("entity_id")))
+                if ce_key not in seen_ce_ids:
+                    seen_ce_ids.add(ce_key)
+                    code_entities.append(ce)
+            compact_track_a_all.extend(part["track_a_findings"])
+            compact_track_b_all.extend(part["track_b_findings"])
+            compact_sup_b_all.extend(part["suppressed_track_b_evaluations"])
+            explicit_and_structural_all.extend(part["explicit_and_structural_links"])
+            unconfirmed_mentions_all.extend(part["unconfirmed_mentions"])
+            compact_unresolved_all.extend(part["unresolved_references"])
+
+        if is_portfolio:
+            compact_work_items_all.sort(key=lambda w: str(w.get("key") or ""))
+            code_entities.sort(key=lambda c: (c["entity_kind"], c["entity_id"]))
+
+        first_proj = snaps_ordered[0]["projection"]
+        cov = first_proj["source_coverage"]
+        observed_channels = [
+            name
+            for name, status in (
+                ("jira", cov["jira_status"]),
+                ("github", cov["github_status"]),
+            )
+            if status == "OBSERVED"
         ]
-        compact_unresolved_all = [_compact_entry(u, rel_drop_keys) for u in unresolved_refs]
+        non_observed_channels = {
+            name: status
+            for name, status in (
+                ("jira", cov["jira_status"]),
+                ("github", cov["github_status"]),
+            )
+            if status != "OBSERVED"
+        }
 
         totals = {
             "work_items": len(compact_work_items_all),
@@ -1866,56 +2608,67 @@ class OrbitV0Toolkit:
             )
         )
 
-        return _ok(
-            {
-                "review_label": review_label,
-                "filters_applied": {
-                    "entity_ids": sorted(entity_filter),
-                    "status_categories": sorted(status_filter),
-                    "text_query": query_lower,
-                    "code_entity_kinds": sorted(allowed_code_kinds),
-                    "limit": limit,
-                    "include_unconfirmed_mentions": include_unconfirmed_mentions,
-                    "include_structural_links": include_structural_links,
-                    "include_provenance": include_provenance,
-                },
-                "work_items": compact_work_items_all[:limit],
-                "code_entities": code_entities[:limit],
-                "code_entities_omitted_by_kind_filter_count": code_entities_omitted_by_kind_filter_count,
-                "pagination": {
-                    "limit": limit,
-                    "totals": totals,
-                    "truncated": truncated,
-                },
-                "track_a_findings": compact_track_a_all[:limit],
-                "track_b_findings": compact_track_b_all[:limit],
-                "suppressed_track_b_evaluations": compact_sup_b_all[:limit],
-                "cross_system_relationships": {
-                    "explicit_and_structural_links": [
-                        _compact_entry(r, rel_drop_keys) for r in explicit_and_structural
-                    ],
-                    "structural_links_omitted_count": structural_links_omitted_count,
-                    "unconfirmed_mentions": [
-                        _compact_entry(r, rel_drop_keys) for r in unconfirmed_mentions
-                    ],
-                    "unconfirmed_mentions_excluded_count": excluded_mentions_count,
-                },
-                "unresolved_references": compact_unresolved_all[:limit],
-                "evidence_boundaries": {
-                    "jira_status": cov["jira_status"],
-                    "github_status": cov["github_status"],
-                    "source_cutoff_at": cov.get("source_cutoff_at"),
-                    "observed_channels": observed_channels,
-                    "non_observed_channels": non_observed_channels,
-                    "out_of_band_note": cov["out_of_band_note"],
-                    "reasoning_guardrails": (
-                        "Abstain from claims depending on non-OBSERVED channels "
-                        "(unavailable != empty). Never infer ticket completion or "
-                        "causality from unconfirmed lexical mentions alone."
-                    ),
-                },
-            }
-        )
+        filters_applied: dict[str, Any] = {
+            "entity_ids": sorted(entity_filter),
+            "status_categories": sorted(status_filter),
+            "text_query": query_lower,
+            "code_entity_kinds": sorted(allowed_code_kinds_union),
+            "limit": limit,
+            "include_unconfirmed_mentions": include_unconfirmed_mentions,
+            "include_structural_links": include_structural_links,
+            "include_provenance": include_provenance,
+        }
+        if linkage_filter_norm is not None:
+            filters_applied["linkage_filter"] = linkage_filter_norm
+        if had_reopen_cycle is not None:
+            filters_applied["had_reopen_cycle"] = had_reopen_cycle
+        if pr_state_norm is not None:
+            filters_applied["pr_state"] = pr_state_norm
+        if has_approved_review is not None:
+            filters_applied["has_approved_review"] = has_approved_review
+        if has_changes_requested is not None:
+            filters_applied["has_changes_requested"] = has_changes_requested
+
+        data_out: dict[str, Any] = {
+            "review_label": review_label,
+            "filters_applied": filters_applied,
+            "work_items": compact_work_items_all[:limit],
+            "code_entities": code_entities[:limit],
+            "code_entities_omitted_by_kind_filter_count": code_entities_omitted_total,
+            "pagination": {
+                "limit": limit,
+                "totals": totals,
+                "truncated": truncated,
+            },
+            "track_a_findings": compact_track_a_all[:limit],
+            "track_b_findings": compact_track_b_all[:limit],
+            "suppressed_track_b_evaluations": compact_sup_b_all[:limit],
+            "cross_system_relationships": {
+                "explicit_and_structural_links": explicit_and_structural_all,
+                "structural_links_omitted_count": structural_omitted_total,
+                "unconfirmed_mentions": unconfirmed_mentions_all,
+                "unconfirmed_mentions_excluded_count": excluded_mentions_total,
+            },
+            "unresolved_references": compact_unresolved_all[:limit],
+            "evidence_boundaries": {
+                "jira_status": cov["jira_status"],
+                "github_status": cov["github_status"],
+                "source_cutoff_at": cov.get("source_cutoff_at"),
+                "observed_channels": observed_channels,
+                "non_observed_channels": non_observed_channels,
+                "out_of_band_note": cov["out_of_band_note"],
+                "reasoning_guardrails": (
+                    "Abstain from claims depending on non-OBSERVED channels "
+                    "(unavailable != empty). Never infer ticket completion or "
+                    "causality from unconfirmed lexical mentions alone."
+                ),
+            },
+        }
+        if is_portfolio:
+            data_out["projects_included"] = sorted(
+                {str((s["projection"].get("review") or {}).get("project_key") or s.get("project_key") or "") for s in snaps_ordered}
+            )
+        return _ok(data_out)
 
     def record_review_decision(
         self,
