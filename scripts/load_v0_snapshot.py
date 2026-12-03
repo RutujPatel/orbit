@@ -74,6 +74,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Comma-separated uppercase project prefixes for GitHub mention matching (e.g. GG,MAHOUT).",
     )
     parser.add_argument(
+        "--include-pr-body-mentions",
+        action="store_true",
+        help="Opt in to scanning noise-filtered PR bodies for Jira mentions.",
+    )
+    parser.add_argument(
         "--out-of-band-note",
         default=None,
         help="Optional out-of-band coverage disclosure note.",
@@ -129,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
             mention_prefixes=prefixes,
             out_of_band_note=args.out_of_band_note,
             attach_raw_fixtures=not args.no_attach_raw_fixtures,
+            include_pr_body_mentions=args.include_pr_body_mentions,
         )
         if args.output_markdown:
             out_path = Path(args.output_markdown)

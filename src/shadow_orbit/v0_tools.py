@@ -15,7 +15,12 @@ from shadow_orbit.provenance_dereference import (
     dereference_locator,
     dereference_provenance_ref,
 )
-from shadow_orbit.v0_review import POST_CUTOFF_EXCLUDED_NOTE
+from shadow_orbit.v0_review import (
+    DEFAULT_BOUNDED_LIST_CAP,
+    POST_CUTOFF_EXCLUDED_NOTE,
+    build_truncation_summary,
+    truncate_list,
+)
 from shadow_orbit.v0_store import (
     IdempotencyConflictError,
     ImmutableHistoryViolationError,
@@ -276,6 +281,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "description": "Optional filter for PRs with observed reviews having CHANGES_REQUESTED > 0 (true) or 0 (false).",
                 },
                 "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+                "offset": {
+                    "type": "integer",
+                    "default": 0,
+                    "minimum": 0,
+                    "description": "Zero-based item offset for deterministic pagination.",
+                },
                 "include_unconfirmed_mentions": {"type": "boolean", "default": True},
                 "include_structural_links": {"type": "boolean", "default": False},
                 "include_provenance": {"type": "boolean", "default": False},
@@ -710,6 +721,7 @@ class OrbitV0Toolkit:
         *,
         include_project_key_tag: bool = False,
         sibling_projects: list[str] | None = None,
+        apply_caps: bool = True,
     ) -> dict[str, Any]:
         proj = snap["projection"]
         project_key = str((proj.get("review") or {}).get("project_key") or snap.get("project_key") or "")
@@ -770,9 +782,9 @@ class OrbitV0Toolkit:
         }
 
         suppressed_evals = list(limitations.get("suppressed_track_b_evaluations", []))
-        suppressed_track_b_summaries: list[dict[str, Any]] = []
+        suppressed_track_b_summaries_all: list[dict[str, Any]] = []
         covered_pairs: set[tuple[str, str]] = set()
-        for f in suppressed_evals[:20]:
+        for f in suppressed_evals:
             subj_id = str((f.get("subject_ref") or {}).get("entity_id") or "")
             corr_ids = [
                 str(c.get("entity_id"))
@@ -793,15 +805,14 @@ class OrbitV0Toolkit:
             }
             if include_project_key_tag and project_key:
                 sup_row["project_key"] = project_key
-            suppressed_track_b_summaries.append(sup_row)
+            suppressed_track_b_summaries_all.append(sup_row)
 
         bundle_dict = snap.get("evidence_bundle")
         fixtures_by_id = snap.get("fixtures_by_id") if isinstance(snap.get("fixtures_by_id"), dict) else None
         pr_to_work, _ = _extract_pr_to_work_maps(proj, bundle_dict if isinstance(bundle_dict, dict) else {})
         code_entity_counts: dict[str, int] | None = None
-        unresolved_reference_summary: list[dict[str, Any]] = []
-        pull_request_summaries: list[dict[str, Any]] = []
-        pull_requests_truncated = False
+        unresolved_reference_summary_all: list[dict[str, Any]] = []
+        raw_pr_rows: list[dict[str, Any]] = []
         if isinstance(bundle_dict, dict):
             review_counts_by_pr, _ = _extract_pr_review_metadata(bundle_dict, fixtures_by_id=fixtures_by_id)
             pr_total = 0
@@ -810,7 +821,6 @@ class OrbitV0Toolkit:
             pr_closed_unmerged = 0
             commits_total = 0
             branches_total = 0
-            raw_pr_rows: list[dict[str, Any]] = []
             seen_pr_repos: set[str] = set()
             for obs in bundle_dict.get("observations", []):
                 ref = obs.get("entity_ref") or {}
@@ -881,8 +891,6 @@ class OrbitV0Toolkit:
             raw_pr_rows.sort(
                 key=lambda r: (int(r["number"]) if str(r.get("number", "")).isdigit() else 0, str(r.get("number", "")))
             )
-            pull_requests_truncated = len(raw_pr_rows) > 20
-            pull_request_summaries = raw_pr_rows[:20]
 
             seen_unres: set[tuple[str, str, str, str]] = set()
             base_commit_sources: list[str] = []
@@ -902,7 +910,7 @@ class OrbitV0Toolkit:
                 if dedup_key in seen_unres:
                     continue
                 seen_unres.add(dedup_key)
-                unresolved_reference_summary.append(
+                unresolved_reference_summary_all.append(
                     {
                         "source_id": src_id,
                         "target_identifier": tgt_id,
@@ -910,12 +918,12 @@ class OrbitV0Toolkit:
                         "reason": reason,
                     }
                 )
-            unresolved_reference_summary.sort(
+            unresolved_reference_summary_all.sort(
                 key=lambda u: (u["source_id"], u["target_identifier"], u["relationship_kind"])
             )
             if base_commit_sources:
                 base_commit_sources.sort(key=lambda s: (int(s) if s.isdigit() else 0, s))
-                unresolved_reference_summary.append(
+                unresolved_reference_summary_all.append(
                     {
                         "relationship_kind": "has_base_commit",
                         "count": len(base_commit_sources),
@@ -923,16 +931,14 @@ class OrbitV0Toolkit:
                         "reason": "Base commit not observed in snapshot.",
                     }
                 )
-            unresolved_reference_summary = unresolved_reference_summary[:20]
 
         all_work_items = list(proj.get("work_items_index", []))
         work_item_digest_total = len(all_work_items)
-        work_item_digest_truncated = work_item_digest_total > 25
-        work_item_digest: list[dict[str, Any]] = []
+        work_item_digest_all: list[dict[str, Any]] = []
         linked_item_keys: list[str] = []
         unlinked_item_keys: list[str] = []
-        cross_repo_and_alias_links: list[dict[str, Any]] = []
-        reopened_work_item_keys: list[str] = []
+        cross_repo_and_alias_links_all: list[dict[str, Any]] = []
+        reopened_work_item_keys_all: list[str] = []
 
         for row in all_work_items:
             wk = str(row.get("key") or "")
@@ -945,11 +951,10 @@ class OrbitV0Toolkit:
                 entry_cr = dict(cr)
                 if include_project_key_tag and project_key:
                     entry_cr["project_key"] = project_key
-                cross_repo_and_alias_links.append(entry_cr)
+                cross_repo_and_alias_links_all.append(entry_cr)
             if int(row.get("reopen_count") or 0) > 0:
-                reopened_work_item_keys.append(wk)
+                reopened_work_item_keys_all.append(wk)
 
-        for row in all_work_items[:25]:
             digest_entry: dict[str, Any] = {
                 "key": row.get("key"),
                 "priority": row.get("source_priority"),
@@ -958,7 +963,6 @@ class OrbitV0Toolkit:
             }
             if row.get("resolved_at") is not None:
                 digest_entry["resolved_at"] = row["resolved_at"]
-            l_cnt = int(row.get("linked_pr_count") or 0)
             if l_cnt > 0:
                 digest_entry["linked_pr_count"] = l_cnt
                 l_repos = row.get("linked_repos") or []
@@ -969,7 +973,7 @@ class OrbitV0Toolkit:
                 digest_entry["reopen_count"] = r_cnt
             if include_project_key_tag and project_key:
                 digest_entry["project_key"] = project_key
-            work_item_digest.append(digest_entry)
+            work_item_digest_all.append(digest_entry)
 
         raw_supporting_facts = proj.get("supporting_facts") or {}
         compact_supporting_facts = {
@@ -984,10 +988,13 @@ class OrbitV0Toolkit:
             or limitations.get("post_cutoff_excluded_count")
             or 0
         )
-        post_cutoff_keys = list(
-            src_cov.get("post_cutoff_excluded_keys")
-            or limitations.get("post_cutoff_excluded_keys")
-            or []
+        post_cutoff_keys_all = sorted(
+            str(k)
+            for k in (
+                src_cov.get("post_cutoff_excluded_keys")
+                or limitations.get("post_cutoff_excluded_keys")
+                or []
+            )
         )
         accepted_in_window = int(
             compact_supporting_facts.get("accepted_in_window_work_item_count")
@@ -999,13 +1006,18 @@ class OrbitV0Toolkit:
             if compact_supporting_facts.get("missing_due_date_in_window_count") is not None
             else limitations.get("missing_due_date_count", compact_supporting_facts.get("missing_due_date_count", 0))
         )
-        populated_due_entries = limitations.get("populated_due_date_work_item_keys")
-        if not isinstance(populated_due_entries, list):
-            populated_due_entries = [
+        if all_work_items:
+            populated_due_entries_all = [
                 {"key": str(row.get("key")), "due_at": str(row.get("due_at"))}
                 for row in sorted(all_work_items, key=lambda r: str(r.get("key") or ""))
                 if row.get("due_at") is not None
-            ][:50]
+            ]
+        else:
+            populated_due_entries_all = list(limitations.get("populated_due_date_work_item_keys") or [])
+        populated_due_true_total = max(
+            len(populated_due_entries_all),
+            int(limitations.get("populated_due_date_count") or 0),
+        )
         populated_due_in_window = int(
             compact_supporting_facts.get("populated_due_date_in_window_count")
             if compact_supporting_facts.get("populated_due_date_in_window_count") is not None
@@ -1015,6 +1027,53 @@ class OrbitV0Toolkit:
         compact_supporting_facts["missing_due_date_in_window_count"] = missing_due_in_window
         compact_supporting_facts["populated_due_date_in_window_count"] = populated_due_in_window
 
+        sorted_unlinked_all = sorted(unlinked_item_keys)
+        sorted_reopened_all = sorted(reopened_work_item_keys_all)
+
+        if apply_caps:
+            work_item_digest, digest_meta = truncate_list(work_item_digest_all, 25)
+            pull_request_summaries, pr_meta = truncate_list(raw_pr_rows, 20)
+            unresolved_reference_summary, unres_meta = truncate_list(unresolved_reference_summary_all, 20)
+            suppressed_track_b_summaries, sup_b_meta = truncate_list(suppressed_track_b_summaries_all, 20)
+            unlinked_keys_out, unlinked_meta = truncate_list(sorted_unlinked_all, 50)
+            populated_due_entries, pop_due_meta = truncate_list(
+                populated_due_entries_all, 50, true_total=populated_due_true_total
+            )
+            finding_summaries_out, finding_meta = truncate_list(finding_summaries, DEFAULT_BOUNDED_LIST_CAP)
+            cross_links_out, cross_meta = truncate_list(cross_repo_and_alias_links_all, DEFAULT_BOUNDED_LIST_CAP)
+            reopened_keys_out, reopened_meta = truncate_list(sorted_reopened_all, DEFAULT_BOUNDED_LIST_CAP)
+            post_cutoff_keys_out, post_cutoff_meta = truncate_list(
+                post_cutoff_keys_all, DEFAULT_BOUNDED_LIST_CAP, true_total=post_cutoff_count
+            )
+            truncation = build_truncation_summary(
+                {
+                    "work_item_digest": digest_meta,
+                    "pull_request_summaries": pr_meta,
+                    "unresolved_reference_summary": unres_meta,
+                    "suppressed_track_b_summaries": sup_b_meta,
+                    "unlinked_work_item_keys": unlinked_meta,
+                    "populated_due_date_work_item_keys": pop_due_meta,
+                    "finding_summaries": finding_meta,
+                    "cross_repo_and_alias_links": cross_meta,
+                    "reopened_work_item_keys": reopened_meta,
+                    "post_cutoff_excluded_keys": post_cutoff_meta,
+                }
+            )
+        else:
+            work_item_digest = work_item_digest_all
+            pull_request_summaries = raw_pr_rows
+            unresolved_reference_summary = unresolved_reference_summary_all
+            suppressed_track_b_summaries = suppressed_track_b_summaries_all
+            unlinked_keys_out = sorted_unlinked_all
+            populated_due_entries = populated_due_entries_all
+            finding_summaries_out = finding_summaries
+            cross_links_out = cross_repo_and_alias_links_all
+            reopened_keys_out = sorted_reopened_all
+            post_cutoff_keys_out = post_cutoff_keys_all
+            digest_meta = {"truncated": False}
+            pr_meta = {"truncated": False}
+            truncation = {}
+
         payload: dict[str, Any] = {
             "review": proj["review"],
             "source_coverage": src_cov,
@@ -1022,23 +1081,23 @@ class OrbitV0Toolkit:
             "work_item_breakdowns": work_item_breakdowns,
             "work_item_digest": work_item_digest,
             "work_item_digest_total": work_item_digest_total,
-            "work_item_digest_truncated": work_item_digest_truncated,
+            "work_item_digest_truncated": bool(digest_meta["truncated"]),
             "linkage_overview": {
                 "linked_work_item_count": len(linked_item_keys),
                 "unlinked_work_item_count": len(unlinked_item_keys),
-                "unlinked_work_item_keys": sorted(unlinked_item_keys)[:50],
-                "cross_repo_and_alias_links": cross_repo_and_alias_links,
+                "unlinked_work_item_keys": unlinked_keys_out,
+                "cross_repo_and_alias_links": cross_links_out,
             },
             "populated_due_date_work_item_keys": populated_due_entries,
-            "reopened_work_item_keys": sorted(reopened_work_item_keys),
+            "reopened_work_item_keys": reopened_keys_out,
             "post_cutoff_excluded_count": post_cutoff_count,
-            "post_cutoff_excluded_keys": sorted(post_cutoff_keys),
+            "post_cutoff_excluded_keys": post_cutoff_keys_out,
             "code_entity_counts": code_entity_counts,
             "pull_request_summaries": pull_request_summaries,
-            "pull_requests_truncated": pull_requests_truncated,
+            "pull_requests_truncated": bool(pr_meta["truncated"]),
             "unresolved_reference_summary": unresolved_reference_summary,
             "suppressed_track_b_summaries": suppressed_track_b_summaries,
-            "finding_summaries": finding_summaries,
+            "finding_summaries": finding_summaries_out,
             "commitment_counts": {
                 "total_count": commitments.get("total_count", 0),
                 "open_count": commitments.get("open_count", 0),
@@ -1049,25 +1108,20 @@ class OrbitV0Toolkit:
             },
             "limitation_counts": {
                 "condition_count": limitations.get("condition_count", 0),
-                "quarantined_record_count": limitations.get(
-                    "quarantined_record_count", 0
-                ),
-                "missing_due_date_count": limitations.get(
-                    "missing_due_date_count", 0
-                ),
-                "suppressed_track_a_count": limitations.get(
-                    "suppressed_track_a_count", 0
-                ),
-                "suppressed_track_b_count": limitations.get(
-                    "suppressed_track_b_count", 0
-                ),
-                "bundle_quality_issue_count": limitations.get(
-                    "bundle_quality_issue_count", 0
-                ),
+                "quarantined_record_count": limitations.get("quarantined_record_count", 0),
+                "missing_due_date_count": limitations.get("missing_due_date_count", 0),
+                "suppressed_track_a_count": limitations.get("suppressed_track_a_count", 0),
+                "suppressed_track_b_count": limitations.get("suppressed_track_b_count", 0),
+                "bundle_quality_issue_count": limitations.get("bundle_quality_issue_count", 0),
                 "post_cutoff_excluded_count": post_cutoff_count,
             },
         }
-        if post_cutoff_count > 0 or post_cutoff_keys:
+        if apply_caps:
+            payload["truncation"] = truncation
+            src_cov["post_cutoff_excluded_keys"] = post_cutoff_keys_out
+        else:
+            payload["_populated_due_total"] = populated_due_true_total
+        if post_cutoff_count > 0 or post_cutoff_keys_all:
             note = str(limitations.get("post_cutoff_excluded_note") or POST_CUTOFF_EXCLUDED_NOTE)
             compact_supporting_facts["post_cutoff_excluded_note"] = note
             src_cov["post_cutoff_excluded_note"] = note
@@ -1108,6 +1162,7 @@ class OrbitV0Toolkit:
             all_reopened_keys: list[str] = []
             all_post_cutoff_keys: list[str] = []
             all_populated_due_keys: list[dict[str, Any]] = []
+            populated_due_true_total = 0
 
             merged_status: dict[str, int] = {}
             merged_cat: dict[str, int] = {}
@@ -1132,7 +1187,9 @@ class OrbitV0Toolkit:
             first_review: dict[str, Any] | None = None
             first_cov: dict[str, Any] | None = None
             for pk in sorted(snaps):
-                part = self._summarize_single_snapshot(snaps[pk], include_project_key_tag=True)
+                part = self._summarize_single_snapshot(
+                    snaps[pk], include_project_key_tag=True, apply_caps=False
+                )
                 if first_review is None:
                     first_review = dict(part["review"])
                     first_cov = dict(part["source_coverage"])
@@ -1176,23 +1233,70 @@ class OrbitV0Toolkit:
                 all_reopened_keys.extend(part["reopened_work_item_keys"])
                 all_post_cutoff_keys.extend(part["post_cutoff_excluded_keys"])
                 all_populated_due_keys.extend(part.get("populated_due_date_work_item_keys", []))
+                populated_due_true_total += int(part.get("_populated_due_total", 0))
 
             assert first_review is not None and first_cov is not None
             first_review["project_key"] = project_key.strip()
             first_review["team_key"] = None
             first_review["team_name"] = f"{organization_key} Portfolio ({len(snaps)} projects)"
             all_digest.sort(key=lambda r: str(r.get("key") or ""))
+            all_prs.sort(
+                key=lambda r: (
+                    int(r["number"]) if str(r.get("number", "")).isdigit() else 0,
+                    str(r.get("number", "")),
+                    str(r.get("repo_id", "")),
+                )
+            )
             all_cross_links.sort(key=lambda x: (str(x.get("work_item_key")), str(x.get("pr_id"))))
             all_populated_due_keys.sort(key=lambda x: str(x.get("key") or ""))
+            all_unlinked_sorted = sorted(set(all_unlinked_keys))
+            all_reopened_sorted = sorted(set(all_reopened_keys))
             post_keys_sorted = sorted(set(all_post_cutoff_keys))
             post_cnt_total = max(merged_limits.get("post_cutoff_excluded_count", 0), len(post_keys_sorted))
             first_cov["post_cutoff_excluded_count"] = post_cnt_total
-            first_cov["post_cutoff_excluded_keys"] = post_keys_sorted
+
+            digest_out, digest_meta = truncate_list(all_digest, 60, true_total=total_items_count)
+            prs_out, pr_meta = truncate_list(all_prs, 40)
+            unres_out, unres_meta = truncate_list(all_unres, 30)
+            sup_b_out, sup_b_meta = truncate_list(all_sup_b, 30)
+            unlinked_out, unlinked_meta = truncate_list(
+                all_unlinked_sorted, 50, true_total=max(unlinked_item_total, len(all_unlinked_sorted))
+            )
+            pop_due_out, pop_due_meta = truncate_list(
+                all_populated_due_keys, 50, true_total=populated_due_true_total
+            )
+            findings_out, findings_meta = truncate_list(all_findings, DEFAULT_BOUNDED_LIST_CAP)
+            cross_out, cross_meta = truncate_list(all_cross_links, DEFAULT_BOUNDED_LIST_CAP)
+            reopened_out, reopened_meta = truncate_list(all_reopened_sorted, DEFAULT_BOUNDED_LIST_CAP)
+            post_out, post_meta = truncate_list(
+                post_keys_sorted, DEFAULT_BOUNDED_LIST_CAP, true_total=post_cnt_total
+            )
+            first_cov["post_cutoff_excluded_keys"] = post_out
+            per_proj_items, per_proj_meta = truncate_list(
+                sorted(per_project.items(), key=lambda kv: kv[0]),
+                DEFAULT_BOUNDED_LIST_CAP,
+            )
+
+            portfolio_truncation = build_truncation_summary(
+                {
+                    "work_item_digest": digest_meta,
+                    "pull_request_summaries": pr_meta,
+                    "unresolved_reference_summary": unres_meta,
+                    "suppressed_track_b_summaries": sup_b_meta,
+                    "unlinked_work_item_keys": unlinked_meta,
+                    "populated_due_date_work_item_keys": pop_due_meta,
+                    "finding_summaries": findings_meta,
+                    "cross_repo_and_alias_links": cross_meta,
+                    "reopened_work_item_keys": reopened_meta,
+                    "post_cutoff_excluded_keys": post_meta,
+                    "per_project": per_proj_meta,
+                }
+            )
 
             portfolio_data: dict[str, Any] = {
                 "review": first_review,
                 "projects_included": sorted(snaps),
-                "per_project": per_project,
+                "per_project": dict(per_proj_items),
                 "source_coverage": first_cov,
                 "supporting_facts": merged_facts,
                 "work_item_breakdowns": {
@@ -1201,27 +1305,28 @@ class OrbitV0Toolkit:
                     "by_priority": {k: merged_prio[k] for k in sorted(merged_prio)},
                     "by_priority_band": {k: merged_pb[k] for k in sorted(merged_pb)},
                 },
-                "work_item_digest": all_digest[:60],
+                "work_item_digest": digest_out,
                 "work_item_digest_total": total_items_count,
-                "work_item_digest_truncated": total_items_count > 60,
+                "work_item_digest_truncated": bool(digest_meta["truncated"]),
                 "linkage_overview": {
                     "linked_work_item_count": linked_item_total,
                     "unlinked_work_item_count": unlinked_item_total,
-                    "unlinked_work_item_keys": sorted(set(all_unlinked_keys))[:50],
-                    "cross_repo_and_alias_links": all_cross_links,
+                    "unlinked_work_item_keys": unlinked_out,
+                    "cross_repo_and_alias_links": cross_out,
                 },
-                "populated_due_date_work_item_keys": all_populated_due_keys[:50],
-                "reopened_work_item_keys": sorted(set(all_reopened_keys)),
+                "populated_due_date_work_item_keys": pop_due_out,
+                "reopened_work_item_keys": reopened_out,
                 "post_cutoff_excluded_count": post_cnt_total,
-                "post_cutoff_excluded_keys": post_keys_sorted,
+                "post_cutoff_excluded_keys": post_out,
                 "code_entity_counts": merged_code_counts if has_any_code_counts else None,
-                "pull_request_summaries": all_prs[:40],
-                "pull_requests_truncated": len(all_prs) > 40,
-                "unresolved_reference_summary": all_unres[:30],
-                "suppressed_track_b_summaries": all_sup_b[:30],
-                "finding_summaries": all_findings,
+                "pull_request_summaries": prs_out,
+                "pull_requests_truncated": bool(pr_meta["truncated"]),
+                "unresolved_reference_summary": unres_out,
+                "suppressed_track_b_summaries": sup_b_out,
+                "finding_summaries": findings_out,
                 "commitment_counts": merged_commits,
                 "limitation_counts": merged_limits,
+                "truncation": portfolio_truncation,
             }
             if post_cnt_total > 0 or post_keys_sorted:
                 first_cov["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
@@ -1376,6 +1481,7 @@ class OrbitV0Toolkit:
         current_review_label: str,
         include_project_key_tag: bool = False,
         sibling_projects: list[str] | None = None,
+        apply_caps: bool = True,
     ) -> dict[str, Any]:
         prior_proj = prior_snap["projection"]
         current_proj = current_snap["projection"]
@@ -1548,20 +1654,48 @@ class OrbitV0Toolkit:
                 })
             )
 
+        if apply_caps:
+            deltas_out, deltas_meta = truncate_list(work_item_deltas, DEFAULT_BOUNDED_LIST_CAP)
+            open_out, open_meta = truncate_list(still_open_items, 25)
+            new_f_out, new_f_meta = truncate_list(newly_appeared, DEFAULT_BOUNDED_LIST_CAP)
+            res_f_out, res_f_meta = truncate_list(resolved, DEFAULT_BOUNDED_LIST_CAP)
+            per_f_out, per_f_meta = truncate_list(persisting, DEFAULT_BOUNDED_LIST_CAP)
+            commit_out, commit_meta = truncate_list(commitment_progression, DEFAULT_BOUNDED_LIST_CAP)
+            cmp_truncation = build_truncation_summary(
+                {
+                    "work_item_deltas": deltas_meta,
+                    "still_open_items": open_meta,
+                    "newly_appeared_findings": new_f_meta,
+                    "resolved_findings": res_f_meta,
+                    "persisting_findings": per_f_meta,
+                    "commitment_progression": commit_meta,
+                }
+            )
+        else:
+            deltas_out = work_item_deltas
+            open_out = still_open_items
+            new_f_out = newly_appeared
+            res_f_out = resolved
+            per_f_out = persisting
+            commit_out = commitment_progression
+            cmp_truncation = {}
+
         out_payload: dict[str, Any] = {
             "organization_key": organization_key,
             "project_key": project_key,
             "prior_review_label": prior_review_label,
             "current_review_label": current_review_label,
             "comparison_mode": comparison_mode,
-            "work_item_deltas": work_item_deltas,
-            "still_open_items": still_open_items[:25],
+            "work_item_deltas": deltas_out,
+            "still_open_items": open_out,
             "unchanged_in_progress_count": unchanged_in_progress_count,
-            "newly_appeared_findings": newly_appeared,
-            "resolved_findings": resolved,
-            "persisting_findings": persisting,
-            "commitment_progression": commitment_progression,
+            "newly_appeared_findings": new_f_out,
+            "resolved_findings": res_f_out,
+            "persisting_findings": per_f_out,
+            "commitment_progression": commit_out,
         }
+        if apply_caps:
+            out_payload["truncation"] = cmp_truncation
         if sibling_projects:
             out_payload["sibling_projects_in_org"] = sibling_projects
             out_payload["scope_warning"] = _format_scope_warning(
@@ -1621,6 +1755,7 @@ class OrbitV0Toolkit:
                     prior_review_label=prior_review_label,
                     current_review_label=current_review_label,
                     include_project_key_tag=True,
+                    apply_caps=False,
                 )
                 modes.add(sub["comparison_mode"])
                 all_deltas.extend(sub["work_item_deltas"])
@@ -1632,28 +1767,50 @@ class OrbitV0Toolkit:
                 unchanged_tot += sub["unchanged_in_progress_count"]
                 per_project[pk] = {
                     "comparison_mode": sub["comparison_mode"],
-                    "work_item_deltas": sub["work_item_deltas"],
+                    "work_item_delta_count": len(sub["work_item_deltas"]),
                     "still_open_count": len(sub["still_open_items"]),
                     "unchanged_in_progress_count": sub["unchanged_in_progress_count"],
                 }
 
-            all_open.sort(key=lambda r: str(r.get("key") or ""))
+            all_open.sort(key=lambda r: (str(r.get("key") or ""), str(r.get("project_key") or "")))
+            deltas_out, deltas_meta = truncate_list(all_deltas, DEFAULT_BOUNDED_LIST_CAP)
+            open_out, open_meta = truncate_list(all_open, 50)
+            new_f_out, new_f_meta = truncate_list(all_new_f, DEFAULT_BOUNDED_LIST_CAP)
+            res_f_out, res_f_meta = truncate_list(all_res_f, DEFAULT_BOUNDED_LIST_CAP)
+            per_f_out, per_f_meta = truncate_list(all_per_f, DEFAULT_BOUNDED_LIST_CAP)
+            commit_out, commit_meta = truncate_list(all_commits, DEFAULT_BOUNDED_LIST_CAP)
+            per_proj_items, per_proj_meta = truncate_list(
+                sorted(per_project.items(), key=lambda kv: kv[0]),
+                DEFAULT_BOUNDED_LIST_CAP,
+            )
+            port_truncation = build_truncation_summary(
+                {
+                    "work_item_deltas": deltas_meta,
+                    "still_open_items": open_meta,
+                    "newly_appeared_findings": new_f_meta,
+                    "resolved_findings": res_f_meta,
+                    "persisting_findings": per_f_meta,
+                    "commitment_progression": commit_meta,
+                    "per_project": per_proj_meta,
+                }
+            )
             return _ok(
                 {
                     "organization_key": organization_key,
                     "project_key": project_key.strip(),
                     "projects_included": all_pks,
-                    "per_project": per_project,
+                    "per_project": dict(per_proj_items),
                     "prior_review_label": prior_review_label,
                     "current_review_label": current_review_label,
                     "comparison_mode": sorted(modes)[0] if len(modes) == 1 else "mixed",
-                    "work_item_deltas": all_deltas,
-                    "still_open_items": all_open[:50],
+                    "work_item_deltas": deltas_out,
+                    "still_open_items": open_out,
                     "unchanged_in_progress_count": unchanged_tot,
-                    "newly_appeared_findings": all_new_f,
-                    "resolved_findings": all_res_f,
-                    "persisting_findings": all_per_f,
-                    "commitment_progression": all_commits,
+                    "newly_appeared_findings": new_f_out,
+                    "resolved_findings": res_f_out,
+                    "persisting_findings": per_f_out,
+                    "commitment_progression": commit_out,
+                    "truncation": port_truncation,
                 }
             )
 
@@ -2460,6 +2617,9 @@ class OrbitV0Toolkit:
                 row["project_key"] = snap_project_key
             if (entity_filter or had_reopen_cycle is True) and transitions:
                 row["status_transitions"] = transitions[-10:]
+                if len(transitions) > 10:
+                    row["status_transitions_total"] = len(transitions)
+                    row["status_transitions_truncated"] = True
             return row
 
         return {
@@ -2488,6 +2648,7 @@ class OrbitV0Toolkit:
         text_query: str | None = None,
         code_entity_kinds: list[str] | tuple[str, ...] | None = None,
         limit: int = 20,
+        offset: int = 0,
         include_unconfirmed_mentions: bool = True,
         include_structural_links: bool = False,
         include_provenance: bool = False,
@@ -2562,6 +2723,10 @@ class OrbitV0Toolkit:
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 100:
             return _err(
                 "INVALID_INPUT", "limit must be an integer between 1 and 100."
+            )
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            return _err(
+                "INVALID_INPUT", "offset must be a non-negative integer."
             )
         if not isinstance(include_unconfirmed_mentions, bool):
             return _err(
@@ -2658,9 +2823,55 @@ class OrbitV0Toolkit:
             unconfirmed_mentions_all.extend(part["unconfirmed_mentions"])
             compact_unresolved_all.extend(part["unresolved_references"])
 
-        if is_portfolio:
-            compact_work_items_all.sort(key=lambda w: str(w.get("key") or ""))
-            code_entities.sort(key=lambda c: (c["entity_kind"], c["entity_id"]))
+        compact_work_items_all.sort(
+            key=lambda w: (str(w.get("key") or ""), str(w.get("project_key") or ""))
+        )
+        code_entities.sort(
+            key=lambda c: (c["entity_kind"], c["entity_id"], str(c.get("project_key") or ""))
+        )
+        compact_track_a_all.sort(
+            key=lambda f: (str(f.get("subject_key") or ""), str(f.get("finding_id") or ""), str(f.get("project_key") or ""))
+        )
+        compact_track_b_all.sort(
+            key=lambda f: (
+                str(f.get("rule_id") or ""),
+                str((f.get("subject_ref") or {}).get("entity_id") or ""),
+                str(f.get("finding_id") or ""),
+                str(f.get("project_key") or ""),
+            )
+        )
+        compact_sup_b_all.sort(
+            key=lambda f: (
+                str(f.get("rule_id") or ""),
+                str((f.get("subject_ref") or {}).get("entity_id") or ""),
+                str(f.get("finding_id") or ""),
+                str(f.get("project_key") or ""),
+            )
+        )
+        explicit_and_structural_all.sort(
+            key=lambda r: (
+                str(r.get("kind") or ""),
+                str((r.get("subject_ref") or {}).get("entity_id") or r.get("source_id") or ""),
+                str((r.get("object_ref") or {}).get("entity_id") or r.get("target_id") or ""),
+                str(r.get("project_key") or ""),
+            )
+        )
+        unconfirmed_mentions_all.sort(
+            key=lambda r: (
+                str(r.get("kind") or ""),
+                str((r.get("subject_ref") or {}).get("entity_id") or r.get("source_id") or ""),
+                str((r.get("object_ref") or {}).get("entity_id") or r.get("target_id") or ""),
+                str(r.get("project_key") or ""),
+            )
+        )
+        compact_unresolved_all.sort(
+            key=lambda u: (
+                str(u.get("relationship_kind") or ""),
+                str((u.get("source_ref") or {}).get("entity_id") or ""),
+                str(u.get("target_identifier") or ""),
+                str(u.get("project_key") or ""),
+            )
+        )
 
         first_proj = snaps_ordered[0]["projection"]
         cov = first_proj["source_coverage"]
@@ -2681,23 +2892,51 @@ class OrbitV0Toolkit:
             if status != "OBSERVED"
         }
 
+        work_items_page, work_items_meta = truncate_list(compact_work_items_all, limit, offset=offset)
+        code_entities_page, code_entities_meta = truncate_list(code_entities, limit, offset=offset)
+        track_a_page, track_a_meta = truncate_list(compact_track_a_all, limit, offset=offset)
+        track_b_page, track_b_meta = truncate_list(compact_track_b_all, limit, offset=offset)
+        sup_b_page, sup_b_meta = truncate_list(compact_sup_b_all, limit, offset=offset)
+        exp_links_page, exp_links_meta = truncate_list(explicit_and_structural_all, limit, offset=offset)
+        mentions_page, mentions_meta = truncate_list(unconfirmed_mentions_all, limit, offset=offset)
+        unresolved_page, unresolved_meta = truncate_list(compact_unresolved_all, limit, offset=offset)
+
+        raw_collections = {
+            "work_items": work_items_meta,
+            "code_entities": code_entities_meta,
+            "track_a_findings": track_a_meta,
+            "track_b_findings": track_b_meta,
+            "suppressed_track_b_evaluations": sup_b_meta,
+            "explicit_and_structural_links": exp_links_meta,
+            "unconfirmed_mentions": mentions_meta,
+            "unresolved_references": unresolved_meta,
+        }
+        pagination_collections: dict[str, Any] = {}
+        any_has_more = False
+        for cname, cmeta in raw_collections.items():
+            total_c = int(cmeta["total_count"])
+            ret_c = int(cmeta["returned_count"])
+            col_has_more = (offset + ret_c) < total_c
+            if col_has_more:
+                any_has_more = True
+            pagination_collections[cname] = {
+                **cmeta,
+                "has_more": col_has_more,
+                "next_offset": (offset + ret_c) if col_has_more else None,
+            }
+
         totals = {
             "work_items": len(compact_work_items_all),
             "code_entities": len(code_entities),
             "unresolved_references": len(compact_unresolved_all),
             "suppressed_track_b_evaluations": len(compact_sup_b_all),
+            "track_a_findings": len(compact_track_a_all),
+            "track_b_findings": len(compact_track_b_all),
+            "explicit_and_structural_links": len(explicit_and_structural_all),
+            "unconfirmed_mentions": len(unconfirmed_mentions_all),
         }
-        truncated = any(
-            len(seq) > limit
-            for seq in (
-                compact_work_items_all,
-                code_entities,
-                compact_unresolved_all,
-                compact_track_a_all,
-                compact_track_b_all,
-                compact_sup_b_all,
-            )
-        )
+        truncation = build_truncation_summary(raw_collections)
+        truncated = bool(truncation["any_truncated"])
 
         filters_applied: dict[str, Any] = {
             "entity_ids": sorted(entity_filter),
@@ -2705,6 +2944,7 @@ class OrbitV0Toolkit:
             "text_query": query_lower,
             "code_entity_kinds": sorted(allowed_code_kinds_union),
             "limit": limit,
+            "offset": offset,
             "include_unconfirmed_mentions": include_unconfirmed_mentions,
             "include_structural_links": include_structural_links,
             "include_provenance": include_provenance,
@@ -2723,24 +2963,29 @@ class OrbitV0Toolkit:
         data_out: dict[str, Any] = {
             "review_label": review_label,
             "filters_applied": filters_applied,
-            "work_items": compact_work_items_all[:limit],
-            "code_entities": code_entities[:limit],
+            "work_items": work_items_page,
+            "code_entities": code_entities_page,
             "code_entities_omitted_by_kind_filter_count": code_entities_omitted_total,
             "pagination": {
+                "offset": offset,
                 "limit": limit,
                 "totals": totals,
+                "collections": pagination_collections,
                 "truncated": truncated,
+                "has_more": any_has_more,
+                "next_offset": (offset + limit) if any_has_more else None,
             },
-            "track_a_findings": compact_track_a_all[:limit],
-            "track_b_findings": compact_track_b_all[:limit],
-            "suppressed_track_b_evaluations": compact_sup_b_all[:limit],
+            "truncation": truncation,
+            "track_a_findings": track_a_page,
+            "track_b_findings": track_b_page,
+            "suppressed_track_b_evaluations": sup_b_page,
             "cross_system_relationships": {
-                "explicit_and_structural_links": explicit_and_structural_all,
+                "explicit_and_structural_links": exp_links_page,
                 "structural_links_omitted_count": structural_omitted_total,
-                "unconfirmed_mentions": unconfirmed_mentions_all,
+                "unconfirmed_mentions": mentions_page,
                 "unconfirmed_mentions_excluded_count": excluded_mentions_total,
             },
-            "unresolved_references": compact_unresolved_all[:limit],
+            "unresolved_references": unresolved_page,
             "evidence_boundaries": {
                 "jira_status": cov["jira_status"],
                 "github_status": cov["github_status"],

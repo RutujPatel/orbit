@@ -961,6 +961,7 @@ class GitHubPullRequestState:
     head_repository_id: str | None = None
     is_fork: bool | None = None
     pull_request_commit_shas: tuple[str, ...] = ()
+    body: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1459,6 +1460,8 @@ def _serialize_observed_state(
     result: dict[str, Any] = {"_type": type(state).__name__}
     for f in fields(state):
         value = getattr(state, f.name)
+        if isinstance(state, GitHubPullRequestState) and f.name == "body" and value is None:
+            continue
         if isinstance(value, datetime):
             result[f.name] = _serialize_datetime(value)
         else:

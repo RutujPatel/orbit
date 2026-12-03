@@ -54,15 +54,20 @@ class MentionLexicalPolicy:
     """Configured lexical policy for Jira mention extraction.
 
     V0 Contract Grammar Assumption:
-        Each project key prefix must consist of uppercase ASCII letters only
-        (^[A-Z]+$). This is a V0 contract constraint to prevent open-ended regex
-        matching from turning arbitrary strings into issue keys. It is not a
-        claim of universal truth for all possible Jira installations.
+        Each project key prefix must begin with an uppercase ASCII letter and
+        contain only uppercase ASCII letters, digits, or underscores
+        (^[A-Z][A-Z0-9_]*$). This keeps regex matching bounded while
+        supporting standard Jira project keys such as K8S, TEAM2, and SEC_1.
     """
 
     project_key_prefixes: frozenset[str]
+    include_pr_body_mentions: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.include_pr_body_mentions, bool):
+            raise TypeError(
+                "MentionLexicalPolicy.include_pr_body_mentions must be a strict boolean."
+            )
         if not self.project_key_prefixes:
             raise ValueError(
                 "MentionLexicalPolicy requires a non-empty set of "
@@ -76,22 +81,53 @@ class MentionLexicalPolicy:
                 )
             if not prefix:
                 raise ValueError("Project key prefix cannot be empty.")
-            if not re.fullmatch(r"[A-Z]+", prefix):
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]*", prefix):
                 raise ValueError(
                     f"Project key prefix {prefix!r} violates V0 contract grammar: "
-                    "must consist of uppercase ASCII letters only (^[A-Z]+$)."
+                    "must match ^[A-Z][A-Z0-9_]*$."
                 )
+
+    @property
+    def compiled_pattern(self) -> re.Pattern[str]:
+        """Compile bounded word-boundary regex for configured project prefixes."""
+        sorted_prefixes = sorted(
+            self.project_key_prefixes, key=lambda x: (-len(x), x)
+        )
+        pattern_str = (
+            r"(?<![A-Za-z0-9])(?:"
+            + "|".join(re.escape(p) for p in sorted_prefixes)
+            + r")[-\u2013\u2014][0-9]+(?![A-Za-z0-9])"
+        )
+        return re.compile(pattern_str, re.ASCII)
 
     @property
     def fingerprint(self) -> str:
         """Deterministic policy identity fingerprint for qualification tracking."""
         sorted_prefixes = ",".join(sorted(self.project_key_prefixes))
-        return f"jira-prefix-v0:{sorted_prefixes}"
+        base = f"jira-prefix-v0:{sorted_prefixes}"
+        return f"{base}+pr_body" if self.include_pr_body_mentions else base
 
     @property
     def policy_id(self) -> str:
         """Alias for policy fingerprint."""
         return self.fingerprint
+
+
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_BACKTICK_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_TILDE_FENCE_RE = re.compile(r"~~~[\s\S]*?~~~")
+_BLOCKQUOTE_LINE_RE = re.compile(r"^[ \t]*>.*$", re.MULTILINE)
+
+
+def sanitize_pr_body_for_mentions(body: str) -> str:
+    """Strip HTML comments, fenced code blocks, and blockquotes before mention scanning.
+
+    Inline code spans (e.g. ``CORE-42``) and Jira browse URLs remain intact.
+    """
+    cleaned = _HTML_COMMENT_RE.sub(" ", body)
+    cleaned = _BACKTICK_FENCE_RE.sub(" ", cleaned)
+    cleaned = _TILDE_FENCE_RE.sub(" ", cleaned)
+    return _BLOCKQUOTE_LINE_RE.sub(" ", cleaned)
 
 
 def _sort_provenance_key(p: ProvenanceRef) -> tuple[str, str, str, str, str]:
@@ -179,17 +215,7 @@ def resolve_github_jira_mentions(
         )
 
     # ── Compile lexical mention pattern ──────────────────────────────
-    # Sort prefixes by descending length, then alphabetically for deterministic
-    # longest-match alternation.
-    sorted_prefixes = sorted(
-        policy.project_key_prefixes, key=lambda x: (-len(x), x)
-    )
-    pattern_str = (
-        r"(?<![A-Za-z0-9])(?:"
-        + "|".join(re.escape(p) for p in sorted_prefixes)
-        + r")[-\u2013\u2014][0-9]+(?![A-Za-z0-9])"
-    )
-    mention_pattern = re.compile(pattern_str, re.ASCII)
+    mention_pattern = policy.compiled_pattern
 
     # ── Index Jira observations by entity_id ─────────────────────────
     # Strict identity: source_instance == jira_source_instance and entity_kind == 'jira_issue'.
@@ -248,6 +274,12 @@ def resolve_github_jira_mentions(
             candidate_fields.append(("title", pr_state.title))
             candidate_fields.append(("source_branch", pr_state.source_branch))
             candidate_fields.append(("target_branch", pr_state.target_branch))
+            if (
+                policy.include_pr_body_mentions
+                and isinstance(pr_state.body, str)
+                and pr_state.body.strip()
+            ):
+                candidate_fields.append(("body", sanitize_pr_body_for_mentions(pr_state.body)))
 
         elif kind == "github_commit" and isinstance(
             obs.observed_state, GitHubCommitState

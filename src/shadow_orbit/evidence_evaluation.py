@@ -53,7 +53,7 @@ from shadow_orbit.evidence_types import (
 )
 from shadow_orbit.normalization import canonicalize_status_category
 from shadow_orbit.temporal import elapsed_complete_days
-from shadow_orbit.types import ReviewPeriod
+from shadow_orbit.types import DataQualityCondition, ReviewPeriod
 
 
 FindingSufficiency = Literal[
@@ -100,6 +100,7 @@ class EvidenceBundleEvaluationResult:
     findings: tuple[TrackBFinding, ...]
     suppressed_evaluations: tuple[TrackBFinding, ...]
     summary: dict[str, Any]
+    data_quality_conditions: tuple[DataQualityCondition, ...] = ()
 
 
 # ── Canonical Sorting & Deterministic Identity ───────────────────────────────
@@ -333,6 +334,29 @@ def evaluate_evidence_bundle(
 
     findings: list[TrackBFinding] = []
     suppressed_evaluations: list[TrackBFinding] = []
+    stale_res_conditions: dict[str, DataQualityCondition] = {}
+
+    def _record_stale_resolution(w_state: WorkItemState, w_cat: str) -> None:
+        if w_state.resolved_at is not None and w_cat in {"todo", "in_progress", "blocked"}:
+            stale_res_conditions.setdefault(
+                w_state.key,
+                DataQualityCondition(
+                    code="STALE_RESOLUTION",
+                    subject_key=w_state.key,
+                    message=(
+                        f"{w_state.key} has resolved_at set while current status "
+                        f"category is {w_cat!r} ({w_state.source_status!r}); "
+                        "resolved_at is ignored for resolution-dependent evaluation."
+                    ),
+                ),
+            )
+
+    for obs_list in obs_by_key.values():
+        for obs in obs_list:
+            w_state = as_work_item_state(obs.observed_state)
+            if w_state is not None:
+                w_cat, _ = canonicalize_status_category(w_state.status_category)
+                _record_stale_resolution(w_state, w_cat)
 
     # ── 5. Evaluate Established Pairs ────────────────────────────────
     for pair in sorted(candidate_pairs.values(), key=_sort_candidate_pair_key):
@@ -508,6 +532,13 @@ def evaluate_evidence_bundle(
             canonicalize_status_category(work_state.status_category)[0]
             if work_state is not None
             else "unknown"
+        )
+        if work_state is not None:
+            _record_stale_resolution(work_state, work_cat)
+        effective_resolved_at = (
+            work_state.resolved_at
+            if work_state is not None and work_cat == "done"
+            else None
         )
         is_raw_jira = isinstance(subject_obs.observed_state, JiraIssueState)
         is_raw_gh_pr = isinstance(corr_obs.observed_state, GitHubPullRequestState)
@@ -851,12 +882,12 @@ def evaluate_evidence_bundle(
                 activity_evaluated = True
 
             if activity_evaluated:
-                if work_state.resolved_at is not None:
+                if effective_resolved_at is not None:
                     if activity_dt is not None:
-                        if activity_dt > work_state.resolved_at:
+                        if activity_dt > effective_resolved_at:
                             # Observed temporal inversion -> TRIGGERED
                             days = elapsed_complete_days(
-                                work_state.resolved_at, activity_dt
+                                effective_resolved_at, activity_dt
                             )
                             finding_sufficiency = (
                                 "STALE" if is_stale else base_sufficiency
@@ -871,13 +902,13 @@ def evaluate_evidence_bundle(
                                 explanation = (
                                     f"GitHub {activity_kind} ({activity_desc}) occurred at "
                                     f"{_serialize_datetime(activity_dt)} after Jira issue {work_state.key} "
-                                    f"was recorded as resolved at {_serialize_datetime(work_state.resolved_at)} "
+                                    f"was recorded as resolved at {_serialize_datetime(effective_resolved_at)} "
                                     f"({days} complete days post-resolution). This is an observational temporal finding."
                                 )
                                 facts = {
                                     "jira_key": work_state.key,
                                     "jira_resolved_at": _serialize_datetime(
-                                        work_state.resolved_at
+                                        effective_resolved_at
                                     ),
                                     "github_entity_kind": corr_ref.entity_kind,
                                     "github_entity_id": corr_ref.entity_id,
@@ -894,13 +925,13 @@ def evaluate_evidence_bundle(
                                 explanation = (
                                     f"Corroborating {activity_kind} ({activity_desc}) occurred at "
                                     f"{_serialize_datetime(activity_dt)} after work item {work_state.key} "
-                                    f"was recorded as resolved at {_serialize_datetime(work_state.resolved_at)} "
+                                    f"was recorded as resolved at {_serialize_datetime(effective_resolved_at)} "
                                     f"({days} complete days post-resolution). This is an observational temporal finding."
                                 )
                                 facts = {
                                     "work_item_key": work_state.key,
                                     "work_item_resolved_at": _serialize_datetime(
-                                        work_state.resolved_at
+                                        effective_resolved_at
                                     ),
                                     "corroborating_entity_kind": corr_ref.entity_kind,
                                     "corroborating_entity_id": corr_ref.entity_id,
@@ -930,7 +961,7 @@ def evaluate_evidence_bundle(
                                 suppressed_evaluations.append(finding)
                             else:
                                 findings.append(finding)
-                        # else: activity_dt <= resolved_at is COHERENT (no inversion finding)
+                        # else: activity_dt <= effective_resolved_at is COHERENT (no inversion finding)
 
                     else:
                         # Required activity timestamp is missing
@@ -943,13 +974,13 @@ def evaluate_evidence_bundle(
                         if is_raw_jira and (is_raw_gh_pr or isinstance(raw_corr_state, GitHubCommitState)):
                             explanation = (
                                 f"Jira issue {work_state.key} was recorded as resolved at "
-                                f"{_serialize_datetime(work_state.resolved_at)}, but associated "
+                                f"{_serialize_datetime(effective_resolved_at)}, but associated "
                                 f"GitHub {activity_kind} activity timestamp is missing."
                             )
                             facts = {
                                 "jira_key": work_state.key,
                                 "jira_resolved_at": _serialize_datetime(
-                                    work_state.resolved_at
+                                    effective_resolved_at
                                 ),
                                 "github_entity_kind": corr_ref.entity_kind,
                                 "github_entity_id": corr_ref.entity_id,
@@ -959,13 +990,13 @@ def evaluate_evidence_bundle(
                         else:
                             explanation = (
                                 f"Work item {work_state.key} was recorded as resolved at "
-                                f"{_serialize_datetime(work_state.resolved_at)}, but associated "
+                                f"{_serialize_datetime(effective_resolved_at)}, but associated "
                                 f"corroborating {activity_kind} activity timestamp is missing."
                             )
                             facts = {
                                 "work_item_key": work_state.key,
                                 "work_item_resolved_at": _serialize_datetime(
-                                    work_state.resolved_at
+                                    effective_resolved_at
                                 ),
                                 "corroborating_entity_kind": corr_ref.entity_kind,
                                 "corroborating_entity_id": corr_ref.entity_id,
@@ -988,7 +1019,7 @@ def evaluate_evidence_bundle(
                             )
                         )
                 else:
-                    # work_state resolved_at is None
+                    # work_state effective_resolved_at is None
                     if work_cat == "done":
                         fid = _generate_finding_id(
                             "ORBIT-XB-03",
@@ -1186,6 +1217,13 @@ def evaluate_evidence_bundle(
         "dispositions": disposition_counts,
     }
 
+    sorted_conditions = tuple(
+        sorted(
+            stale_res_conditions.values(),
+            key=lambda c: (c.code, c.subject_key or "", c.message),
+        )
+    )
+
     return EvidenceBundleEvaluationResult(
         evaluation_id=evaluation_id,
         bundle_id=bundle.bundle_id,
@@ -1193,6 +1231,7 @@ def evaluate_evidence_bundle(
         findings=sorted_findings,
         suppressed_evaluations=sorted_suppressed,
         summary=summary,
+        data_quality_conditions=sorted_conditions,
     )
 
 
@@ -1228,7 +1267,7 @@ def serialize_evaluation_result(
     result: EvidenceBundleEvaluationResult,
 ) -> dict[str, Any]:
     """Serialize an EvidenceBundleEvaluationResult to a JSON-safe dict."""
-    return {
+    out: dict[str, Any] = {
         "evaluation_id": result.evaluation_id,
         "bundle_id": result.bundle_id,
         "evaluated_at": result.evaluated_at,
@@ -1238,3 +1277,13 @@ def serialize_evaluation_result(
         ],
         "summary": result.summary,
     }
+    if result.data_quality_conditions:
+        out["data_quality_conditions"] = [
+            {
+                "code": c.code,
+                "subject_key": c.subject_key,
+                "message": c.message,
+            }
+            for c in result.data_quality_conditions
+        ]
+    return out

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
-from typing import Any, Literal
+from typing import Any, Literal, Mapping, Sequence, TypeVar
 
 from shadow_orbit.evaluation import (
     calculate_supporting_facts,
@@ -74,6 +74,50 @@ POST_CUTOFF_EXCLUDED_NOTE = (
     "their fields (including due_at and resolution) are not evaluated in this "
     "cutoff snapshot and must not be inferred."
 )
+DEFAULT_BOUNDED_LIST_CAP = 100
+DEFAULT_TRUNCATION_HINT = (
+    "Some collections were capped. Call investigate_delivery_question with "
+    "offset/limit pagination or targeted filters (entity_ids, status_categories, "
+    "text_query, linkage_filter, pr_state) to retrieve omitted records."
+)
+
+_T = TypeVar("_T")
+
+
+def truncate_list(
+    items: Sequence[_T],
+    cap: int,
+    *,
+    offset: int = 0,
+    true_total: int | None = None,
+) -> tuple[list[_T], dict[str, Any]]:
+    """Slice a sequence deterministically and emit uniform truncation metadata."""
+    seq = list(items)
+    total = len(seq) if true_total is None else max(len(seq), int(true_total))
+    sliced = seq[offset : offset + cap] if cap > 0 else []
+    returned = len(sliced)
+    meta: dict[str, Any] = {
+        "total_count": total,
+        "returned_count": returned,
+        "omitted_count": max(0, total - returned),
+        "truncated": returned < total,
+    }
+    return sliced, meta
+
+
+def build_truncation_summary(
+    fields: Mapping[str, dict[str, Any]],
+    *,
+    hint: str = DEFAULT_TRUNCATION_HINT,
+) -> dict[str, Any]:
+    """Assemble uniform per-field truncation disclosures and an actionable hint."""
+    any_truncated = any(bool(meta.get("truncated")) for meta in fields.values())
+    out: dict[str, Any] = {"any_truncated": any_truncated}
+    for name, meta in fields.items():
+        out[name] = dict(meta)
+    if any_truncated:
+        out["hint"] = hint
+    return out
 
 _RULE_PHRASES: dict[str, str] = {
     "BLOCKED_HIGH_PRIORITY": "blocked high-priority work",
@@ -949,10 +993,11 @@ def _build_limitations_section(
         (item for item in normalized_jira.work_items if item.due_at is not None),
         key=lambda item: item.key,
     )
-    populated_due_entries = [
+    populated_due_raw = [
         {"key": item.key, "due_at": _iso(item.due_at)}  # type: ignore[arg-type]
-        for item in populated_due_items[:50]
+        for item in populated_due_items
     ]
+    populated_due_entries, populated_due_meta = truncate_list(populated_due_raw, 50)
     if missing_due_keys:
         conditions.append(
             {
@@ -985,6 +1030,24 @@ def _build_limitations_section(
         }
         for c in normalized_jira.data_quality_conditions
     ]
+    if track_b_result is not None and track_b_result.data_quality_conditions:
+        existing_dqc = {
+            (d["code"], d["subject_key"], d["message"]) for d in data_quality_conditions
+        }
+        for c in track_b_result.data_quality_conditions:
+            tup = (c.code, c.subject_key, c.message)
+            if tup not in existing_dqc:
+                existing_dqc.add(tup)
+                data_quality_conditions.append(
+                    {
+                        "code": c.code,
+                        "subject_key": c.subject_key,
+                        "message": c.message,
+                    }
+                )
+        data_quality_conditions.sort(
+            key=lambda d: (d["code"], d["subject_key"] or "", d["message"])
+        )
 
     suppressed_a = [
         {
@@ -1055,6 +1118,7 @@ def _build_limitations_section(
         "missing_due_date_keys": missing_due_keys,
         "populated_due_date_count": len(populated_due_items),
         "populated_due_date_work_item_keys": populated_due_entries,
+        "populated_due_date_truncation": populated_due_meta,
         "suppressed_track_a_count": len(suppressed_a),
         "suppressed_track_a_evaluations": suppressed_a,
         "suppressed_track_b_count": len(suppressed_b),

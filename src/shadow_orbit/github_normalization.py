@@ -305,6 +305,7 @@ def normalize_github_fixture(
                     )
                     if isinstance(entry, dict) and "sha" in entry
                 ),
+                body=pr["body"] if isinstance(pr.get("body"), str) else None,
             )
             observations.append(
                 EvidenceObservation(
