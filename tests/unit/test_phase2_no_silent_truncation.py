@@ -474,3 +474,39 @@ def test_phase2_mcp_stdio_advertises_offset_and_returns_pagination(tmp_path: Pat
     assert sc["pagination"]["offset"] == 20
     assert sc["pagination"]["has_more"] is False
     assert sc["pagination"]["next_offset"] is None
+
+
+def test_phase2_source_coverage_post_cutoff_excluded_keys_also_capped(tmp_path: Path):
+    store = LocalOrbitStore(tmp_path / "store")
+    j_scale, g_scale = _build_scale_fixtures(
+        tmp_path,
+        project_key="SCALE",
+        num_issues=2,
+        num_prs=1,
+        due_dates_count=0,
+        post_cutoff_count=105,
+    )
+    ingest_v0_snapshot(store=store, jira_fixture_path=j_scale, github_fixture_path=g_scale)
+
+    j_core, g_core = _build_scale_fixtures(
+        tmp_path,
+        project_key="CORE",
+        num_issues=2,
+        num_prs=1,
+        due_dates_count=0,
+        post_cutoff_count=5,
+    )
+    ingest_v0_snapshot(store=store, jira_fixture_path=j_core, github_fixture_path=g_core)
+
+    toolkit = OrbitV0Toolkit(store)
+    single = toolkit.get_review_summary("acme-org", "SCALE", "2026-W15")["data"]
+    assert len(single["post_cutoff_excluded_keys"]) == 100
+    assert len(single["source_coverage"]["post_cutoff_excluded_keys"]) == 100
+    assert single["post_cutoff_excluded_count"] == 105
+    assert single["source_coverage"]["post_cutoff_excluded_count"] == 105
+
+    port = toolkit.get_review_summary("acme-org", "ALL", "2026-W15")["data"]
+    assert len(port["post_cutoff_excluded_keys"]) == 100
+    assert len(port["source_coverage"]["post_cutoff_excluded_keys"]) == 100
+    assert port["post_cutoff_excluded_count"] == 110
+    assert port["source_coverage"]["post_cutoff_excluded_count"] == 110

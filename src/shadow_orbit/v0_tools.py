@@ -1118,6 +1118,7 @@ class OrbitV0Toolkit:
         }
         if apply_caps:
             payload["truncation"] = truncation
+            src_cov["post_cutoff_excluded_keys"] = post_cutoff_keys_out
         else:
             payload["_populated_due_total"] = populated_due_true_total
         if post_cutoff_count > 0 or post_cutoff_keys_all:
@@ -1253,7 +1254,6 @@ class OrbitV0Toolkit:
             post_keys_sorted = sorted(set(all_post_cutoff_keys))
             post_cnt_total = max(merged_limits.get("post_cutoff_excluded_count", 0), len(post_keys_sorted))
             first_cov["post_cutoff_excluded_count"] = post_cnt_total
-            first_cov["post_cutoff_excluded_keys"] = post_keys_sorted
 
             digest_out, digest_meta = truncate_list(all_digest, 60, true_total=total_items_count)
             prs_out, pr_meta = truncate_list(all_prs, 40)
@@ -1271,6 +1271,7 @@ class OrbitV0Toolkit:
             post_out, post_meta = truncate_list(
                 post_keys_sorted, DEFAULT_BOUNDED_LIST_CAP, true_total=post_cnt_total
             )
+            first_cov["post_cutoff_excluded_keys"] = post_out
             per_proj_items, per_proj_meta = truncate_list(
                 sorted(per_project.items(), key=lambda kv: kv[0]),
                 DEFAULT_BOUNDED_LIST_CAP,
