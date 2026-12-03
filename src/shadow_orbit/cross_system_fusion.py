@@ -161,7 +161,7 @@ def correlate_cross_system_evidence(
     stale_res_conditions: dict[str, DataQualityCondition] = {}
 
     def _record_stale_resolution(j_state: JiraIssueState, norm_cat: str) -> None:
-        if j_state.resolved_at is not None and norm_cat != "done":
+        if j_state.resolved_at is not None and norm_cat in {"todo", "in_progress", "blocked"}:
             stale_res_conditions.setdefault(
                 j_state.key,
                 DataQualityCondition(

@@ -337,7 +337,7 @@ def evaluate_evidence_bundle(
     stale_res_conditions: dict[str, DataQualityCondition] = {}
 
     def _record_stale_resolution(w_state: WorkItemState, w_cat: str) -> None:
-        if w_state.resolved_at is not None and w_cat != "done":
+        if w_state.resolved_at is not None and w_cat in {"todo", "in_progress", "blocked"}:
             stale_res_conditions.setdefault(
                 w_state.key,
                 DataQualityCondition(

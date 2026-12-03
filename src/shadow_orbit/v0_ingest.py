@@ -35,7 +35,7 @@ from shadow_orbit.v0_review import (
     render_v0_review_markdown,
 )
 from shadow_orbit.v0_store import LocalOrbitStore, SnapshotNotFoundError
-from shadow_orbit.validation import validate_fixture
+from shadow_orbit.validation import _extract_accepted_key_prefixes, validate_fixture
 
 
 _PROJECT_KEY_PREFIX_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -157,10 +157,7 @@ def ingest_v0_snapshot(
             source_cutoff_at=normalized_jira.review_period.source_cutoff_at,
         )
         g_rels, g_unres = resolve_github_relationships(norm_gh)
-        configured_prefixes = (
-            (jira_doc.get("configuration") or {}).get("accepted_key_prefixes")
-            or (jira_doc.get("project") or {}).get("accepted_key_prefixes")
-        )
+        configured_prefixes = _extract_accepted_key_prefixes(jira_doc)
         policy = _resolve_mention_policy(
             project_key=project_key,
             mention_prefixes=mention_prefixes,

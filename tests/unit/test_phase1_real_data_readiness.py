@@ -448,6 +448,58 @@ def test_item3_v0_ingest_surfaces_stale_resolution_into_limitations(tmp_path: Pa
     )
 
 
+def test_item3_unknown_status_with_resolved_at_fails_closed_without_stale_resolution():
+    jira_ref = EntityRef(JIRA_SRC, "jira_issue", "CORE-51")
+    jira_obs = EvidenceObservation(
+        entity_ref=jira_ref,
+        observation_context=JIRA_CTX,
+        observed_state=JiraIssueState(
+            key="CORE-51",
+            source_status="Deployed to Prod",
+            source_priority="High",
+            status_category="unknown",
+            priority_band="high",
+            assignee="eng1",
+            created_at=T0,
+            updated_at=T2,
+            resolved_at=T1,
+        ),
+        provenance_refs=(ProvenanceRef(JIRA_SRC, JIRA_CTX.observation_id, "j-1", "work_items[0]"),),
+    )
+    pr_doc = _synthetic_github_doc(
+        "acme/core",
+        [
+            {
+                "number": 88,
+                "title": "CORE-51 deploy follow-up",
+                "state": "merged",
+                "created_at": "2026-03-06T00:00:00Z",
+                "merged_at": "2026-03-12T12:00:00Z",
+            }
+        ],
+    )
+    gh_norm = normalize_github_fixture(validate_github_fixture(pr_doc))
+    policy = MentionLexicalPolicy(frozenset({"CORE"}))
+
+    fusion = correlate_cross_system_evidence((jira_obs,), gh_norm, policy, JIRA_SRC)
+    assert len(fusion.state_alignments) == 1
+    assert fusion.state_alignments[0].temporal_comparison != "INVERTED"
+    assert not any(c.code == "STALE_RESOLUTION" for c in fusion.data_quality_conditions)
+
+    bundle = EvidenceBundle(
+        bundle_id="b-unknown-res",
+        bundle_version="1.0.0",
+        observation_contexts=(JIRA_CTX, GH_CTX),
+        observations=(jira_obs, *gh_norm.observations),
+        relationships=fusion.declared_mentions,
+        cross_system_alignments=fusion.state_alignments,
+    )
+    res = evaluate_evidence_bundle(bundle)
+    assert [f for f in res.findings if f.rule_id == "ORBIT-XB-03"] == []
+    assert [f for f in res.suppressed_evaluations if f.rule_id == "ORBIT-XB-03"] == []
+    assert not any(c.code == "STALE_RESOLUTION" for c in res.data_quality_conditions)
+
+
 # ---------------------------------------------------------------------------
 # Item 4: Moved issues with optional accepted_key_prefixes
 # ---------------------------------------------------------------------------
@@ -497,3 +549,68 @@ def test_item4_moved_issues_strict_default_vs_accepted_key_prefixes():
     bad_doc = _synthetic_jira_doc(project_key="NEWPROJ", accepted_key_prefixes=[""])
     with pytest.raises(ValueError, match="accepted_key_prefixes"):
         validate_fixture(bad_doc)
+
+
+def test_item4_v0_ingest_unions_project_and_configuration_accepted_key_prefixes(tmp_path: Path):
+    doc = _synthetic_jira_doc(
+        project_key="NEWPROJ",
+        accepted_key_prefixes=["OLD_B"],
+        work_items=[
+            {
+                "source_id": "3001",
+                "key": "OLD_A-1",
+                "title": "Moved from OLD_A",
+                "item_type": "Story",
+                "priority": "Medium",
+                "status": "In Progress",
+                "created_at": "2026-03-02T10:00:00Z",
+                "updated_at": "2026-03-04T10:00:00Z",
+                "resolved_at": None,
+                "due_at": None,
+                "planned_at_period_start": False,
+                "history_complete": True,
+                "changes": [],
+            },
+            {
+                "source_id": "3002",
+                "key": "OLD_B-2",
+                "title": "Moved from OLD_B",
+                "item_type": "Bug",
+                "priority": "High",
+                "status": "Done",
+                "created_at": "2026-03-02T10:00:00Z",
+                "updated_at": "2026-03-05T10:00:00Z",
+                "resolved_at": "2026-03-05T10:00:00Z",
+                "due_at": None,
+                "planned_at_period_start": False,
+                "history_complete": True,
+                "changes": [],
+            },
+        ],
+    )
+    doc["project"]["accepted_key_prefixes"] = ["OLD_A"]
+
+    j_path = tmp_path / "union_jira.json"
+    g_path = tmp_path / "union_gh.json"
+    j_path.write_text(json.dumps(doc), encoding="utf-8")
+    g_path.write_text(
+        json.dumps(
+            _synthetic_github_doc(
+                "acme/app",
+                [
+                    {"number": 11, "title": "Fix OLD_A-1 path", "state": "open"},
+                    {"number": 12, "title": "Fix OLD_B-2 bug", "state": "merged", "created_at": "2026-03-03T10:00:00Z", "merged_at": "2026-03-04T10:00:00Z"},
+                ],
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    store = LocalOrbitStore(tmp_path / "store")
+    out = ingest_v0_snapshot(store=store, jira_fixture_path=j_path, github_fixture_path=g_path)
+    proj = out["projection"]
+    assert proj["limitations"]["quarantined_record_count"] == 0
+    by_key = {row["key"]: row for row in proj["work_items_index"]}
+    assert set(by_key) == {"OLD_A-1", "OLD_B-2"}
+    assert by_key["OLD_A-1"]["linked_pr_ids"] == ["acme/app/11"]
+    assert by_key["OLD_B-2"]["linked_pr_ids"] == ["acme/app/12"]
