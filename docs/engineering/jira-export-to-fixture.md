@@ -70,17 +70,22 @@ Accepted by `export_jira_csv_to_fixture(source, config)` and
    - CSV rows contain no transition timeline -> `history_complete=False` and
      `changes=[]` on every item.
 
-2. **Point-in-Time Cutoff Reverse Replay**
+2. **Point-in-Time Cutoff Filtering, Clamping, and Status Replay**
    - Valid timezone-aware timestamps (including non-UTC offsets such as `+0530`
      or `-0700`) are normalized to UTC (`...Z`).
-   - Transitions with `changed_at > source_cutoff_at` are replayed backwards on
-     `status` and excluded from the exported `changes` array; if `created_at <=
-     source_cutoff_at < updated_at`, `updated_at` is clamped to the latest
-     in-cutoff change timestamp (or `created_at`).
-   - Valid `resolved_at` values are cleared (`None`) whenever `resolved_at >
-     source_cutoff_at` or when the reconstructed `status` at cutoff does not
-     map to canonical `"done"` (for example, reopened issues retaining a stale
-     Jira `resolutiondate`).
+   - Transitions with `changed_at > source_cutoff_at` are excluded from the
+     exported `changes` array; backward status replay from post-cutoff
+     transitions runs **only** when `history_complete=True` (when changelog is
+     truncated or missing, `status` is left unrewritten and
+     `history_complete=False` is preserved for fail-closed downstream handling).
+   - If `created_at <= source_cutoff_at < updated_at`, `updated_at` is clamped
+     to the latest in-cutoff change timestamp when it is `>= created_at`, or
+     falls back to `created_at` (never fabricated to `source_cutoff_at` and
+     never preceding `created_at`).
+   - Valid `resolved_at` values are cleared (`None`) **only** when
+     `resolved_at > source_cutoff_at`. Pre-cutoff resolutions (`resolved_at <=
+     source_cutoff_at`) are preserved so reopened tickets continue to emit
+     `STALE_RESOLUTION` and unmapped statuses fail closed downstream.
 
 3. **Workflow Status Mapping (`status_mapping.py`)**
    - All observed `(status, statusCategory.key)` pairs are passed through

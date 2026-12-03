@@ -289,7 +289,7 @@ def test_phase3_cutoff_reverse_replay_and_reopened_stale_resolution_cleared():
     by_key = {w["key"]: w for w in doc["work_items"]}
 
     assert by_key["CORE-10"]["status"] == "In Progress"
-    assert by_key["CORE-10"]["resolved_at"] is None
+    assert by_key["CORE-10"]["resolved_at"] == "2026-03-11T10:00:00Z"
     assert len(by_key["CORE-10"]["changes"]) == 3
 
     assert by_key["CORE-11"]["status"] == "In Progress"
@@ -490,8 +490,8 @@ def test_phase3_csv_export_unknown_history_duplicate_columns_and_ingest(tmp_path
     assert all(w["changes"] == [] for w in doc["work_items"])
     assert by_key["CORE-40"]["created_at"] == "2026-03-01T09:00:00Z"
     assert by_key["CORE-40"]["resolved_at"] == "2026-03-10T10:00:00Z"
-    # Non-done CORE-41 has stale Resolved cleared
-    assert by_key["CORE-41"]["resolved_at"] is None
+    # Pre-cutoff Resolved on reopened CORE-41 is preserved so downstream surfaces STALE_RESOLUTION
+    assert by_key["CORE-41"]["resolved_at"] == "2026-03-08T10:00:00Z"
     # Invalid Created preserved uncoerced
     assert by_key["CORE-43"]["created_at"] == "bad-created"
 
@@ -516,3 +516,203 @@ def test_phase3_csv_export_unknown_history_duplicate_columns_and_ingest(tmp_path
     # Direct convenience function returns identical dict
     direct_doc = export_jira_csv_to_fixture(csv_text, cfg)
     assert direct_doc == doc
+
+
+def test_phase3_preserves_pre_cutoff_resolved_at_on_reopened_and_unmapped_statuses(tmp_path: Path):
+    # Issue A: reopened pre-cutoff (In Progress) keeping stale resolutiondate <= cutoff
+    issue_a = _rest_issue(
+        issue_id="7001",
+        key="CORE-70",
+        status_name="In Progress",
+        status_cat_key="indeterminate",
+        created="2026-03-01T09:00:00Z",
+        updated="2026-03-15T12:00:00Z",
+        resolutiondate="2026-03-08T10:00:00Z",
+        changelog={
+            "startAt": 0,
+            "maxResults": 100,
+            "total": 2,
+            "histories": [
+                {
+                    "id": "1",
+                    "created": "2026-03-08T10:00:00Z",
+                    "items": [{"field": "status", "fromString": "Open", "toString": "Done"}],
+                },
+                {
+                    "id": "2",
+                    "created": "2026-03-15T12:00:00Z",
+                    "items": [{"field": "status", "fromString": "Done", "toString": "In Progress"}],
+                },
+            ],
+        },
+    )
+    # Issue B: unmapped custom status with statusCategory=indeterminate and valid resolved_at <= cutoff
+    issue_b = _rest_issue(
+        issue_id="7002",
+        key="CORE-71",
+        status_name="Deployed to Prod",
+        status_cat_key="indeterminate",
+        created="2026-03-01T09:00:00Z",
+        updated="2026-03-10T10:00:00Z",
+        resolutiondate="2026-03-10T10:00:00Z",
+        changelog={"startAt": 0, "maxResults": 100, "total": 0, "histories": []},
+    )
+    # Issue C: resolved AFTER cutoff -> cleared to None
+    issue_c = _rest_issue(
+        issue_id="7003",
+        key="CORE-72",
+        status_name="Done",
+        status_cat_key="done",
+        created="2026-03-01T09:00:00Z",
+        updated="2026-03-22T12:00:00Z",
+        resolutiondate="2026-03-22T12:00:00Z",
+        changelog={
+            "startAt": 0,
+            "maxResults": 100,
+            "total": 1,
+            "histories": [
+                {
+                    "id": "3",
+                    "created": "2026-03-22T12:00:00Z",
+                    "items": [{"field": "status", "fromString": "In Progress", "toString": "Done"}],
+                }
+            ],
+        },
+    )
+
+    cfg = _make_config(
+        explicit_status_mapping={"Open": "todo", "In Progress": "in_progress", "Done": "done"},
+        derive_indeterminate=False,
+    )
+    doc = export_jira_rest_to_fixture({"issues": [issue_a, issue_b, issue_c]}, cfg)
+    by_key = {w["key"]: w for w in doc["work_items"]}
+
+    assert by_key["CORE-70"]["status"] == "In Progress"
+    assert by_key["CORE-70"]["resolved_at"] == "2026-03-08T10:00:00Z"
+    assert by_key["CORE-71"]["status"] == "Deployed to Prod"
+    assert by_key["CORE-71"]["resolved_at"] == "2026-03-10T10:00:00Z"
+    assert by_key["CORE-72"]["status"] == "In Progress"
+    assert by_key["CORE-72"]["resolved_at"] is None
+
+    j_path = tmp_path / "jira_micro1.json"
+    g_path = tmp_path / "gh_micro1.json"
+    j_path.write_text(json.dumps(doc), encoding="utf-8")
+    g_path.write_text(
+        json.dumps(
+            {
+                "contract_version": "shadow-github-fixture-v1",
+                "fixture_id": "gh-core-micro1",
+                "source_instance": {"source_kind": "github", "instance_id": "acme-gh"},
+                "observation_context": {
+                    "observation_id": "obs-gh-micro1",
+                    "source_cutoff_at": "2026-03-20T00:00:00Z",
+                },
+                "repositories": [
+                    {
+                        "repo_id": "acme/core",
+                        "owner": "acme",
+                        "name": "core",
+                        "pull_requests": [
+                            {
+                                "pr_id": "acme/core/70",
+                                "number": 70,
+                                "title": "CORE-70 reopen follow-up",
+                                "state": "merged",
+                                "created_at": "2026-03-05T00:00:00Z",
+                                "merged_at": "2026-03-12T12:00:00Z",
+                            },
+                            {
+                                "pr_id": "acme/core/71",
+                                "number": 71,
+                                "title": "CORE-71 unmapped deploy follow-up",
+                                "state": "merged",
+                                "created_at": "2026-03-05T00:00:00Z",
+                                "merged_at": "2026-03-12T12:00:00Z",
+                            },
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    store = LocalOrbitStore(tmp_path / "store")
+    ing = ingest_v0_snapshot(store=store, jira_fixture_path=j_path, github_fixture_path=g_path)
+    proj = ing["projection"]
+    dq_conds = proj["limitations"]["data_quality_conditions"]
+
+    assert any(
+        c["code"] == "STALE_RESOLUTION" and c["subject_key"] == "CORE-70"
+        for c in dq_conds
+    )
+    assert not any(
+        c["code"] == "STALE_RESOLUTION" and c["subject_key"] == "CORE-71"
+        for c in dq_conds
+    )
+    assert [f for f in proj["track_b_findings"] if f["rule_id"] == "ORBIT-XB-03"] == []
+
+
+def test_phase3_truncated_changelog_skips_backward_status_replay_but_filters_post_cutoff_changes():
+    truncated_issue = _rest_issue(
+        issue_id="8001",
+        key="CORE-80",
+        status_name="Done",
+        status_cat_key="done",
+        created="2026-03-01T09:00:00Z",
+        updated="2026-03-22T10:00:00Z",
+        changelog={
+            "startAt": 0,
+            "maxResults": 2,
+            "total": 125,  # truncated -> history_complete=False
+            "histories": [
+                {
+                    "id": "10",
+                    "created": "2026-03-12T10:00:00Z",
+                    "items": [{"field": "status", "fromString": "Open", "toString": "In Progress"}],
+                },
+                {
+                    "id": "11",
+                    "created": "2026-03-22T10:00:00Z",
+                    "items": [{"field": "status", "fromString": "In Progress", "toString": "Done"}],
+                },
+            ],
+        },
+    )
+
+    doc = export_jira_rest_to_fixture({"issues": [truncated_issue]}, _make_config())
+    item = doc["work_items"][0]
+    assert item["history_complete"] is False
+    assert item["status"] == "Done"  # NOT rewritten via partial reverse replay
+    assert len(item["changes"]) == 1
+    assert item["changes"][0]["changed_at"] == "2026-03-12T10:00:00Z"
+
+
+def test_phase3_updated_at_clamp_never_precedes_created_at():
+    skewed_issue = _rest_issue(
+        issue_id="9001",
+        key="CORE-90",
+        status_name="In Progress",
+        status_cat_key="indeterminate",
+        created="2026-03-10T12:00:00Z",
+        updated="2026-03-22T10:00:00Z",  # > cutoff
+        changelog={
+            "startAt": 0,
+            "maxResults": 100,
+            "total": 1,
+            "histories": [
+                {
+                    "id": "1",
+                    # Clock-skewed pre-cutoff entry earlier than created_at
+                    "created": "2026-03-09T08:00:00Z",
+                    "items": [{"field": "priority", "fromString": "Low", "toString": "Medium"}],
+                }
+            ],
+        },
+    )
+
+    doc = export_jira_rest_to_fixture({"issues": [skewed_issue]}, _make_config())
+    item = doc["work_items"][0]
+    assert item["updated_at"] == "2026-03-10T12:00:00Z"
+    validated = validate_fixture(doc)
+    assert len(validated.quarantined_records) == 0

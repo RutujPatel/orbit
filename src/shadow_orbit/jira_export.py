@@ -11,8 +11,11 @@ Invariants preserved:
 - Sets ``history_complete`` strictly from pagination / changelog completeness
   evidence, never from ``len(changes)``. CSV exports always mark history unknown
   (``history_complete=False``).
-- Reconstructs status at ``source_cutoff_at`` via reverse changelog replay and
-  clears ``resolved_at`` whenever the reconstructed status is not ``"done"``.
+- Reconstructs status at ``source_cutoff_at`` via reverse changelog replay when
+  ``history_complete=True``, filters out post-cutoff transitions, and clears
+  ``resolved_at`` when ``resolved_at > source_cutoff_at`` while preserving
+  ``<= source_cutoff_at`` resolutions (so pre-cutoff reopened ``STALE_RESOLUTION``
+  and unmapped-status fail-closed handling work downstream).
 - Invalid or naive timestamps are preserved uncoerced so ``validate_fixture``
   quarantines or flags them deterministically.
 """
@@ -380,28 +383,31 @@ def _replay_status_and_filter_changes(
     current_status: str | None,
     changes: list[dict[str, Any]],
     change_dts: list[datetime | None],
+    history_complete: bool,
     created_dt: datetime | None,
     created_str: str | None,
     updated_dt: datetime | None,
     updated_str: str | None,
     cutoff_dt: datetime,
 ) -> tuple[str | None, list[dict[str, Any]], str | None]:
-    """Reconstruct status at cutoff by reverse replay and drop post-cutoff transitions."""
+    """Filter post-cutoff transitions, gate status replay on history completeness, and clamp updated_at."""
     if not changes or any(dt is None for dt in change_dts):
         return current_status, changes, updated_str
 
     paired = list(zip(changes, change_dts, strict=True))
-    in_cutoff = [chg for chg, dt in paired if dt is not None and dt <= cutoff_dt]
+    in_cutoff_pairs = [(chg, dt) for chg, dt in paired if dt is not None and dt <= cutoff_dt]
+    in_cutoff = [chg for chg, _ in in_cutoff_pairs]
     after_cutoff = [chg for chg, dt in paired if dt is not None and dt > cutoff_dt]
 
     replayed_status = current_status
-    for chg in reversed(after_cutoff):
-        if chg.get("field") != "status":
-            continue
-        if replayed_status is not None and chg.get("to") == replayed_status:
-            from_val = chg.get("from")
-            if isinstance(from_val, str) and from_val.strip():
-                replayed_status = from_val.strip()
+    if history_complete:
+        for chg in reversed(after_cutoff):
+            if chg.get("field") != "status":
+                continue
+            if replayed_status is not None and chg.get("to") == replayed_status:
+                from_val = chg.get("from")
+                if isinstance(from_val, str) and from_val.strip():
+                    replayed_status = from_val.strip()
 
     effective_updated = updated_str
     if (
@@ -410,8 +416,8 @@ def _replay_status_and_filter_changes(
         and updated_dt is not None
         and updated_dt > cutoff_dt
     ):
-        if in_cutoff:
-            effective_updated = in_cutoff[-1]["changed_at"]
+        if in_cutoff_pairs and in_cutoff_pairs[-1][1] >= created_dt:
+            effective_updated = in_cutoff_pairs[-1][0]["changed_at"]
         elif created_str is not None:
             effective_updated = created_str
 
@@ -454,14 +460,13 @@ def _finalize_work_items_with_status_mapping(
     for entry in pending_items:
         item = dict(entry["work_item"])
         resolved_dt: datetime | None = entry["resolved_dt"]
-        st = item.get("status")
-        canon_cat = mapping_result.status_mapping.get(st) if isinstance(st, str) else None
 
-        # Clear valid resolved_at if resolved after cutoff or cutoff status is not done.
+        # Clear valid resolved_at only when resolved after source_cutoff_at to prevent
+        # future-period leakage while preserving <= cutoff_dt resolutions for reopened
+        # STALE_RESOLUTION detection and unmapped-status fail-closed evaluation.
         # Leave invalid/unparseable resolved_at untouched so validate_fixture flags it.
-        if resolved_dt is not None:
-            if resolved_dt > cutoff_dt or canon_cat != "done":
-                item["resolved_at"] = None
+        if resolved_dt is not None and resolved_dt > cutoff_dt:
+            item["resolved_at"] = None
 
         final_items.append(item)
 
@@ -633,6 +638,7 @@ def export_jira_rest_with_report(
             current_status=status_name,
             changes=parsed_changes,
             change_dts=change_dts,
+            history_complete=history_complete,
             created_dt=created_dt,
             created_str=created_str,
             updated_dt=updated_dt,
