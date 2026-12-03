@@ -142,6 +142,7 @@ def handle_jsonrpc_message(
                         "text": json.dumps(
                             response_payload,
                             sort_keys=True,
+                            separators=(",", ":"),
                             ensure_ascii=False,
                         ),
                     }
@@ -171,7 +172,7 @@ def serve_stdio(
             message = json.loads(stripped)
         except json.JSONDecodeError as exc:
             resp = _jsonrpc_error(None, -32700, f"Parse error: {exc}")
-            stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            stdout.write(json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n")
             stdout.flush()
             continue
 
@@ -182,7 +183,7 @@ def serve_stdio(
             reply = _jsonrpc_error(req_id, -32603, "Internal error.")
 
         if reply is not None:
-            stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+            stdout.write(json.dumps(reply, separators=(",", ":"), ensure_ascii=False) + "\n")
             stdout.flush()
     return 0
 
@@ -196,6 +197,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--store-dir",
         default=None,
         help="Path to LocalOrbitStore root directory (overrides ORBIT_STORE_DIR).",
+    )
+    parser.add_argument(
+        "--default-organization-key",
+        default=None,
+        help=(
+            "Optional default tenant organization_key used when callers omit "
+            "organization_key in multi-organization stores."
+        ),
     )
     return parser
 
@@ -214,7 +223,14 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         sys.stderr.write(f"Error initializing store directory {store_dir!r}: {exc}\n")
         return 2
-    toolkit = OrbitV0Toolkit(store)
+    try:
+        toolkit = OrbitV0Toolkit(
+            store,
+            default_organization_key=args.default_organization_key,
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"Error validating --default-organization-key: {exc}\n")
+        return 2
     return serve_stdio(toolkit)
 
 

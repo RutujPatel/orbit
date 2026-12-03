@@ -155,6 +155,22 @@ def _track_a_logical_key(finding: dict[str, Any]) -> tuple[str, str, tuple[str, 
     return ("A", finding["subject_key"], tuple(sorted(finding.get("rule_keys", []))))
 
 
+_ORG_KEY_PROPERTY: dict[str, Any] = {
+    "type": ["string", "null"],
+    "description": (
+        "Tenant organization key. Optional when the store contains a single "
+        "organization or a server default is configured; required when multiple "
+        "organizations exist."
+    ),
+}
+
+
+def _bound_str(value: Any, max_len: int) -> Any:
+    if isinstance(value, str) and len(value) > max_len:
+        return value[: max_len - 3] + "..."
+    return value
+
+
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "get_review_summary",
@@ -166,7 +182,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "organization_key": {"type": "string"},
+                "organization_key": dict(_ORG_KEY_PROPERTY),
                 "project_key": {
                     "type": "string",
                     "default": "ALL",
@@ -174,7 +190,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "review_label": {"type": "string"},
             },
-            "required": ["organization_key", "review_label"],
+            "required": ["review_label"],
             "additionalProperties": False,
         },
     },
@@ -187,13 +203,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "organization_key": {"type": "string"},
+                "organization_key": dict(_ORG_KEY_PROPERTY),
                 "project_key": {"type": "string"},
                 "review_label": {"type": "string"},
                 "finding_id": {"type": "string"},
             },
             "required": [
-                "organization_key",
                 "project_key",
                 "review_label",
                 "finding_id",
@@ -211,7 +226,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "organization_key": {"type": "string"},
+                "organization_key": dict(_ORG_KEY_PROPERTY),
                 "project_key": {
                     "type": "string",
                     "default": "ALL",
@@ -221,7 +236,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "current_review_label": {"type": "string"},
             },
             "required": [
-                "organization_key",
                 "prior_review_label",
                 "current_review_label",
             ],
@@ -240,7 +254,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "organization_key": {"type": "string"},
+                "organization_key": dict(_ORG_KEY_PROPERTY),
                 "project_key": {
                     "type": "string",
                     "default": "ALL",
@@ -291,7 +305,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "include_structural_links": {"type": "boolean", "default": False},
                 "include_provenance": {"type": "boolean", "default": False},
             },
-            "required": ["organization_key", "review_label"],
+            "required": ["review_label"],
             "additionalProperties": False,
         },
     },
@@ -304,7 +318,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "organization_key": {"type": "string"},
+                "organization_key": dict(_ORG_KEY_PROPERTY),
                 "project_key": {"type": "string"},
                 "review_label": {"type": "string"},
                 "decision_statement": {"type": "string"},
@@ -317,7 +331,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
             },
             "required": [
-                "organization_key",
                 "project_key",
                 "review_label",
                 "decision_statement",
@@ -337,7 +350,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "organization_key": {"type": "string"},
+                "organization_key": dict(_ORG_KEY_PROPERTY),
                 "project_key": {"type": "string"},
                 "origin_review_label": {"type": "string"},
                 "summary": {"type": "string"},
@@ -350,7 +363,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "verification_criteria": {"type": ["string", "null"]},
             },
             "required": [
-                "organization_key",
                 "project_key",
                 "origin_review_label",
                 "summary",
@@ -660,8 +672,47 @@ def _extract_pr_to_work_maps(
 class OrbitV0Toolkit:
     """Governed 6-tool V0 assistant interface backed by LocalOrbitStore."""
 
-    def __init__(self, store: LocalOrbitStore) -> None:
+    def __init__(
+        self,
+        store: LocalOrbitStore,
+        *,
+        default_organization_key: str | None = None,
+    ) -> None:
         self._store = store
+        self._default_organization_key: str | None = (
+            validate_tenant_identifier(default_organization_key, "organization_key")
+            if default_organization_key is not None
+            else None
+        )
+
+    def _resolve_organization_key(
+        self, organization_key: str | None
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """Resolve optional organization_key strictly within S-033 multi-tenant bounds."""
+        if organization_key is not None:
+            try:
+                return validate_tenant_identifier(organization_key, "organization_key"), None
+            except (TenantIsolationError, OrbitStoreError, ValueError, TypeError) as exc:
+                return None, _err("INVALID_INPUT", str(exc))
+
+        if self._default_organization_key is not None:
+            return self._default_organization_key, None
+
+        try:
+            orgs = self._store.list_organizations()
+        except (TenantIsolationError, OrbitStoreError, ValueError, TypeError) as exc:
+            return None, _err("INVALID_INPUT", str(exc))
+        if len(orgs) == 1:
+            return orgs[0], None
+        if len(orgs) == 0:
+            return None, _err(
+                "SNAPSHOT_NOT_FOUND",
+                "No organizations exist in this store; pass organization_key explicitly.",
+            )
+        return None, _err(
+            "INVALID_INPUT",
+            "organization_key is required when multiple organizations exist in the store.",
+        )
 
     def _map_store_error(
         self,
@@ -751,6 +802,9 @@ class OrbitV0Toolkit:
                 "sufficiency": f["sufficiency"],
                 "one_line_summary": f["deterministic_explanation"],
             }
+            parent_prs = (f.get("observed_facts") or {}).get("parent_pull_request_ids")
+            if isinstance(parent_prs, list) and parent_prs:
+                row_b["parent_pull_request_ids"] = list(parent_prs)
             if include_project_key_tag and project_key:
                 row_b["project_key"] = project_key
             finding_summaries.append(row_b)
@@ -795,6 +849,8 @@ class OrbitV0Toolkit:
                 covered_pairs.add((subj_id, cid))
                 covered_pairs.add((cid, subj_id))
             summary_text = str(f.get("deterministic_explanation") or "")
+            if " (Mentioned Jira key " in summary_text and summary_text.endswith("was not observed.)."):
+                summary_text = summary_text.split(" (Mentioned Jira key ", 1)[0] + "."
             sup_row: dict[str, Any] = {
                 "finding_id": f.get("finding_id"),
                 "rule_id": f.get("rule_id"),
@@ -803,6 +859,9 @@ class OrbitV0Toolkit:
                 "sufficiency": f.get("sufficiency"),
                 "summary": summary_text,
             }
+            parent_prs = (f.get("observed_facts") or {}).get("parent_pull_request_ids")
+            if isinstance(parent_prs, list) and parent_prs:
+                sup_row["parent_pull_request_ids"] = list(parent_prs)
             if include_project_key_tag and project_key:
                 sup_row["project_key"] = project_key
             suppressed_track_b_summaries_all.append(sup_row)
@@ -846,12 +905,20 @@ class OrbitV0Toolkit:
                         if state.get("number") is not None
                         else state.get("identifier"),
                         "state": state.get("state"),
-                        "source_branch": state.get("source_branch"),
-                        "target_branch": state.get("target_branch"),
-                        "title": state.get("title"),
+                        "title": _bound_str(state.get("title"), 140),
                     }
+                    if state.get("source_branch") is not None:
+                        pr_row["source_branch"] = state.get("source_branch")
+                    if state.get("target_branch") is not None:
+                        pr_row["target_branch"] = state.get("target_branch")
                     if pr_entity_id in review_counts_by_pr:
-                        pr_row["review_state_counts"] = review_counts_by_pr[pr_entity_id]
+                        rc = {
+                            rk: rv
+                            for rk, rv in review_counts_by_pr[pr_entity_id].items()
+                            if rv != 0 or rk == "total"
+                        }
+                        if rc:
+                            pr_row["review_state_counts"] = rc
                     linked_wks = pr_to_work.get(pr_entity_id, [])
                     if linked_wks:
                         pr_row["linked_work_item_keys"] = linked_wks
@@ -894,6 +961,9 @@ class OrbitV0Toolkit:
 
             seen_unres: set[tuple[str, str, str, str]] = set()
             base_commit_sources: list[str] = []
+            head_commit_sources: list[str] = []
+            base_branch_sources: list[str] = []
+            head_branch_sources: list[str] = []
             for unres in bundle_dict.get("unresolved_references", []):
                 src_id = str((unres.get("source_ref") or {}).get("entity_id") or "")
                 tgt_id = str(unres.get("target_identifier") or "")
@@ -901,11 +971,23 @@ class OrbitV0Toolkit:
                 reason = str(unres.get("reason") or "")
                 if (src_id, tgt_id) in covered_pairs:
                     continue
-                if r_kind == "has_base_commit":
+                if r_kind in {"has_base_commit", "has_head_commit", "has_base_branch", "has_head_branch"}:
                     short_src = src_id.rsplit("/", 1)[-1] if "/" in src_id else src_id
-                    if short_src not in base_commit_sources:
-                        base_commit_sources.append(short_src)
+                    if r_kind == "has_base_commit":
+                        if short_src not in base_commit_sources:
+                            base_commit_sources.append(short_src)
+                    elif r_kind == "has_head_commit":
+                        if short_src not in head_commit_sources:
+                            head_commit_sources.append(short_src)
+                    elif r_kind == "has_base_branch":
+                        if short_src not in base_branch_sources:
+                            base_branch_sources.append(short_src)
+                    else:
+                        if short_src not in head_branch_sources:
+                            head_branch_sources.append(short_src)
                     continue
+                if reason.startswith("Mentioned Jira key ") and reason.endswith(" was not observed."):
+                    reason = "Unobserved in snapshot."
                 dedup_key = (src_id, tgt_id, r_kind, reason)
                 if dedup_key in seen_unres:
                     continue
@@ -921,16 +1003,22 @@ class OrbitV0Toolkit:
             unresolved_reference_summary_all.sort(
                 key=lambda u: (u["source_id"], u["target_identifier"], u["relationship_kind"])
             )
-            if base_commit_sources:
-                base_commit_sources.sort(key=lambda s: (int(s) if s.isdigit() else 0, s))
-                unresolved_reference_summary_all.append(
-                    {
-                        "relationship_kind": "has_base_commit",
-                        "count": len(base_commit_sources),
-                        "sources": base_commit_sources,
-                        "reason": "Base commit not observed in snapshot.",
-                    }
-                )
+            for rk, srcs, msg in (
+                ("has_base_commit", base_commit_sources, "Base commit not observed in snapshot."),
+                ("has_head_commit", head_commit_sources, "Head commit not observed in snapshot."),
+                ("has_base_branch", base_branch_sources, "Base branch not observed in snapshot."),
+                ("has_head_branch", head_branch_sources, "Head branch not observed in snapshot."),
+            ):
+                if srcs:
+                    srcs.sort(key=lambda s: (int(s) if s.isdigit() else 0, s))
+                    unresolved_reference_summary_all.append(
+                        {
+                            "relationship_kind": rk,
+                            "count": len(srcs),
+                            "sources": srcs,
+                            "reason": msg,
+                        }
+                    )
 
         all_work_items = list(proj.get("work_items_index", []))
         work_item_digest_total = len(all_work_items)
@@ -959,8 +1047,9 @@ class OrbitV0Toolkit:
                 "key": row.get("key"),
                 "priority": row.get("source_priority"),
                 "status": row.get("source_status"),
-                "due_at": row.get("due_at"),
             }
+            if row.get("due_at") is not None:
+                digest_entry["due_at"] = row["due_at"]
             if row.get("resolved_at") is not None:
                 digest_entry["resolved_at"] = row["resolved_at"]
             if l_cnt > 0:
@@ -971,7 +1060,7 @@ class OrbitV0Toolkit:
             r_cnt = int(row.get("reopen_count") or 0)
             if r_cnt > 0:
                 digest_entry["reopen_count"] = r_cnt
-            if include_project_key_tag and project_key:
+            if include_project_key_tag and project_key and not str(wk).startswith(f"{project_key}-"):
                 digest_entry["project_key"] = project_key
             work_item_digest_all.append(digest_entry)
 
@@ -1123,7 +1212,6 @@ class OrbitV0Toolkit:
             payload["_populated_due_total"] = populated_due_true_total
         if post_cutoff_count > 0 or post_cutoff_keys_all:
             note = str(limitations.get("post_cutoff_excluded_note") or POST_CUTOFF_EXCLUDED_NOTE)
-            compact_supporting_facts["post_cutoff_excluded_note"] = note
             src_cov["post_cutoff_excluded_note"] = note
             payload["post_cutoff_excluded_note"] = note
         if sibling_projects:
@@ -1137,10 +1225,15 @@ class OrbitV0Toolkit:
 
     def get_review_summary(
         self,
-        organization_key: str,
+        organization_key: str | None = None,
         project_key: str = "ALL",
         review_label: str = "",
     ) -> dict[str, Any]:
+        resolved_org, org_err = self._resolve_organization_key(organization_key)
+        if org_err is not None:
+            return org_err
+        assert resolved_org is not None
+        organization_key = resolved_org
         if not isinstance(review_label, str) or not review_label.strip():
             return _err("INVALID_INPUT", "review_label must be a non-empty string.")
         if project_key is None or not str(project_key).strip():
@@ -1330,7 +1423,6 @@ class OrbitV0Toolkit:
             }
             if post_cnt_total > 0 or post_keys_sorted:
                 first_cov["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
-                merged_facts["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
                 portfolio_data["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
             return _ok(portfolio_data)
 
@@ -1352,11 +1444,16 @@ class OrbitV0Toolkit:
 
     def get_finding_evidence(
         self,
-        organization_key: str,
-        project_key: str,
-        review_label: str,
-        finding_id: str,
+        organization_key: str | None = None,
+        project_key: str = "",
+        review_label: str = "",
+        finding_id: str = "",
     ) -> dict[str, Any]:
+        resolved_org, org_err = self._resolve_organization_key(organization_key)
+        if org_err is not None:
+            return org_err
+        assert resolved_org is not None
+        organization_key = resolved_org
         if not isinstance(finding_id, str) or not finding_id.strip():
             return _err("INVALID_INPUT", "finding_id must be a non-empty string.")
         try:
@@ -1506,23 +1603,39 @@ class OrbitV0Toolkit:
             row["key"]: row for row in current_proj.get("work_items_index", []) if row.get("key")
         }
         work_item_deltas: list[dict[str, Any]] = []
+        _drop_delta_keys = frozenset(
+            {"subject_type", "delta_version", "previous_values", "current_values", "evidence_references"}
+        )
         for raw_delta in raw_work_item_deltas:
-            enriched = dict(raw_delta)
+            enriched = {
+                k: v for k, v in raw_delta.items() if k not in _drop_delta_keys and v is not None
+            }
             dkey = enriched.get("subject_key")
             p_item = prior_idx_by_key.get(dkey) if dkey else None
             c_item = curr_idx_by_key.get(dkey) if dkey else None
             ref_item = c_item or p_item
             if ref_item is not None:
                 if "title" not in enriched and ref_item.get("title") is not None:
-                    enriched["title"] = ref_item.get("title")
+                    enriched["title"] = _bound_str(ref_item.get("title"), 140)
                 if "created_at" not in enriched and ref_item.get("created_at") is not None:
                     enriched["created_at"] = ref_item.get("created_at")
-            if "prior_status" not in enriched:
-                enriched["prior_status"] = p_item.get("source_status") if p_item is not None else None
-            if "current_status" not in enriched:
-                enriched["current_status"] = c_item.get("source_status") if c_item is not None else None
-            if "resolved_at" not in enriched:
-                enriched["resolved_at"] = c_item.get("resolved_at") if c_item is not None else None
+            elif enriched.get("title") is not None:
+                enriched["title"] = _bound_str(enriched["title"], 140)
+            p_stat = enriched.get("prior_status")
+            if p_stat is None and p_item is not None:
+                p_stat = p_item.get("source_status")
+            if p_stat is not None:
+                enriched["prior_status"] = p_stat
+            c_stat = enriched.get("current_status")
+            if c_stat is None and c_item is not None:
+                c_stat = c_item.get("source_status")
+            if c_stat is not None:
+                enriched["current_status"] = c_stat
+            res_at = enriched.get("resolved_at")
+            if res_at is None and c_item is not None:
+                res_at = c_item.get("resolved_at")
+            if res_at is not None:
+                enriched["resolved_at"] = res_at
             if include_project_key_tag:
                 enriched["project_key"] = project_key
             work_item_deltas.append(enriched)
@@ -1535,13 +1648,14 @@ class OrbitV0Toolkit:
             if c_item.get("status_category") != "done":
                 open_row: dict[str, Any] = {
                     "key": key,
-                    "title": c_item.get("title"),
+                    "title": _bound_str(c_item.get("title"), 140),
                     "source_status": c_item.get("source_status"),
                     "status_category": c_item.get("status_category"),
                     "created_at": c_item.get("created_at"),
                     "updated_at": c_item.get("updated_at"),
-                    "due_at": c_item.get("due_at"),
                 }
+                if c_item.get("due_at") is not None:
+                    open_row["due_at"] = c_item["due_at"]
                 if include_project_key_tag:
                     open_row["project_key"] = project_key
                 still_open_items.append(open_row)
@@ -1705,11 +1819,16 @@ class OrbitV0Toolkit:
 
     def compare_review_periods(
         self,
-        organization_key: str,
+        organization_key: str | None = None,
         project_key: str = "ALL",
         prior_review_label: str = "",
         current_review_label: str = "",
     ) -> dict[str, Any]:
+        resolved_org, org_err = self._resolve_organization_key(organization_key)
+        if org_err is not None:
+            return org_err
+        assert resolved_org is not None
+        organization_key = resolved_org
         if not isinstance(prior_review_label, str) or not prior_review_label.strip():
             return _err("INVALID_INPUT", "prior_review_label must be a non-empty string.")
         if not isinstance(current_review_label, str) or not current_review_label.strip():
@@ -2541,6 +2660,12 @@ class OrbitV0Toolkit:
                 "quality_issues",
                 "rule_version",
                 "disposition",
+                "underlying_matches",
+                "evidence_references",
+                "triggering_reasons",
+                "data_quality_notes",
+                "supporting_facts",
+                "condition_summary",
             }
         )
         rel_drop_keys = frozenset(
@@ -2580,10 +2705,41 @@ class OrbitV0Toolkit:
             for k, v in entry.items():
                 if k in drop_keys:
                     continue
+                if v is None or v == [] or v == {}:
+                    continue
                 if k in {"subject_ref", "object_ref", "source_ref"}:
                     out[k] = _compact_ref(v)
                 elif k == "corroborating_refs" and isinstance(v, list):
                     out[k] = [_compact_ref(c) for c in v]
+                elif k == "reason" and isinstance(v, str) and v.startswith("Mentioned Jira key ") and v.endswith(" was not observed."):
+                    out[k] = "Unobserved in snapshot."
+                elif k == "deterministic_explanation" and isinstance(v, str) and " (Mentioned Jira key " in v and v.endswith("was not observed.)."):
+                    out[k] = v.split(" (Mentioned Jira key ", 1)[0] + "."
+                else:
+                    out[k] = v
+            if "observed_facts" in drop_keys:
+                parent_prs = (entry.get("observed_facts") or {}).get("parent_pull_request_ids")
+                if isinstance(parent_prs, list) and parent_prs:
+                    out["parent_pull_request_ids"] = list(parent_prs)
+            return out
+
+        def _compact_code_entity(ce: dict[str, Any]) -> dict[str, Any]:
+            if include_provenance:
+                return ce
+            out: dict[str, Any] = {}
+            for k, v in ce.items():
+                if k in {"source_kind", "instance_id"}:
+                    continue
+                if v is None or (k == "linked_work_item_keys" and v == []):
+                    continue
+                if k == "review_state_counts" and isinstance(v, dict):
+                    rc = {rk: rv for rk, rv in v.items() if rv != 0 or rk == "total"}
+                    if rc:
+                        out[k] = rc
+                elif k == "title":
+                    out[k] = _bound_str(v, 160)
+                elif k == "message":
+                    out[k] = _bound_str(v, 200)
                 else:
                     out[k] = v
             return out
@@ -2595,12 +2751,17 @@ class OrbitV0Toolkit:
             if include_provenance:
                 row = dict(item)
             else:
-                row = {
-                    k: (item.get(k) if item.get(k) is not None else meta.get(k))
-                    for k in compact_work_item_keys
-                }
-                if item.get("assignee") is not None:
-                    row["assignee"] = item["assignee"]
+                row = {}
+                for k in compact_work_item_keys:
+                    val = item.get(k) if item.get(k) is not None else meta.get(k)
+                    if val is None:
+                        continue
+                    if k == "history_complete" and val is True:
+                        continue
+                    row[k] = _bound_str(val, 160) if k == "title" else val
+                assignee_val = item.get("assignee")
+                if assignee_val is not None and not str(assignee_val).startswith("<<|"):
+                    row["assignee"] = assignee_val
                 if int(item.get("reopen_count") or 0) > 0 or had_reopen_cycle is True:
                     row["reopen_count"] = int(item.get("reopen_count") or 0)
                     row["reopen_events"] = list(item.get("reopen_events") or [])
@@ -2627,7 +2788,7 @@ class OrbitV0Toolkit:
             "allowed_code_kinds": allowed_code_kinds,
             "code_entities_omitted_by_kind_filter_count": code_entities_omitted_by_kind_filter_count,
             "work_items": [_compact_work_item(w) for w in work_items],
-            "code_entities": code_entities,
+            "code_entities": [_compact_code_entity(c) for c in code_entities],
             "track_a_findings": [_compact_entry(f, finding_drop_keys) for f in matched_track_a],
             "track_b_findings": [_compact_entry(f, finding_drop_keys) for f in matched_track_b],
             "suppressed_track_b_evaluations": [_compact_entry(f, finding_drop_keys) for f in matched_suppressed_track_b],
@@ -2640,7 +2801,7 @@ class OrbitV0Toolkit:
 
     def investigate_delivery_question(
         self,
-        organization_key: str,
+        organization_key: str | None = None,
         project_key: str = "ALL",
         review_label: str = "",
         entity_ids: list[str] | tuple[str, ...] | None = None,
@@ -2658,6 +2819,11 @@ class OrbitV0Toolkit:
         has_approved_review: bool | None = None,
         has_changes_requested: bool | None = None,
     ) -> dict[str, Any]:
+        resolved_org, org_err = self._resolve_organization_key(organization_key)
+        if org_err is not None:
+            return org_err
+        assert resolved_org is not None
+        organization_key = resolved_org
         if not isinstance(review_label, str) or not review_label.strip():
             return _err("INVALID_INPUT", "review_label must be a non-empty string.")
         if project_key is None or not str(project_key).strip():
@@ -3013,13 +3179,13 @@ class OrbitV0Toolkit:
 
     def record_review_decision(
         self,
-        organization_key: str,
-        project_key: str,
-        review_label: str,
-        decision_statement: str,
-        recorded_by: str,
-        confirmed_by_human: bool,
-        idempotency_key: str,
+        organization_key: str | None = None,
+        project_key: str = "",
+        review_label: str = "",
+        decision_statement: str = "",
+        recorded_by: str = "",
+        confirmed_by_human: bool = False,
+        idempotency_key: str = "",
         linked_entity_ids: list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         if confirmed_by_human is not True:
@@ -3027,6 +3193,11 @@ class OrbitV0Toolkit:
                 "CONFIRMATION_REQUIRED",
                 "Human confirmation (confirmed_by_human=True) is required before recording a review decision.",
             )
+        resolved_org, org_err = self._resolve_organization_key(organization_key)
+        if org_err is not None:
+            return org_err
+        assert resolved_org is not None
+        organization_key = resolved_org
         if linked_entity_ids is not None:
             if not isinstance(linked_entity_ids, (list, tuple)) or not all(
                 isinstance(x, str) for x in linked_entity_ids
@@ -3051,15 +3222,15 @@ class OrbitV0Toolkit:
 
     def create_commitment(
         self,
-        organization_key: str,
-        project_key: str,
-        origin_review_label: str,
-        summary: str,
-        owner: str,
-        due_at: str | datetime,
-        recorded_by: str,
-        confirmed_by_human: bool,
-        idempotency_key: str,
+        organization_key: str | None = None,
+        project_key: str = "",
+        origin_review_label: str = "",
+        summary: str = "",
+        owner: str = "",
+        due_at: str | datetime = "",
+        recorded_by: str = "",
+        confirmed_by_human: bool = False,
+        idempotency_key: str = "",
         origin_decision_id: str | None = None,
         verification_criteria: str | None = None,
     ) -> dict[str, Any]:
@@ -3068,6 +3239,11 @@ class OrbitV0Toolkit:
                 "CONFIRMATION_REQUIRED",
                 "Human confirmation (confirmed_by_human=True) is required before creating a commitment.",
             )
+        resolved_org, org_err = self._resolve_organization_key(organization_key)
+        if org_err is not None:
+            return org_err
+        assert resolved_org is not None
+        organization_key = resolved_org
         try:
             record = self._store.create_commitment(
                 organization_key=organization_key,

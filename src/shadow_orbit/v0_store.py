@@ -540,6 +540,22 @@ class LocalOrbitStore:
             ) from exc
         return self._verify_snapshot_envelope(raw, org, proj, label)
 
+    def list_organizations(self) -> list[str]:
+        """List valid, non-symlink organization keys present under `<root>/orgs/` (S-033)."""
+        orgs_dir = (self._root / "orgs").resolve()
+        if not orgs_dir.is_relative_to(self._root):
+            raise TenantIsolationError("Resolved orgs directory escapes store root.")
+        if not orgs_dir.is_dir():
+            return []
+        return sorted(
+            p.name
+            for p in orgs_dir.iterdir()
+            if p.is_dir()
+            and not p.is_symlink()
+            and _SAFE_IDENTIFIER_PATTERN.match(p.name)
+            and p.resolve().is_relative_to(orgs_dir)
+        )
+
     def list_projects(self, organization_key: str) -> list[str]:
         """List project keys stored strictly inside a single `organization_key` (S-033)."""
         org = validate_tenant_identifier(organization_key, "organization_key")
