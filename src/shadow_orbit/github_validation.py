@@ -732,6 +732,18 @@ def validate_github_fixture(document: dict[str, Any]) -> ValidatedGitHubFixture:
                         )
                         continue
 
+                    if "body" in pr and pr["body"] is not None and not _is_exact_str(pr["body"]):
+                        quarantined.append(
+                            GitHubQuarantinedRecord(
+                                source_id=f"{repo_id}/{pr_num}",
+                                entity_kind="github_pull_request",
+                                reason_code="INVALID_FIELD_TYPE",
+                                reason=f"{raw_pr_locator}.body must be a string or null.",
+                                record_locator=raw_pr_locator,
+                            )
+                        )
+                        continue
+
                     pr_ref = EntityRef(
                         source_instance=source_instance,
                         entity_kind="github_pull_request",
