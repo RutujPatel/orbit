@@ -437,7 +437,7 @@ def test_phase3_invalid_timestamps_go_to_quarantine_uncoerced():
         status_name="Done",
         status_cat_key="done",
         resolutiondate="bad-res",
-        duedate="2026-03-10",  # date-only without time/tz
+        duedate="2026-03-10T12:00:00",  # naive datetime with time component (no tz)
     )
 
     doc = export_jira_rest_to_fixture(
@@ -450,7 +450,7 @@ def test_phase3_invalid_timestamps_go_to_quarantine_uncoerced():
     assert by_key["CORE-22"]["updated_at"] == "2026-03-05T10:00:00"
     assert by_key["CORE-23"]["changes"][0]["changed_at"] == "2026-03-04 12:00:00"
     assert by_key["CORE-24"]["resolved_at"] == "bad-res"
-    assert by_key["CORE-24"]["due_at"] == "2026-03-10"
+    assert by_key["CORE-24"]["due_at"] == "2026-03-10T12:00:00"
 
     validated = validate_fixture(doc)
     quarantined_by_key = {q.source_key: q.reason_code for q in validated.quarantined_records}
@@ -716,3 +716,93 @@ def test_phase3_updated_at_clamp_never_precedes_created_at():
     assert item["updated_at"] == "2026-03-10T12:00:00Z"
     validated = validate_fixture(doc)
     assert len(validated.quarantined_records) == 0
+
+
+def test_phase3_bare_calendar_duedate_converted_in_configured_timezone(tmp_path: Path):
+    due_valid = _rest_issue(
+        issue_id="9101",
+        key="CORE-91",
+        priority="High",
+        status_name="In Progress",
+        status_cat_key="indeterminate",
+        duedate="2026-03-10",
+    )
+    due_naive_dt = _rest_issue(
+        issue_id="9102",
+        key="CORE-92",
+        priority="High",
+        status_name="In Progress",
+        status_cat_key="indeterminate",
+        duedate="2026-03-10T12:00:00",  # naive datetime with time must remain uncoerced
+    )
+    due_invalid_cal = _rest_issue(
+        issue_id="9103",
+        key="CORE-93",
+        priority="Medium",
+        status_name="In Progress",
+        status_cat_key="indeterminate",
+        duedate="2020-02-30",  # invalid calendar date must remain uncoerced
+    )
+
+    # 1. UTC end-of-day conversion + OVERDUE_HIGH_PRIORITY firing past cutoff
+    utc_cfg = _make_config(
+        timezone="UTC",
+        explicit_status_mapping={"In Progress": "in_progress"},
+    )
+    utc_doc = export_jira_rest_to_fixture(
+        {"issues": [due_valid, due_naive_dt, due_invalid_cal]}, utc_cfg
+    )
+    utc_by_key = {w["key"]: w for w in utc_doc["work_items"]}
+    assert utc_by_key["CORE-91"]["due_at"] == "2026-03-10T23:59:59Z"
+    assert utc_by_key["CORE-92"]["due_at"] == "2026-03-10T12:00:00"
+    assert utc_by_key["CORE-93"]["due_at"] == "2020-02-30"
+
+    val = validate_fixture(utc_doc)
+    opt_conds = [c for c in val.validation_conditions if c.code == "INVALID_OPTIONAL_TIMESTAMP"]
+    assert {c.subject_key for c in opt_conds} == {"CORE-92", "CORE-93"}
+
+    # Clean single valid item runs end-to-end and fires OVERDUE_HIGH_PRIORITY
+    clean_doc = export_jira_rest_to_fixture({"issues": [due_valid]}, utc_cfg)
+    j_path = tmp_path / "due_utc.json"
+    j_path.write_text(json.dumps(clean_doc), encoding="utf-8")
+    ing = ingest_v0_snapshot(store=LocalOrbitStore(tmp_path / "store"), jira_fixture_path=j_path)
+    assert any(
+        f["subject_key"] == "CORE-91" and "OVERDUE_HIGH_PRIORITY" in f["rule_keys"]
+        for f in ing["projection"]["track_a_findings"]
+    )
+
+    # 2. Non-UTC timezone conversion (America/New_York on 2026-03-10 is EDT = UTC-04:00)
+    ny_cfg = _make_config(
+        timezone="America/New_York",
+        explicit_status_mapping={"In Progress": "in_progress"},
+    )
+    ny_doc = export_jira_rest_to_fixture({"issues": [due_valid]}, ny_cfg)
+    assert ny_doc["work_items"][0]["due_at"] == "2026-03-11T03:59:59Z"
+
+    # 3. Same YYYY-MM-DD conversion applies to Jira CSV exports
+    csv_text = (
+        "Summary,Issue key,Issue id,Issue Type,Status,Priority,Assignee,Created,Updated,Resolved,Due date\n"
+        "CSV due item,CORE-94,9104,Story,In Progress,High,Alice,2026-03-01T10:00:00Z,2026-03-05T10:00:00Z,,2026-03-10\n"
+    )
+    csv_doc = export_jira_csv_to_fixture(csv_text, ny_cfg)
+    assert csv_doc["work_items"][0]["due_at"] == "2026-03-11T03:59:59Z"
+
+
+def test_phase3_standard_priority_mapping_includes_lowest():
+    from shadow_orbit.jira_export import STANDARD_JIRA_PRIORITY_MAPPING
+
+    assert STANDARD_JIRA_PRIORITY_MAPPING.get("Lowest") == "ordinary"
+    issue = _rest_issue(
+        issue_id="9201",
+        key="CORE-95",
+        priority="Lowest",
+        status_name="Open",
+        status_cat_key="new",
+    )
+    doc = export_jira_rest_to_fixture(
+        {"issues": [issue]},
+        _make_config(priority_mapping=STANDARD_JIRA_PRIORITY_MAPPING),
+    )
+    norm = normalize_fixture(validate_fixture(doc))
+    assert norm.work_items[0].priority_band == "ordinary"
+    assert not any(c.code == "UNKNOWN_PRIORITY" for c in norm.data_quality_conditions)

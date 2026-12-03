@@ -96,15 +96,24 @@ Accepted by `export_jira_csv_to_fixture(source, config)` and
      statuses remain unmapped unless explicitly configured so custom or
      non-English workflows never silently guess `"in_progress"` or `"blocked"`.
 
-4. **Quarantine Without Coercion**
-   - Unparseable or naive timestamps (`created_at`, `updated_at`,
-     `changes[].changed_at`, `resolved_at`, `due_at`) are never coerced with
-     guessed timezones or times-of-day.
+4. **Calendar-Date `duedate` & Quarantine Without Coercion**
+   - Jira REST/CSV bare calendar dates matching strict `^\d{4}-\d{2}-\d{2}$` in
+     `duedate` / `Due date` (for example `"2026-03-10"`) are interpreted as
+     end-of-day (`23:59:59`) in the configured fixture `ZoneInfo(timezone)` and
+     converted to UTC (`...Z`) so items due on calendar day `D` are not
+     prematurely marked overdue during day `D`.
+   - Unparseable values, invalid calendar dates (e.g. `"2020-02-30"`), and naive
+     datetimes carrying a time component (`created_at`, `updated_at`,
+     `changes[].changed_at`, `resolved_at`, `due_at` such as
+     `"2026-03-10T12:00:00"`) are never coerced.
    - Raw values pass directly through to `validate_fixture()`, which routes
      invalid required fields/timestamps to `quarantined_records` and converts
      invalid optional timestamps to `None` with `INVALID_OPTIONAL_TIMESTAMP`.
 
-5. **Moved Keys**
+5. **Moved Keys & Standard Priorities**
    - Configure `accepted_key_prefixes` on `JiraExportConfig` when issues moved
      into the target project retain a legacy key prefix, and `"Key"` changelog
      transitions are preserved verbatim in `changes`.
+   - Opt-in `STANDARD_JIRA_PRIORITY_MAPPING` covers Jira's 5-tier default
+     (`Highest`, `High`, `Medium`, `Low`, `Lowest`) alongside `Blocker`,
+     `Critical`, `Major`, `Minor`, and `Trivial`.

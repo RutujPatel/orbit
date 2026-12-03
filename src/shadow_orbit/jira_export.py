@@ -25,10 +25,11 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 import csv
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 import io
 import json
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -44,9 +45,12 @@ STANDARD_JIRA_PRIORITY_MAPPING: dict[str, str] = {
     "Medium": "ordinary",
     "Major": "ordinary",
     "Low": "ordinary",
+    "Lowest": "ordinary",
     "Minor": "ordinary",
     "Trivial": "ordinary",
 }
+
+_CALENDAR_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _CSV_STATUS_CATEGORY_ALIASES: dict[str, str] = {
     "to do": "new",
@@ -128,13 +132,44 @@ def _parse_aware_timestamp(value: Any) -> tuple[datetime | None, str | None]:
     return utc_dt, utc_dt.isoformat().replace("+00:00", "Z")
 
 
+def _parse_due_date_value(value: Any, tz_info: ZoneInfo) -> tuple[datetime | None, str | None]:
+    """Parse Jira duedate/Due date allowing strict YYYY-MM-DD calendar dates.
+
+    - Timezone-aware ISO 8601 timestamps normalize directly to UTC.
+    - Valid bare calendar dates matching ``YYYY-MM-DD`` normalize to end-of-day
+      (``23:59:59``) in the configured fixture timezone and convert to UTC ``...Z``
+      so issues due on calendar day D are not marked overdue during day D.
+    - Invalid dates (e.g. ``2020-02-30``) and naive datetimes carrying a time
+      component (e.g. ``2026-03-10T12:00:00``) remain uncoerced so downstream
+      ``validate_fixture`` flags ``INVALID_OPTIONAL_TIMESTAMP``.
+    """
+    utc_dt, normalized_or_raw = _parse_aware_timestamp(value)
+    if utc_dt is not None:
+        return utc_dt, normalized_or_raw
+
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if _CALENDAR_DATE_RE.fullmatch(cleaned):
+            try:
+                cal_date = date.fromisoformat(cleaned)
+            except ValueError:
+                return None, cleaned
+            local_eod = datetime.combine(cal_date, time(23, 59, 59), tzinfo=tz_info)
+            due_utc = local_eod.astimezone(timezone.utc)
+            return due_utc, due_utc.isoformat().replace("+00:00", "Z")
+
+    return None, normalized_or_raw
+
+
 def _require_non_empty(value: str, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be a non-empty string.")
     return value.strip()
 
 
-def _validate_export_config(config: JiraExportConfig) -> tuple[dict[str, str], datetime, tuple[str, ...]]:
+def _validate_export_config(
+    config: JiraExportConfig,
+) -> tuple[dict[str, str], datetime, tuple[str, ...], ZoneInfo]:
     """Validate explicit export settings and normalize period timestamps to UTC."""
     org_key = _require_non_empty(config.organization_key, "organization_key")
     _require_non_empty(config.organization_name, "organization_name")
@@ -147,7 +182,7 @@ def _validate_export_config(config: JiraExportConfig) -> tuple[dict[str, str], d
 
     tz_name = _require_non_empty(config.timezone, "timezone")
     try:
-        ZoneInfo(tz_name)
+        tz_info = ZoneInfo(tz_name)
     except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
         raise ValueError(f"Unsupported timezone: {tz_name!r}") from exc
 
@@ -199,7 +234,7 @@ def _validate_export_config(config: JiraExportConfig) -> tuple[dict[str, str], d
         "source_cutoff_at": source_utc,
     }
     _ = org_key  # validated above
-    return period_utc, source_dt, tuple(cleaned_prefixes)
+    return period_utc, source_dt, tuple(cleaned_prefixes), tz_info
 
 
 def _coerce_rest_issues(
@@ -590,7 +625,7 @@ def export_jira_rest_with_report(
     config: JiraExportConfig,
 ) -> JiraExportBundle:
     """Transform Jira Cloud REST issue JSON (bulkfetch/search shape) into a fixture."""
-    period_utc, cutoff_dt, accepted_prefixes = _validate_export_config(config)
+    period_utc, cutoff_dt, accepted_prefixes, tz_info = _validate_export_config(config)
     raw_issues = _coerce_rest_issues(source)
 
     status_category_by_name: dict[str, set[str]] = defaultdict(set)
@@ -631,7 +666,7 @@ def export_jira_rest_with_report(
         created_dt, created_str = _parse_aware_timestamp(raw_created)
         updated_dt, updated_str = _parse_aware_timestamp(raw_updated)
         resolved_dt, resolved_str = _parse_aware_timestamp(raw_resolved)
-        _, due_str = _parse_aware_timestamp(raw_due)
+        _, due_str = _parse_due_date_value(raw_due, tz_info)
 
         history_complete, parsed_changes, change_dts = _extract_rest_changelog(raw)
         cutoff_status, cutoff_changes, effective_updated = _replay_status_and_filter_changes(
@@ -698,7 +733,7 @@ def export_jira_csv_with_report(
     CSV exports do not contain transition histories, so every work item is marked
     ``history_complete=False`` with ``changes=[]``.
     """
-    period_utc, cutoff_dt, accepted_prefixes = _validate_export_config(config)
+    period_utc, cutoff_dt, accepted_prefixes, tz_info = _validate_export_config(config)
     rows = _coerce_csv_rows(source)
 
     status_category_by_name: dict[str, set[str]] = defaultdict(set)
@@ -722,7 +757,9 @@ def export_jira_csv_with_report(
         resolved_dt, resolved_str = _parse_aware_timestamp(
             _first_present_str(row, "Resolved", "resolved_at", "resolutiondate")
         )
-        _, due_str = _parse_aware_timestamp(_first_present_str(row, "Due date", "Due Date", "due_at", "duedate"))
+        _, due_str = _parse_due_date_value(
+            _first_present_str(row, "Due date", "Due Date", "due_at", "duedate"), tz_info
+        )
 
         work_item: dict[str, Any] = {
             "source_id": issue_id,
