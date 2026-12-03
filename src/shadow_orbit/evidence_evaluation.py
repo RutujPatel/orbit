@@ -304,6 +304,17 @@ def evaluate_evidence_bundle(
             pair = (rel.subject_ref, rel.object_ref)
             rels_by_pair.setdefault(pair, []).append(rel)
 
+    commit_parent_prs: dict[EntityRef, set[str]] = {}
+    for rel in bundle.relationships:
+        if (
+            rel.kind == "contains_commit"
+            and rel.subject_ref.entity_kind == "github_pull_request"
+            and rel.object_ref.entity_kind == "github_commit"
+        ):
+            commit_parent_prs.setdefault(rel.object_ref, set()).add(
+                rel.subject_ref.entity_id
+            )
+
     # ── 3. Index Cross-System Alignments ─────────────────────────────
     # Map (subject_ref, corroborating_ref) -> list of CrossSystemStateAlignment
     alignments_by_pair: dict[
@@ -944,6 +955,10 @@ def evaluate_evidence_bundle(
                                     "relationship_kind": rel_kind,
                                     "relationship_basis": rel_basis,
                                 }
+                            if activity_kind == "commit":
+                                parent_pr_ids = sorted(commit_parent_prs.get(corr_ref, ()))
+                                if parent_pr_ids:
+                                    facts["parent_pull_request_ids"] = list(parent_pr_ids)
                             finding = TrackBFinding(
                                 finding_id=fid,
                                 rule_id="ORBIT-XB-03",
@@ -1003,6 +1018,10 @@ def evaluate_evidence_bundle(
                                 "corroborating_activity_kind": activity_kind,
                                 "corroborating_activity_at": None,
                             }
+                        if activity_kind == "commit":
+                            parent_pr_ids = sorted(commit_parent_prs.get(corr_ref, ()))
+                            if parent_pr_ids:
+                                facts["parent_pull_request_ids"] = list(parent_pr_ids)
                         suppressed_evaluations.append(
                             TrackBFinding(
                                 finding_id=fid,
@@ -1049,6 +1068,10 @@ def evaluate_evidence_bundle(
                                 "work_item_status_category": work_state.status_category,
                                 "work_item_resolved_at": None,
                             }
+                        if activity_kind == "commit":
+                            parent_pr_ids = sorted(commit_parent_prs.get(corr_ref, ()))
+                            if parent_pr_ids:
+                                facts["parent_pull_request_ids"] = list(parent_pr_ids)
                         suppressed_evaluations.append(
                             TrackBFinding(
                                 finding_id=fid,
