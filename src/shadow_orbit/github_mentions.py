@@ -54,10 +54,10 @@ class MentionLexicalPolicy:
     """Configured lexical policy for Jira mention extraction.
 
     V0 Contract Grammar Assumption:
-        Each project key prefix must consist of uppercase ASCII letters only
-        (^[A-Z]+$). This is a V0 contract constraint to prevent open-ended regex
-        matching from turning arbitrary strings into issue keys. It is not a
-        claim of universal truth for all possible Jira installations.
+        Each project key prefix must begin with an uppercase ASCII letter and
+        contain only uppercase ASCII letters, digits, or underscores
+        (^[A-Z][A-Z0-9_]*$). This keeps regex matching bounded while
+        supporting standard Jira project keys such as K8S, TEAM2, and SEC_1.
     """
 
     project_key_prefixes: frozenset[str]
@@ -76,10 +76,10 @@ class MentionLexicalPolicy:
                 )
             if not prefix:
                 raise ValueError("Project key prefix cannot be empty.")
-            if not re.fullmatch(r"[A-Z]+", prefix):
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]*", prefix):
                 raise ValueError(
                     f"Project key prefix {prefix!r} violates V0 contract grammar: "
-                    "must consist of uppercase ASCII letters only (^[A-Z]+$)."
+                    "must match ^[A-Z][A-Z0-9_]*$."
                 )
 
     @property

@@ -38,13 +38,14 @@ from shadow_orbit.v0_store import LocalOrbitStore, SnapshotNotFoundError
 from shadow_orbit.validation import validate_fixture
 
 
-_UPPER_ALPHA_PREFIX_PATTERN = re.compile(r"^[A-Z]+$")
+_PROJECT_KEY_PREFIX_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
 
 def _resolve_mention_policy(
     *,
     project_key: str,
     mention_prefixes: tuple[str, ...] | list[str] | None,
+    accepted_key_prefixes: tuple[str, ...] | list[str] | None = None,
 ) -> MentionLexicalPolicy:
     if mention_prefixes is not None:
         cleaned = tuple(
@@ -58,11 +59,16 @@ def _resolve_mention_policy(
             )
         return MentionLexicalPolicy(project_key_prefixes=frozenset(cleaned))
 
-    if _UPPER_ALPHA_PREFIX_PATTERN.match(project_key):
-        return MentionLexicalPolicy(project_key_prefixes=frozenset({project_key}))
+    if _PROJECT_KEY_PREFIX_PATTERN.match(project_key):
+        derived: set[str] = {project_key}
+        if accepted_key_prefixes:
+            for pfx in accepted_key_prefixes:
+                if isinstance(pfx, str) and _PROJECT_KEY_PREFIX_PATTERN.match(pfx.strip()):
+                    derived.add(pfx.strip())
+        return MentionLexicalPolicy(project_key_prefixes=frozenset(derived))
 
     raise ValueError(
-        f"project_key {project_key!r} does not match ^[A-Z]+$; "
+        f"project_key {project_key!r} does not match ^[A-Z][A-Z0-9_]*$; "
         "provide explicit --mention-prefixes / mention_prefixes."
     )
 
@@ -151,9 +157,14 @@ def ingest_v0_snapshot(
             source_cutoff_at=normalized_jira.review_period.source_cutoff_at,
         )
         g_rels, g_unres = resolve_github_relationships(norm_gh)
+        configured_prefixes = (
+            (jira_doc.get("configuration") or {}).get("accepted_key_prefixes")
+            or (jira_doc.get("project") or {}).get("accepted_key_prefixes")
+        )
         policy = _resolve_mention_policy(
             project_key=project_key,
             mention_prefixes=mention_prefixes,
+            accepted_key_prefixes=configured_prefixes,
         )
         fusion = correlate_cross_system_evidence(
             j_obs,

@@ -985,6 +985,24 @@ def _build_limitations_section(
         }
         for c in normalized_jira.data_quality_conditions
     ]
+    if track_b_result is not None and track_b_result.data_quality_conditions:
+        existing_dqc = {
+            (d["code"], d["subject_key"], d["message"]) for d in data_quality_conditions
+        }
+        for c in track_b_result.data_quality_conditions:
+            tup = (c.code, c.subject_key, c.message)
+            if tup not in existing_dqc:
+                existing_dqc.add(tup)
+                data_quality_conditions.append(
+                    {
+                        "code": c.code,
+                        "subject_key": c.subject_key,
+                        "message": c.message,
+                    }
+                )
+        data_quality_conditions.sort(
+            key=lambda d: (d["code"], d["subject_key"] or "", d["message"])
+        )
 
     suppressed_a = [
         {

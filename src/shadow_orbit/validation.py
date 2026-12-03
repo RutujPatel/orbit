@@ -81,6 +81,30 @@ def _require_mapping(document: dict[str, Any], field: str) -> dict[str, Any]:
     return value
 
 
+def _extract_accepted_key_prefixes(document: dict[str, Any]) -> tuple[str, ...]:
+    """Resolve optional moved-issue key prefixes from project or configuration settings."""
+    project_key = document["project"]["project_key"]
+    extra: list[str] = []
+    for container_name in ("project", "configuration"):
+        container = document[container_name]
+        if "accepted_key_prefixes" not in container:
+            continue
+        raw_prefixes = container["accepted_key_prefixes"]
+        if raw_prefixes is None:
+            continue
+        if not isinstance(raw_prefixes, list) or not raw_prefixes:
+            raise ValueError(
+                f"{container_name}.accepted_key_prefixes must be a non-empty array of strings."
+            )
+        for idx, pfx in enumerate(raw_prefixes):
+            if not isinstance(pfx, str) or not pfx.strip() or pfx.strip() != pfx or pfx.endswith("-"):
+                raise ValueError(
+                    f"{container_name}.accepted_key_prefixes[{idx}] must be a valid non-empty key prefix."
+                )
+            extra.append(pfx)
+    return tuple(dict.fromkeys([project_key, *extra]))
+
+
 def _validate_document_structure(document: dict[str, Any]) -> None:
     missing = sorted(_REQUIRED_TOP_LEVEL - document.keys())
     if missing:
@@ -188,6 +212,8 @@ def _validate_document_structure(document: dict[str, Any]) -> None:
         if not isinstance(configuration.get(mapping_field), dict):
             raise ValueError(f"configuration.{mapping_field} must be an object.")
 
+    _extract_accepted_key_prefixes(document)
+
 
 def validate_fixture(document: dict[str, Any]) -> ValidatedFixture:
     """
@@ -200,6 +226,7 @@ def validate_fixture(document: dict[str, Any]) -> ValidatedFixture:
     _validate_document_structure(working)
 
     project_key = working["project"]["project_key"]
+    accepted_key_prefixes = _extract_accepted_key_prefixes(working)
     raw_items = working["work_items"]
 
     keys = [
@@ -259,7 +286,7 @@ def validate_fixture(document: dict[str, Any]) -> ValidatedFixture:
 
         if (
             not isinstance(source_key, str)
-            or not source_key.startswith(f"{project_key}-")
+            or not any(source_key.startswith(f"{pfx}-") for pfx in accepted_key_prefixes)
         ):
             quarantined.append(
                 QuarantinedRecord(
@@ -267,7 +294,8 @@ def validate_fixture(document: dict[str, Any]) -> ValidatedFixture:
                     source_id=source_id,
                     reason_code="PROJECT_KEY_MISMATCH",
                     reason=(
-                        f"Work-item key must begin with {project_key}-."
+                        f"Work-item key must begin with {project_key}- "
+                        "(or a prefix configured in accepted_key_prefixes)."
                     ),
                 )
             )
