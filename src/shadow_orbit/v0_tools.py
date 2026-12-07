@@ -1,4 +1,4 @@
-"""Governed 6-tool V0 assistant interface and JSON Schema catalog.
+"""Governed 8-tool V0 assistant interface and JSON Schema catalog.
 
 Exposes progressive, bounded, tenant-scoped read tools and human-confirmed
 idempotent write tools over `LocalOrbitStore`.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
+import uuid
 
 from shadow_orbit.evidence_types import EntityRef, ProvenanceRef, SourceInstance
 from shadow_orbit.normalization import canonicalize_status_category
@@ -22,12 +23,14 @@ from shadow_orbit.v0_review import (
     truncate_list,
 )
 from shadow_orbit.v0_store import (
+    CommitmentNotFoundError,
     IdempotencyConflictError,
     ImmutableHistoryViolationError,
     LocalOrbitStore,
     OrbitStoreError,
     SnapshotNotFoundError,
     TenantIsolationError,
+    VALID_FINDING_DISPOSITIONS,
     validate_tenant_identifier,
 )
 from shadow_orbit.validation import parse_aware_datetime
@@ -375,7 +378,76 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "update_commitment_status",
+        "description": (
+            "Transition an open commitment to COMPLETED, CANCELLED, or SUPERSEDED via "
+            "append-only ledger entry. Requires confirmed_by_human=true (S-005)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "organization_key": dict(_ORG_KEY_PROPERTY),
+                "project_key": {"type": "string"},
+                "commitment_id": {"type": "string"},
+                "new_status": {
+                    "type": "string",
+                    "enum": ["COMPLETED", "CANCELLED", "SUPERSEDED"],
+                },
+                "confirmed_by_human": {"type": "boolean"},
+                "review_label": {"type": ["string", "null"]},
+                "note": {"type": ["string", "null"]},
+                "superseded_by_commitment_id": {"type": ["string", "null"]},
+                "recorded_by": {"type": ["string", "null"]},
+                "idempotency_key": {"type": ["string", "null"]},
+            },
+            "required": [
+                "project_key",
+                "commitment_id",
+                "new_status",
+                "confirmed_by_human",
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "record_finding_disposition",
+        "description": (
+            "Record an append-only human disposition (ACKNOWLEDGED, DISCUSSED, DEFERRED, or RESOLVED) "
+            "for a Track A or Track B finding in a persisted review snapshot. "
+            "Requires confirmed_by_human=true (S-005)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "organization_key": dict(_ORG_KEY_PROPERTY),
+                "project_key": {"type": "string"},
+                "review_label": {"type": "string"},
+                "finding_id": {"type": "string"},
+                "disposition": {
+                    "type": "string",
+                    "enum": ["ACKNOWLEDGED", "DISCUSSED", "DEFERRED", "RESOLVED"],
+                },
+                "confirmed_by_human": {"type": "boolean"},
+                "rationale": {"type": ["string", "null"]},
+                "recorded_by": {"type": ["string", "null"]},
+                "idempotency_key": {"type": ["string", "null"]},
+            },
+            "required": [
+                "project_key",
+                "review_label",
+                "finding_id",
+                "disposition",
+                "confirmed_by_human",
+            ],
+            "additionalProperties": False,
+        },
+    },
 ]
+
+_VALID_COMMITMENT_TRANSITION_INPUTS: frozenset[str] = frozenset(
+    {"COMPLETED", "CANCELLED", "SUPERSEDED"}
+)
 
 
 _VALID_CODE_ENTITY_KINDS: frozenset[str] = frozenset(
@@ -735,6 +807,8 @@ class OrbitV0Toolkit:
                     f"{organization_key}/{project_key}: {labels}."
                 )
             return _err("NOT_FOUND", msg)
+        if isinstance(exc, CommitmentNotFoundError):
+            return _err("NOT_FOUND", str(exc))
         if isinstance(exc, (IdempotencyConflictError, ImmutableHistoryViolationError)):
             return _err("CONFLICT", str(exc))
         if isinstance(exc, (TenantIsolationError, OrbitStoreError, ValueError, TypeError)):
@@ -766,6 +840,101 @@ class OrbitV0Toolkit:
             )
         return snaps
 
+    def _latest_finding_dispositions(
+        self,
+        organization_key: str,
+        project_key: str,
+        *,
+        review_label: str | None = None,
+    ) -> dict[str, Any]:
+        """Return latest FindingDispositionRecord per finding_id for `(org, project, review_label)`."""
+        if not organization_key or not project_key or not review_label:
+            return {}
+        try:
+            records = self._store.list_finding_dispositions(
+                organization_key, project_key, review_label=review_label
+            )
+        except OrbitStoreError:
+            return {}
+        latest: dict[str, Any] = {}
+        for rec in records:
+            latest[rec.finding_id] = rec
+        return latest
+
+    def _overlay_live_commitments(
+        self,
+        snap: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Apply bounded append-only ledger transitions onto a snapshot's commitments section."""
+        proj = snap["projection"]
+        commitments = proj.get("commitments") or {}
+        review_meta = proj.get("review") or {}
+        org = str(snap.get("organization_key") or review_meta.get("organization_key") or "")
+        pk = str(review_meta.get("project_key") or snap.get("project_key") or "")
+        snap_label = str(review_meta.get("label") or snap.get("review_label") or "")
+
+        raw_items = [dict(item) for item in commitments.get("items", [])]
+        if not org or not pk or not snap_label or not raw_items:
+            return {
+                "total_count": commitments.get("total_count", len(raw_items)),
+                "open_count": commitments.get("open_count", 0),
+                "overdue_open_count": commitments.get("overdue_open_count", 0),
+                "completed_count": commitments.get("completed_count", 0),
+                "cancelled_count": commitments.get("cancelled_count", 0),
+                "superseded_count": commitments.get("superseded_count", 0),
+                "items": raw_items,
+            }
+
+        try:
+            transitions = self._store._load_commitment_transitions(org, pk)
+            label_to_cutoff = self._store._snapshot_review_cutoffs(org, pk)
+        except OrbitStoreError:
+            transitions = []
+            label_to_cutoff = {}
+
+        snap_cutoff = _parse_optional_cutoff(proj) or label_to_cutoff.get(snap_label)
+        latest_status_for_snap: dict[str, str] = {}
+        for tr in transitions:
+            within = False
+            if tr.review_label == snap_label:
+                within = True
+            elif snap_cutoff is not None and tr.review_label in label_to_cutoff:
+                within = label_to_cutoff[tr.review_label] <= snap_cutoff
+            elif snap_cutoff is not None:
+                try:
+                    within = (
+                        parse_aware_datetime(tr.recorded_at, "tr.recorded_at")
+                        <= snap_cutoff
+                    )
+                except ValueError:
+                    within = tr.review_label <= snap_label
+            else:
+                within = tr.review_label <= snap_label
+            if within:
+                latest_status_for_snap[tr.commitment_id] = tr.to_status
+
+        counts = {"open": 0, "completed": 0, "cancelled": 0, "superseded": 0}
+        overdue_open_count = 0
+        for item in raw_items:
+            cid = str(item.get("external_key") or "")
+            status = latest_status_for_snap.get(cid, str(item.get("status_at_preparation") or "open"))
+            item["status_at_preparation"] = status
+            counts[status] = counts.get(status, 0) + 1
+            overdue = bool(item.get("overdue", False)) and status == "open"
+            item["overdue"] = overdue
+            if overdue:
+                overdue_open_count += 1
+
+        return {
+            "total_count": len(raw_items),
+            "open_count": counts["open"],
+            "overdue_open_count": overdue_open_count,
+            "completed_count": counts["completed"],
+            "cancelled_count": counts["cancelled"],
+            "superseded_count": counts["superseded"],
+            "items": raw_items,
+        }
+
     def _summarize_single_snapshot(
         self,
         snap: dict[str, Any],
@@ -775,7 +944,13 @@ class OrbitV0Toolkit:
         apply_caps: bool = True,
     ) -> dict[str, Any]:
         proj = snap["projection"]
-        project_key = str((proj.get("review") or {}).get("project_key") or snap.get("project_key") or "")
+        review_meta = proj.get("review") or {}
+        organization_key = str(snap.get("organization_key") or review_meta.get("organization_key") or "")
+        project_key = str(review_meta.get("project_key") or snap.get("project_key") or "")
+        review_label = str(review_meta.get("label") or snap.get("review_label") or "")
+        latest_disps = self._latest_finding_dispositions(
+            organization_key, project_key, review_label=review_label
+        )
         finding_summaries: list[dict[str, Any]] = []
         for f in proj.get("track_a_findings", []):
             row_a: dict[str, Any] = {
@@ -790,6 +965,9 @@ class OrbitV0Toolkit:
                 ),
                 "one_line_summary": f["condition_summary"],
             }
+            disp = latest_disps.get(f["finding_id"])
+            if disp is not None:
+                row_a["disposition"] = disp.disposition
             if include_project_key_tag and project_key:
                 row_a["project_key"] = project_key
             finding_summaries.append(row_a)
@@ -805,11 +983,14 @@ class OrbitV0Toolkit:
             parent_prs = (f.get("observed_facts") or {}).get("parent_pull_request_ids")
             if isinstance(parent_prs, list) and parent_prs:
                 row_b["parent_pull_request_ids"] = list(parent_prs)
+            disp = latest_disps.get(f["finding_id"])
+            if disp is not None:
+                row_b["disposition"] = disp.disposition
             if include_project_key_tag and project_key:
                 row_b["project_key"] = project_key
             finding_summaries.append(row_b)
 
-        commitments = proj.get("commitments", {})
+        commitments = self._overlay_live_commitments(snap)
         limitations = proj.get("limitations", {})
 
         by_status: dict[str, int] = {}
@@ -1667,6 +1848,13 @@ class OrbitV0Toolkit:
         prior_b = {_track_b_logical_key(f): f for f in prior_proj.get("track_b_findings", [])}
         curr_b = {_track_b_logical_key(f): f for f in current_proj.get("track_b_findings", [])}
 
+        prior_disps = self._latest_finding_dispositions(
+            organization_key, project_key, review_label=prior_review_label
+        )
+        curr_disps = self._latest_finding_dispositions(
+            organization_key, project_key, review_label=current_review_label
+        )
+
         newly_appeared: list[dict[str, Any]] = []
         resolved: list[dict[str, Any]] = []
         persisting: list[dict[str, Any]] = []
@@ -1676,76 +1864,104 @@ class OrbitV0Toolkit:
                 d["project_key"] = project_key
             return d
 
+        def _attach_new_disp(row: dict[str, Any], fid: str) -> dict[str, Any]:
+            c_disp = curr_disps.get(fid)
+            if c_disp is not None:
+                row["disposition"] = c_disp.disposition
+            return _tag_proj(row)
+
+        def _attach_resolved_disp(row: dict[str, Any], pfid: str) -> dict[str, Any]:
+            p_disp = prior_disps.get(pfid)
+            if p_disp is not None:
+                row["disposition"] = p_disp.disposition
+                row["prior_disposition"] = p_disp.disposition
+            return _tag_proj(row)
+
+        def _attach_persisting_disp(
+            row: dict[str, Any], pfid: str, cfid: str
+        ) -> dict[str, Any]:
+            p_disp = prior_disps.get(pfid)
+            c_disp = curr_disps.get(cfid)
+            if c_disp is not None:
+                row["disposition"] = c_disp.disposition
+            elif p_disp is not None:
+                row["disposition"] = p_disp.disposition
+            if p_disp is not None:
+                row["prior_disposition"] = p_disp.disposition
+            return _tag_proj(row)
+
         for key in sorted(set(prior_a) | set(curr_a)):
             if key in curr_a and key not in prior_a:
                 newly_appeared.append(
-                    _tag_proj({
+                    _attach_new_disp({
                         "track": "A",
                         "finding_id": curr_a[key]["finding_id"],
                         "subject": curr_a[key]["subject_key"],
                         "rules": curr_a[key]["rule_keys"],
-                    })
+                    }, curr_a[key]["finding_id"])
                 )
             elif key in prior_a and key not in curr_a:
                 resolved.append(
-                    _tag_proj({
+                    _attach_resolved_disp({
                         "track": "A",
                         "prior_finding_id": prior_a[key]["finding_id"],
                         "subject": prior_a[key]["subject_key"],
                         "rules": prior_a[key]["rule_keys"],
-                    })
+                    }, prior_a[key]["finding_id"])
                 )
             else:
                 persisting.append(
-                    _tag_proj({
+                    _attach_persisting_disp({
                         "track": "A",
                         "prior_finding_id": prior_a[key]["finding_id"],
                         "current_finding_id": curr_a[key]["finding_id"],
                         "subject": curr_a[key]["subject_key"],
                         "rules": curr_a[key]["rule_keys"],
-                    })
+                    }, prior_a[key]["finding_id"], curr_a[key]["finding_id"])
                 )
 
         for key in sorted(set(prior_b) | set(curr_b)):
             if key in curr_b and key not in prior_b:
                 newly_appeared.append(
-                    _tag_proj({
+                    _attach_new_disp({
                         "track": "B",
                         "finding_id": curr_b[key]["finding_id"],
                         "subject": curr_b[key]["subject_ref"]["entity_id"],
                         "subject_ref": curr_b[key]["subject_ref"],
                         "rules": [curr_b[key]["rule_id"]],
-                    })
+                    }, curr_b[key]["finding_id"])
                 )
             elif key in prior_b and key not in curr_b:
                 resolved.append(
-                    _tag_proj({
+                    _attach_resolved_disp({
                         "track": "B",
                         "prior_finding_id": prior_b[key]["finding_id"],
                         "subject": prior_b[key]["subject_ref"]["entity_id"],
                         "subject_ref": prior_b[key]["subject_ref"],
                         "rules": [prior_b[key]["rule_id"]],
-                    })
+                    }, prior_b[key]["finding_id"])
                 )
             else:
                 persisting.append(
-                    _tag_proj({
+                    _attach_persisting_disp({
                         "track": "B",
                         "prior_finding_id": prior_b[key]["finding_id"],
                         "current_finding_id": curr_b[key]["finding_id"],
                         "subject": curr_b[key]["subject_ref"]["entity_id"],
                         "subject_ref": curr_b[key]["subject_ref"],
                         "rules": [curr_b[key]["rule_id"]],
-                    })
+                    }, prior_b[key]["finding_id"], curr_b[key]["finding_id"])
                 )
 
+        prior_live_c = self._overlay_live_commitments(prior_snap)
+        curr_live_c = self._overlay_live_commitments(current_snap)
         prior_c = {
             c["external_key"]: c
-            for c in prior_proj.get("commitments", {}).get("items", [])
+            for c in prior_live_c.get("items", [])
         }
         curr_c = {
             c["external_key"]: c
-            for c in current_proj.get("commitments", {}).get("items", [])
+            for c in curr_live_c.get("items", [])
         }
         commitment_progression: list[dict[str, Any]] = []
         for cid in sorted(set(prior_c) | set(curr_c)):
@@ -3259,4 +3475,178 @@ class OrbitV0Toolkit:
             )
         except Exception as exc:
             return self._map_store_error(exc)
+        return _ok(record.to_dict())
+
+    def update_commitment_status(
+        self,
+        project_key: str = "",
+        commitment_id: str = "",
+        new_status: str = "",
+        confirmed_by_human: bool = False,
+        organization_key: str | None = None,
+        review_label: str | None = None,
+        note: str | None = None,
+        superseded_by_commitment_id: str | None = None,
+        recorded_by: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        if confirmed_by_human is not True:
+            return _err(
+                "CONFIRMATION_REQUIRED",
+                "Human confirmation (confirmed_by_human=True) is required before updating commitment status.",
+            )
+        resolved_org, org_err = self._resolve_organization_key(organization_key)
+        if org_err is not None:
+            return org_err
+        assert resolved_org is not None
+        organization_key = resolved_org
+
+        if not isinstance(new_status, str) or new_status not in _VALID_COMMITMENT_TRANSITION_INPUTS:
+            return _err(
+                "INVALID_INPUT",
+                "new_status must be one of ('COMPLETED', 'CANCELLED', 'SUPERSEDED').",
+            )
+        if not isinstance(project_key, str) or not project_key.strip():
+            return _err("INVALID_INPUT", "project_key must be a non-empty string.")
+        if not isinstance(commitment_id, str) or not commitment_id.strip():
+            return _err("INVALID_INPUT", "commitment_id must be a non-empty string.")
+        if note is not None and not isinstance(note, str):
+            return _err("INVALID_INPUT", "note must be a string or null.")
+        if superseded_by_commitment_id is not None and (
+            not isinstance(superseded_by_commitment_id, str)
+            or not superseded_by_commitment_id.strip()
+        ):
+            return _err(
+                "INVALID_INPUT",
+                "superseded_by_commitment_id must be a non-empty string or null.",
+            )
+
+        effective_recorded_by = "human_reviewer" if recorded_by is None else recorded_by
+        if not isinstance(effective_recorded_by, str) or not effective_recorded_by.strip():
+            return _err("INVALID_INPUT", "recorded_by must be a non-empty string or null.")
+
+        if idempotency_key is None:
+            effective_idem = f"auto_{uuid.uuid4().hex[:16]}"
+        elif isinstance(idempotency_key, str) and idempotency_key.strip():
+            effective_idem = idempotency_key
+        else:
+            return _err("INVALID_INPUT", "idempotency_key must be a non-empty string or null.")
+
+        try:
+            proj = validate_tenant_identifier(project_key, "project_key")
+            existing = self._store.get_commitment(organization_key, proj, commitment_id)
+            if review_label is not None:
+                effective_label = validate_tenant_identifier(review_label, "review_label")
+            else:
+                labels = self._store.list_review_labels(organization_key, proj)
+                effective_label = labels[-1] if labels else existing.origin_review_label
+
+            target_status: Any = new_status.lower()
+            updated = self._store.transition_commitment_status(
+                organization_key=organization_key,
+                project_key=proj,
+                commitment_id=commitment_id,
+                review_label=effective_label,
+                to_status=target_status,
+                recorded_by=effective_recorded_by,
+                idempotency_key=effective_idem,
+                reason=note,
+                superseded_by_commitment_id=superseded_by_commitment_id,
+            )
+        except Exception as exc:
+            return self._map_store_error(
+                exc, organization_key=organization_key, project_key=project_key
+            )
+
+        payload = updated.to_dict()
+        payload["review_label"] = effective_label
+        if note is not None:
+            payload["note"] = note
+        if superseded_by_commitment_id is not None:
+            payload["superseded_by_commitment_id"] = superseded_by_commitment_id
+        return _ok(payload)
+
+    def record_finding_disposition(
+        self,
+        project_key: str = "",
+        review_label: str = "",
+        finding_id: str = "",
+        disposition: str = "",
+        confirmed_by_human: bool = False,
+        organization_key: str | None = None,
+        rationale: str | None = None,
+        recorded_by: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        if confirmed_by_human is not True:
+            return _err(
+                "CONFIRMATION_REQUIRED",
+                "Human confirmation (confirmed_by_human=True) is required before recording a finding disposition.",
+            )
+        resolved_org, org_err = self._resolve_organization_key(organization_key)
+        if org_err is not None:
+            return org_err
+        assert resolved_org is not None
+        organization_key = resolved_org
+
+        if not isinstance(disposition, str) or disposition not in VALID_FINDING_DISPOSITIONS:
+            return _err(
+                "INVALID_INPUT",
+                "disposition must be one of ('ACKNOWLEDGED', 'DISCUSSED', 'DEFERRED', 'RESOLVED').",
+            )
+        if not isinstance(finding_id, str) or not finding_id.strip():
+            return _err("INVALID_INPUT", "finding_id must be a non-empty string.")
+        if rationale is not None and not isinstance(rationale, str):
+            return _err("INVALID_INPUT", "rationale must be a string or null.")
+
+        effective_recorded_by = "human_reviewer" if recorded_by is None else recorded_by
+        if not isinstance(effective_recorded_by, str) or not effective_recorded_by.strip():
+            return _err("INVALID_INPUT", "recorded_by must be a non-empty string or null.")
+
+        if idempotency_key is None:
+            effective_idem = f"auto_{uuid.uuid4().hex[:16]}"
+        elif isinstance(idempotency_key, str) and idempotency_key.strip():
+            effective_idem = idempotency_key
+        else:
+            return _err("INVALID_INPUT", "idempotency_key must be a non-empty string or null.")
+
+        try:
+            snap = self._store.load_review_snapshot(
+                organization_key, project_key, review_label
+            )
+        except Exception as exc:
+            return self._map_store_error(
+                exc, organization_key=organization_key, project_key=project_key
+            )
+
+        proj = snap["projection"]
+        known_finding_ids = {
+            f.get("finding_id")
+            for f in proj.get("track_a_findings", [])
+        } | {
+            f.get("finding_id")
+            for f in proj.get("track_b_findings", [])
+        }
+        if finding_id not in known_finding_ids:
+            return _err(
+                "FINDING_NOT_FOUND",
+                f"Finding {finding_id!r} not found in snapshot {organization_key}/{project_key}/{review_label}.",
+            )
+
+        try:
+            disp_literal: Any = disposition
+            record = self._store.record_finding_disposition(
+                organization_key=organization_key,
+                project_key=project_key,
+                review_label=review_label,
+                finding_id=finding_id,
+                disposition=disp_literal,
+                recorded_by=effective_recorded_by,
+                idempotency_key=effective_idem,
+                rationale=rationale,
+            )
+        except Exception as exc:
+            return self._map_store_error(
+                exc, organization_key=organization_key, project_key=project_key
+            )
         return _ok(record.to_dict())

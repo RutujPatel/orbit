@@ -36,10 +36,17 @@ from shadow_orbit.validation import parse_aware_datetime
 
 _SAFE_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 VALID_DECISION_ORIGINS: frozenset[str] = frozenset({"FINDING_BACKED", "MANUAL"})
+VALID_FINDING_DISPOSITIONS: frozenset[str] = frozenset(
+    {"ACKNOWLEDGED", "DISCUSSED", "DEFERRED", "RESOLVED"}
+)
 
 
 class OrbitStoreError(ValueError):
     """Base error raised by LocalOrbitStore operations."""
+
+
+class CommitmentNotFoundError(OrbitStoreError):
+    """Raised when a requested commitment does not exist for the tenant/project."""
 
 
 class TenantIsolationError(OrbitStoreError):
@@ -215,9 +222,10 @@ class CommitmentTransitionRecord:
     recorded_by: str
     recorded_at: str
     idempotency_key: str
+    superseded_by_commitment_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "transition_id": self.transition_id,
             "commitment_id": self.commitment_id,
             "organization_key": self.organization_key,
@@ -230,6 +238,9 @@ class CommitmentTransitionRecord:
             "recorded_at": self.recorded_at,
             "idempotency_key": self.idempotency_key,
         }
+        if self.superseded_by_commitment_id is not None:
+            payload["superseded_by_commitment_id"] = self.superseded_by_commitment_id
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CommitmentTransitionRecord:
@@ -242,6 +253,52 @@ class CommitmentTransitionRecord:
             from_status=data["from_status"],
             to_status=data["to_status"],
             reason=data.get("reason"),
+            recorded_by=data["recorded_by"],
+            recorded_at=data["recorded_at"],
+            idempotency_key=data["idempotency_key"],
+            superseded_by_commitment_id=data.get("superseded_by_commitment_id"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class FindingDispositionRecord:
+    """Append-only human review disposition entry for an observed finding."""
+
+    disposition_id: str
+    organization_key: str
+    project_key: str
+    review_label: str
+    finding_id: str
+    disposition: str
+    rationale: str | None
+    recorded_by: str
+    recorded_at: str
+    idempotency_key: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "disposition_id": self.disposition_id,
+            "organization_key": self.organization_key,
+            "project_key": self.project_key,
+            "review_label": self.review_label,
+            "finding_id": self.finding_id,
+            "disposition": self.disposition,
+            "rationale": self.rationale,
+            "recorded_by": self.recorded_by,
+            "recorded_at": self.recorded_at,
+            "idempotency_key": self.idempotency_key,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FindingDispositionRecord:
+        return cls(
+            disposition_id=data["disposition_id"],
+            organization_key=data["organization_key"],
+            project_key=data["project_key"],
+            review_label=data["review_label"],
+            finding_id=data["finding_id"],
+            disposition=data["disposition"],
+            rationale=data.get("rationale"),
             recorded_by=data["recorded_by"],
             recorded_at=data["recorded_at"],
             idempotency_key=data["idempotency_key"],
@@ -854,6 +911,7 @@ class LocalOrbitStore:
         recorded_by: str,
         idempotency_key: str,
         reason: str | None = None,
+        superseded_by_commitment_id: str | None = None,
         recorded_at: datetime | str | None = None,
     ) -> CommitmentRecord:
         """Append a governed status transition (`open -> terminal`) without mutating history."""
@@ -864,6 +922,18 @@ class LocalOrbitStore:
             raise OrbitStoreError("commitment_id must be a non-empty string.")
         if reason is not None and not isinstance(reason, str):
             raise OrbitStoreError("reason must be a string or None.")
+        if superseded_by_commitment_id is not None:
+            if (
+                not isinstance(superseded_by_commitment_id, str)
+                or not superseded_by_commitment_id.strip()
+            ):
+                raise OrbitStoreError(
+                    "superseded_by_commitment_id must be a non-empty string when provided."
+                )
+            if superseded_by_commitment_id.strip() == commitment_id.strip():
+                raise OrbitStoreError(
+                    "superseded_by_commitment_id must differ from commitment_id."
+                )
         if to_status not in COMMITMENT_STATUSES or to_status == "open":
             raise OrbitStoreError(
                 f"Invalid target commitment transition status {to_status!r}; "
@@ -883,7 +953,7 @@ class LocalOrbitStore:
             if recorded_at is not None
             else None
         )
-        semantic_payload = {
+        semantic_payload: dict[str, Any] = {
             "organization_key": org,
             "project_key": proj,
             "commitment_id": commitment_id,
@@ -893,6 +963,8 @@ class LocalOrbitStore:
             "recorded_by": recorded_by,
             "recorded_at": explicit_ts,
         }
+        if superseded_by_commitment_id is not None:
+            semantic_payload["superseded_by_commitment_id"] = superseded_by_commitment_id
         payload_hash = _sha256_canonical(semantic_payload)
 
         for row in self._read_jsonl(trans_path, org, proj, proj_dir=proj_dir):
@@ -929,6 +1001,7 @@ class LocalOrbitStore:
             recorded_by=recorded_by,
             recorded_at=explicit_ts or _utc_now_iso(),
             idempotency_key=idempotency_key,
+            superseded_by_commitment_id=superseded_by_commitment_id,
         )
         self._append_jsonl(
             trans_path,
@@ -1005,9 +1078,121 @@ class LocalOrbitStore:
         for rec in self.list_commitments(organization_key, project_key):
             if rec.commitment_id == commitment_id:
                 return rec
-        raise OrbitStoreError(
+        raise CommitmentNotFoundError(
             f"Commitment {commitment_id!r} not found in {organization_key}/{project_key}."
         )
+
+    def record_finding_disposition(
+        self,
+        *,
+        organization_key: str,
+        project_key: str,
+        review_label: str,
+        finding_id: str,
+        disposition: Literal["ACKNOWLEDGED", "DISCUSSED", "DEFERRED", "RESOLVED"],
+        recorded_by: str,
+        idempotency_key: str,
+        rationale: str | None = None,
+        recorded_at: datetime | str | None = None,
+    ) -> FindingDispositionRecord:
+        """Append an immutable human disposition entry for an observed finding (S-024/S-026)."""
+        org = validate_tenant_identifier(organization_key, "organization_key")
+        proj = validate_tenant_identifier(project_key, "project_key")
+        label = validate_tenant_identifier(review_label, "review_label")
+        if not isinstance(finding_id, str) or not finding_id.strip():
+            raise OrbitStoreError("finding_id must be a non-empty string.")
+        if disposition not in VALID_FINDING_DISPOSITIONS:
+            raise OrbitStoreError(
+                f"Invalid finding disposition {disposition!r}; "
+                "must be one of ('ACKNOWLEDGED', 'DISCUSSED', 'DEFERRED', 'RESOLVED')."
+            )
+        if rationale is not None and not isinstance(rationale, str):
+            raise OrbitStoreError("rationale must be a string or None.")
+        if not isinstance(recorded_by, str) or not recorded_by.strip():
+            raise OrbitStoreError("recorded_by must be a non-empty string.")
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise OrbitStoreError("idempotency_key must be a non-empty string.")
+
+        explicit_ts = (
+            _normalize_timestamp(recorded_at, "recorded_at")
+            if recorded_at is not None
+            else None
+        )
+        semantic_payload = {
+            "organization_key": org,
+            "project_key": proj,
+            "review_label": label,
+            "finding_id": finding_id,
+            "disposition": disposition,
+            "rationale": rationale,
+            "recorded_by": recorded_by,
+            "recorded_at": explicit_ts,
+        }
+        payload_hash = _sha256_canonical(semantic_payload)
+
+        proj_dir = self._project_dir(org, proj)
+        disp_path = self._verified_ledger_file(
+            org, proj, "finding_dispositions.jsonl", create_dir=True
+        )
+        for row in self._read_jsonl(disp_path, org, proj, proj_dir=proj_dir):
+            if row.get("idempotency_key") == idempotency_key:
+                if row.get("payload_sha256") != payload_hash:
+                    raise IdempotencyConflictError(
+                        f"Idempotency key {idempotency_key!r} already used for a different disposition payload."
+                    )
+                return FindingDispositionRecord.from_dict(row)
+
+        disposition_id = "disp_" + _sha256_canonical(
+            {
+                "org": org,
+                "proj": proj,
+                "idempotency_key": idempotency_key,
+                "payload_sha256": payload_hash,
+            }
+        )[:16]
+        record = FindingDispositionRecord(
+            disposition_id=disposition_id,
+            organization_key=org,
+            project_key=proj,
+            review_label=label,
+            finding_id=finding_id,
+            disposition=disposition,
+            rationale=rationale,
+            recorded_by=recorded_by,
+            recorded_at=explicit_ts or _utc_now_iso(),
+            idempotency_key=idempotency_key,
+        )
+        self._append_jsonl(
+            disp_path,
+            {
+                **record.to_dict(),
+                "payload_sha256": payload_hash,
+            },
+            proj_dir=proj_dir,
+        )
+        return record
+
+    def list_finding_dispositions(
+        self,
+        organization_key: str,
+        project_key: str,
+        *,
+        review_label: str | None = None,
+        finding_id: str | None = None,
+    ) -> tuple[FindingDispositionRecord, ...]:
+        """List append-only finding disposition entries in chronological order."""
+        org = validate_tenant_identifier(organization_key, "organization_key")
+        proj = validate_tenant_identifier(project_key, "project_key")
+        proj_dir = self._project_dir(org, proj)
+        disp_path = self._verified_ledger_file(org, proj, "finding_dispositions.jsonl")
+        rows = self._read_jsonl(disp_path, org, proj, proj_dir=proj_dir)
+        records = [FindingDispositionRecord.from_dict(r) for r in rows]
+        if review_label is not None:
+            label = validate_tenant_identifier(review_label, "review_label")
+            records = [r for r in records if r.review_label == label]
+        if finding_id is not None:
+            records = [r for r in records if r.finding_id == finding_id]
+        return tuple(records)
 
     # ── Continuity Bridge to Cycle N+1 ──────────────────────────────────
 
