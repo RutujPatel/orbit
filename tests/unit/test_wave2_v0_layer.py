@@ -1238,7 +1238,7 @@ class TestV0McpServer:
         )
         assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
-        # tools/list returns all 6 TOOL_SCHEMAS
+        # tools/list returns all 8 TOOL_SCHEMAS
         list_resp = handle_jsonrpc_message(
             {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
             toolkit,
@@ -1247,7 +1247,7 @@ class TestV0McpServer:
         assert [t["name"] for t in list_resp["result"]["tools"]] == [
             t["name"] for t in TOOL_SCHEMAS
         ]
-        assert len(list_resp["result"]["tools"]) == 6
+        assert len(list_resp["result"]["tools"]) == 8
 
         # tools/call success
         call_resp = handle_jsonrpc_message(
