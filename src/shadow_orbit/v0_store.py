@@ -15,7 +15,7 @@ invariants:
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -110,6 +110,14 @@ def _operation_key(operation: str, provided: str | None, payload: dict[str, Any]
     return provided
 
 
+def _approver_fields(approved_by: str | None) -> dict[str, str]:
+    if approved_by is None:
+        return {}
+    if not isinstance(approved_by, str) or not approved_by.strip():
+        raise OrbitStoreError("approved_by must be a non-empty string or None.")
+    return {"approved_by": approved_by}
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -139,6 +147,7 @@ class DecisionRecord:
     recorded_by: str
     recorded_at: str
     idempotency_key: str
+    approved_by: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -152,6 +161,7 @@ class DecisionRecord:
             "recorded_by": self.recorded_by,
             "recorded_at": self.recorded_at,
             "idempotency_key": self.idempotency_key,
+            **_approver_fields(self.approved_by),
         }
 
     @classmethod
@@ -167,6 +177,7 @@ class DecisionRecord:
             recorded_by=data["recorded_by"],
             recorded_at=data["recorded_at"],
             idempotency_key=data["idempotency_key"],
+            approved_by=data.get("approved_by"),
         )
 
 
@@ -187,6 +198,7 @@ class CommitmentRecord:
     recorded_by: str
     created_at: str
     idempotency_key: str
+    approved_by: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -203,6 +215,7 @@ class CommitmentRecord:
             "recorded_by": self.recorded_by,
             "created_at": self.created_at,
             "idempotency_key": self.idempotency_key,
+            **_approver_fields(self.approved_by),
         }
 
     @classmethod
@@ -221,6 +234,7 @@ class CommitmentRecord:
             recorded_by=data["recorded_by"],
             created_at=data["created_at"],
             idempotency_key=data["idempotency_key"],
+            approved_by=data.get("approved_by"),
         )
 
 
@@ -240,6 +254,7 @@ class CommitmentTransitionRecord:
     recorded_at: str
     idempotency_key: str
     superseded_by_commitment_id: str | None = None
+    approved_by: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -254,6 +269,7 @@ class CommitmentTransitionRecord:
             "recorded_by": self.recorded_by,
             "recorded_at": self.recorded_at,
             "idempotency_key": self.idempotency_key,
+            **_approver_fields(self.approved_by),
         }
         if self.superseded_by_commitment_id is not None:
             payload["superseded_by_commitment_id"] = self.superseded_by_commitment_id
@@ -273,6 +289,7 @@ class CommitmentTransitionRecord:
             recorded_by=data["recorded_by"],
             recorded_at=data["recorded_at"],
             idempotency_key=data["idempotency_key"],
+            approved_by=data.get("approved_by"),
             superseded_by_commitment_id=data.get("superseded_by_commitment_id"),
         )
 
@@ -291,6 +308,7 @@ class FindingDispositionRecord:
     recorded_by: str
     recorded_at: str
     idempotency_key: str
+    approved_by: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -304,6 +322,7 @@ class FindingDispositionRecord:
             "recorded_by": self.recorded_by,
             "recorded_at": self.recorded_at,
             "idempotency_key": self.idempotency_key,
+            **_approver_fields(self.approved_by),
         }
 
     @classmethod
@@ -319,6 +338,7 @@ class FindingDispositionRecord:
             recorded_by=data["recorded_by"],
             recorded_at=data["recorded_at"],
             idempotency_key=data["idempotency_key"],
+            approved_by=data.get("approved_by"),
         )
 
 
@@ -739,6 +759,7 @@ class LocalOrbitStore:
         linked_entity_ids: list[str] | tuple[str, ...] | None = None,
         origin: Literal["FINDING_BACKED", "MANUAL"] | None = None,
         recorded_at: datetime | str | None = None,
+        approved_by: str | None = None,
     ) -> DecisionRecord:
         """Append an immutable human review decision with S-026 idempotency."""
         org = validate_tenant_identifier(organization_key, "organization_key")
@@ -781,6 +802,7 @@ class LocalOrbitStore:
             "recorded_by": recorded_by,
             "recorded_at": explicit_ts,
         }
+        semantic_payload.update(_approver_fields(approved_by))
         idempotency_key = _operation_key("record_decision", idempotency_key, semantic_payload)
         payload_hash = _sha256_canonical(semantic_payload)
 
@@ -821,6 +843,7 @@ class LocalOrbitStore:
                 linked_entity_ids=links,
                 origin=resolved_origin,
                 recorded_by=recorded_by,
+                approved_by=approved_by,
                 recorded_at=explicit_ts or _utc_now_iso(),
                 idempotency_key=idempotency_key,
             )
@@ -863,6 +886,7 @@ class LocalOrbitStore:
         origin_decision_id: str | None = None,
         verification_criteria: str | None = None,
         created_at: datetime | str | None = None,
+        approved_by: str | None = None,
     ) -> CommitmentRecord:
         """Append an immutable commitment creation entry with S-026 idempotency."""
         org = validate_tenant_identifier(organization_key, "organization_key")
@@ -902,6 +926,7 @@ class LocalOrbitStore:
             "recorded_by": recorded_by,
             "created_at": explicit_created_iso,
         }
+        semantic_payload.update(_approver_fields(approved_by))
         idempotency_key = _operation_key("create_commitment", idempotency_key, semantic_payload)
         payload_hash = _sha256_canonical(semantic_payload)
 
@@ -942,6 +967,7 @@ class LocalOrbitStore:
                 status="open",
                 verification_criteria=verification_criteria,
                 recorded_by=recorded_by,
+                approved_by=approved_by,
                 created_at=explicit_created_iso or _utc_now_iso(),
                 idempotency_key=idempotency_key,
             )
@@ -965,6 +991,7 @@ class LocalOrbitStore:
         reason: str | None = None,
         superseded_by_commitment_id: str | None = None,
         recorded_at: datetime | str | None = None,
+        approved_by: str | None = None,
     ) -> CommitmentRecord:
         """Append a governed status transition (`open -> terminal`) without mutating history."""
         org = validate_tenant_identifier(organization_key, "organization_key")
@@ -1017,6 +1044,7 @@ class LocalOrbitStore:
             }
             if superseded_by_commitment_id is not None:
                 semantic_payload["superseded_by_commitment_id"] = superseded_by_commitment_id
+            semantic_payload.update(_approver_fields(approved_by))
             idempotency_key = _operation_key("transition_commitment_status", idempotency_key, semantic_payload)
             payload_hash = _sha256_canonical(semantic_payload)
 
@@ -1055,6 +1083,7 @@ class LocalOrbitStore:
                 to_status=to_status,
                 reason=reason,
                 recorded_by=recorded_by,
+                approved_by=approved_by,
                 recorded_at=explicit_ts or _utc_now_iso(),
                 idempotency_key=idempotency_key,
                 superseded_by_commitment_id=superseded_by_commitment_id,
@@ -1107,21 +1136,7 @@ class LocalOrbitStore:
             rec = CommitmentRecord.from_dict(row)
             folded_status = latest_status_by_id.get(rec.commitment_id, rec.status)
             if folded_status != rec.status:
-                rec = CommitmentRecord(
-                    commitment_id=rec.commitment_id,
-                    organization_key=rec.organization_key,
-                    project_key=rec.project_key,
-                    origin_review_label=rec.origin_review_label,
-                    origin_decision_id=rec.origin_decision_id,
-                    summary=rec.summary,
-                    owner=rec.owner,
-                    due_at=rec.due_at,
-                    status=folded_status,
-                    verification_criteria=rec.verification_criteria,
-                    recorded_by=rec.recorded_by,
-                    created_at=rec.created_at,
-                    idempotency_key=rec.idempotency_key,
-                )
+                rec = replace(rec, status=folded_status)
             result.append(rec)
         return tuple(result)
 
@@ -1150,6 +1165,7 @@ class LocalOrbitStore:
         idempotency_key: str | None = None,
         rationale: str | None = None,
         recorded_at: datetime | str | None = None,
+        approved_by: str | None = None,
     ) -> FindingDispositionRecord:
         """Append an immutable human disposition entry for an observed finding (S-024/S-026)."""
         org = validate_tenant_identifier(organization_key, "organization_key")
@@ -1182,6 +1198,7 @@ class LocalOrbitStore:
             "recorded_by": recorded_by,
             "recorded_at": explicit_ts,
         }
+        semantic_payload.update(_approver_fields(approved_by))
         idempotency_key = _operation_key("record_finding_disposition", idempotency_key, semantic_payload)
         payload_hash = _sha256_canonical(semantic_payload)
 
@@ -1215,6 +1232,7 @@ class LocalOrbitStore:
                 disposition=disposition,
                 rationale=rationale,
                 recorded_by=recorded_by,
+                approved_by=approved_by,
                 recorded_at=explicit_ts or _utc_now_iso(),
                 idempotency_key=idempotency_key,
             )

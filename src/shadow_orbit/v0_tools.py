@@ -743,14 +743,20 @@ def _extract_pr_to_work_maps(
 
 
 class OrbitV0Toolkit:
-    """Governed 6-tool V0 assistant interface backed by LocalOrbitStore."""
+    """Governed 8-tool V0 assistant interface backed by LocalOrbitStore."""
 
     def __init__(
         self,
         store: LocalOrbitStore,
         *,
         default_organization_key: str | None = None,
+        authenticated_principal: str | None = None,
     ) -> None:
+        if authenticated_principal is not None and (
+            not isinstance(authenticated_principal, str) or not authenticated_principal.strip()
+        ):
+            raise ValueError("authenticated_principal must be a non-empty string or None.")
+        self._authenticated_principal = authenticated_principal
         self._store = store
         self._default_organization_key: str | None = (
             validate_tenant_identifier(default_organization_key, "organization_key")
@@ -903,7 +909,11 @@ class OrbitV0Toolkit:
                  for key, item in prepared_items.items()}
         for record in self._store.list_commitments(org, project):
             key = record.commitment_id
-            if key in items or not within_review(record.origin_review_label, record.created_at):
+            if key in items:
+                if record.approved_by is not None:
+                    items[key]["approved_by"] = record.approved_by
+                continue
+            if not within_review(record.origin_review_label, record.created_at):
                 continue
             item = record.to_dict()
             item.pop("idempotency_key")
@@ -1019,6 +1029,8 @@ class OrbitV0Toolkit:
             disp = latest_disps.get(f["finding_id"])
             if disp is not None:
                 row_a["disposition"] = disp.disposition
+                if disp.approved_by is not None:
+                    row_a["approved_by"] = disp.approved_by
             if include_project_key_tag and project_key:
                 row_a["project_key"] = project_key
             finding_summaries.append(row_a)
@@ -1037,6 +1049,8 @@ class OrbitV0Toolkit:
             disp = latest_disps.get(f["finding_id"])
             if disp is not None:
                 row_b["disposition"] = disp.disposition
+                if disp.approved_by is not None:
+                    row_b["approved_by"] = disp.approved_by
             if include_project_key_tag and project_key:
                 row_b["project_key"] = project_key
             finding_summaries.append(row_b)
@@ -1947,12 +1961,16 @@ class OrbitV0Toolkit:
             c_disp = curr_disps.get(fid)
             if c_disp is not None:
                 row["disposition"] = c_disp.disposition
+                if c_disp.approved_by is not None:
+                    row["approved_by"] = c_disp.approved_by
             return _tag_proj(row)
 
         def _attach_resolved_disp(row: dict[str, Any], pfid: str) -> dict[str, Any]:
             p_disp = prior_disps.get(pfid)
             if p_disp is not None:
                 row["disposition"] = p_disp.disposition
+                if p_disp.approved_by is not None:
+                    row["approved_by"] = p_disp.approved_by
                 row["prior_disposition"] = p_disp.disposition
             return _tag_proj(row)
 
@@ -1963,8 +1981,12 @@ class OrbitV0Toolkit:
             c_disp = curr_disps.get(cfid)
             if c_disp is not None:
                 row["disposition"] = c_disp.disposition
+                if c_disp.approved_by is not None:
+                    row["approved_by"] = c_disp.approved_by
             elif p_disp is not None:
                 row["disposition"] = p_disp.disposition
+                if p_disp.approved_by is not None:
+                    row["approved_by"] = p_disp.approved_by
             if p_disp is not None:
                 row["prior_disposition"] = p_disp.disposition
             return _tag_proj(row)
@@ -3368,6 +3390,17 @@ class OrbitV0Toolkit:
                 if ce_key not in seen_ce_ids:
                     seen_ce_ids.add(ce_key)
                     code_entities.append(ce)
+            try:
+                dispositions = self._latest_finding_dispositions(
+                    organization_key, snap["project_key"], review_label=review_label,
+                )
+            except OrbitStoreError as exc:
+                return self._map_store_error(exc)
+            for finding in (*part["track_a_findings"], *part["track_b_findings"]):
+                disposition = dispositions.get(finding["finding_id"])
+                if disposition is not None and disposition.approved_by is not None:
+                    finding["review_disposition"] = disposition.disposition
+                    finding["approved_by"] = disposition.approved_by
             compact_track_a_all.extend(part["track_a_findings"])
             compact_track_b_all.extend(part["track_b_findings"])
             compact_sup_b_all.extend(part["suppressed_track_b_evaluations"])
@@ -3618,6 +3651,7 @@ class OrbitV0Toolkit:
                 decision_statement=decision_statement,
                 recorded_by=recorded_by,
                 idempotency_key=idempotency_key,
+                approved_by=self._authenticated_principal,
                 linked_entity_ids=linked_entity_ids,
             )
         except Exception as exc:
@@ -3658,6 +3692,7 @@ class OrbitV0Toolkit:
                 due_at=due_at,
                 recorded_by=recorded_by,
                 idempotency_key=idempotency_key,
+                approved_by=self._authenticated_principal,
                 origin_decision_id=origin_decision_id,
                 verification_criteria=verification_criteria,
             )
@@ -3724,6 +3759,7 @@ class OrbitV0Toolkit:
                 to_status=target_status,
                 recorded_by=effective_recorded_by,
                 idempotency_key=idempotency_key,
+                approved_by=self._authenticated_principal,
                 reason=note,
                 superseded_by_commitment_id=superseded_by_commitment_id,
             )
@@ -3738,6 +3774,8 @@ class OrbitV0Toolkit:
 
         payload = updated.to_dict()
         payload["review_label"] = transition.review_label
+        if transition.approved_by is not None:
+            payload["approved_by"] = transition.approved_by
         if note is not None:
             payload["note"] = note
         if superseded_by_commitment_id is not None:
@@ -3814,6 +3852,7 @@ class OrbitV0Toolkit:
                 disposition=disp_literal,
                 recorded_by=effective_recorded_by,
                 idempotency_key=idempotency_key,
+                approved_by=self._authenticated_principal,
                 rationale=rationale,
             )
         except Exception as exc:
