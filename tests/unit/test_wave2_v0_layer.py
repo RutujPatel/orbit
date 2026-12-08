@@ -1378,7 +1378,7 @@ class TestWave2AdversarialHardening:
         with pytest.raises(ImmutableHistoryViolationError, match="tamper"):
             store.save_review_snapshot("sec-org", "GG", "2026-W06", proj)
 
-    def test_corrupted_jsonl_ledger_raises_immutability_violation_and_toolkit_conflict(
+    def test_corrupted_jsonl_ledger_raises_immutability_violation_and_toolkit_integrity_error(
         self, tmp_path: Path
     ):
         store = LocalOrbitStore(tmp_path)
@@ -1403,7 +1403,7 @@ class TestWave2AdversarialHardening:
             idempotency_key="dec-k1",
         )
         assert res["ok"] is False
-        assert res["error"]["code"] == "CONFLICT"
+        assert res["error"]["code"] == "INTEGRITY_ERROR"
 
         # 2. Non-dict JSON array line
         decisions_path.write_text("[1, 2, 3]\n", encoding="utf-8")

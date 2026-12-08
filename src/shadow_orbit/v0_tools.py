@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime
 from typing import Any
-import uuid
 
 from shadow_orbit.evidence_types import EntityRef, ProvenanceRef, SourceInstance
 from shadow_orbit.normalization import canonicalize_status_category
@@ -29,6 +28,7 @@ from shadow_orbit.v0_store import (
     ImmutableHistoryViolationError,
     LocalOrbitStore,
     OrbitStoreError,
+    OrbitStoreIntegrityError,
     SnapshotNotFoundError,
     TenantIsolationError,
     VALID_FINDING_DISPOSITIONS,
@@ -192,9 +192,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "default": "ALL",
                     "description": "Single project key or '*'/'ALL' (default) for full single-tenant portfolio summary.",
                 },
-                "review_label": {"type": "string"},
+                "review_label": {"type": ["string", "null"],
+                                 "description": "Defaults to the latest verified review cutoff."},
             },
-            "required": ["review_label"],
+            "required": [],
             "additionalProperties": False,
         },
     },
@@ -328,7 +329,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "decision_statement": {"type": "string"},
                 "recorded_by": {"type": "string"},
                 "confirmed_by_human": {"type": "boolean"},
-                "idempotency_key": {"type": "string"},
+                "idempotency_key": {"type": ["string", "null"]},
                 "linked_entity_ids": {
                     "type": ["array", "null"],
                     "items": {"type": "string"},
@@ -340,7 +341,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "decision_statement",
                 "recorded_by",
                 "confirmed_by_human",
-                "idempotency_key",
             ],
             "additionalProperties": False,
         },
@@ -348,7 +348,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "create_commitment",
         "description": (
-            "Persist a human-confirmed commitment record with idempotency_key (S-026). "
+            "Persist a human-confirmed commitment with a supplied or derived idempotency key (S-026). "
             "Requires confirmed_by_human=true (S-005), non-empty owner/summary, and aware ISO due_at."
         ),
         "inputSchema": {
@@ -362,7 +362,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "due_at": {"type": "string"},
                 "recorded_by": {"type": "string"},
                 "confirmed_by_human": {"type": "boolean"},
-                "idempotency_key": {"type": "string"},
+                "idempotency_key": {"type": ["string", "null"]},
                 "origin_decision_id": {"type": ["string", "null"]},
                 "verification_criteria": {"type": ["string", "null"]},
             },
@@ -374,7 +374,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "due_at",
                 "recorded_by",
                 "confirmed_by_human",
-                "idempotency_key",
             ],
             "additionalProperties": False,
         },
@@ -795,6 +794,8 @@ class OrbitV0Toolkit:
         organization_key: str | None = None,
         project_key: str | None = None,
     ) -> dict[str, Any]:
+        if isinstance(exc, OrbitStoreIntegrityError):
+            return _err("INTEGRITY_ERROR", f"Review history could not be verified. {exc}")
         if isinstance(exc, SnapshotNotFoundError):
             msg = str(exc)
             if organization_key and project_key:
@@ -802,7 +803,9 @@ class OrbitV0Toolkit:
                     labels = self._store.list_review_labels(
                         organization_key, project_key
                     )
-                except Exception:
+                except OrbitStoreIntegrityError as integrity_error:
+                    return self._map_store_error(integrity_error)
+                except (OSError, OrbitStoreError):
                     labels = []
                 msg = (
                     f"{msg} Available review labels for "
@@ -852,90 +855,136 @@ class OrbitV0Toolkit:
         """Return latest FindingDispositionRecord per finding_id for `(org, project, review_label)`."""
         if not organization_key or not project_key or not review_label:
             return {}
-        try:
-            records = self._store.list_finding_dispositions(
-                organization_key, project_key, review_label=review_label
-            )
-        except OrbitStoreError:
-            return {}
+        records = self._store.list_finding_dispositions(
+            organization_key, project_key, review_label=review_label
+        )
         latest: dict[str, Any] = {}
         for rec in records:
             latest[rec.finding_id] = rec
         return latest
 
-    def _overlay_live_commitments(
-        self,
-        snap: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Apply bounded append-only ledger transitions onto a snapshot's commitments section."""
-        proj = snap["projection"]
-        commitments = proj.get("commitments") or {}
-        review_meta = proj.get("review") or {}
-        org = str(snap.get("organization_key") or review_meta.get("organization_key") or "")
-        pk = str(review_meta.get("project_key") or snap.get("project_key") or "")
-        snap_label = str(review_meta.get("label") or snap.get("review_label") or "")
-
-        raw_items = [dict(item) for item in commitments.get("items", [])]
-        if not org or not pk or not snap_label or not raw_items:
-            return {
-                "total_count": commitments.get("total_count", len(raw_items)),
-                "open_count": commitments.get("open_count", 0),
-                "overdue_open_count": commitments.get("overdue_open_count", 0),
-                "completed_count": commitments.get("completed_count", 0),
-                "cancelled_count": commitments.get("cancelled_count", 0),
-                "superseded_count": commitments.get("superseded_count", 0),
-                "items": raw_items,
-            }
-
-        try:
-            transitions = self._store._load_commitment_transitions(org, pk)
-            label_to_cutoff = self._store._snapshot_review_cutoffs(org, pk)
-        except OrbitStoreError:
-            transitions = []
-            label_to_cutoff = {}
-
-        snap_cutoff = _parse_optional_cutoff(proj) or label_to_cutoff.get(snap_label)
-        latest_status_for_snap: dict[str, str] = {}
-        for tr in transitions:
-            within = False
-            if tr.review_label == snap_label:
-                within = True
-            elif snap_cutoff is not None and tr.review_label in label_to_cutoff:
-                within = label_to_cutoff[tr.review_label] <= snap_cutoff
-            elif snap_cutoff is not None:
-                try:
-                    within = (
-                        parse_aware_datetime(tr.recorded_at, "tr.recorded_at")
-                        <= snap_cutoff
-                    )
-                except ValueError:
-                    within = tr.review_label <= snap_label
-            else:
-                within = tr.review_label <= snap_label
-            if within:
-                latest_status_for_snap[tr.commitment_id] = tr.to_status
-
-        counts = {"open": 0, "completed": 0, "cancelled": 0, "superseded": 0}
-        overdue_open_count = 0
-        for item in raw_items:
-            cid = str(item.get("external_key") or "")
-            status = latest_status_for_snap.get(cid, str(item.get("status_at_preparation") or "open"))
-            item["status_at_preparation"] = status
-            counts[status] = counts.get(status, 0) + 1
-            overdue = bool(item.get("overdue", False)) and status == "open"
-            item["overdue"] = overdue
-            if overdue:
-                overdue_open_count += 1
-
-        return {
-            "total_count": len(raw_items),
-            "open_count": counts["open"],
-            "overdue_open_count": overdue_open_count,
-            "completed_count": counts["completed"],
-            "cancelled_count": counts["cancelled"],
-            "superseded_count": counts["superseded"],
-            "items": raw_items,
+    def _review_history(self, snap: dict[str, Any]) -> dict[str, Any]:
+        """Read the frozen preparation state and the ledger for the selected review."""
+        projection = snap["projection"]
+        org, project, label = (snap[key] for key in ("organization_key", "project_key", "review_label"))
+        prepared = projection.get("commitments") or {}
+        prepared_items = {item["external_key"]: item for item in prepared.get("items", [])}
+        prepared_decisions = {
+            item["decision_id"]: item for item in snap.get("prepared_decisions", [])
         }
+        prepared_decisions.update({
+            item["decision_id"]: item for item in projection.get("decisions", [])
+        })
+        decisions = dict(prepared_decisions)
+        decisions.update({
+            record.decision_id: record.to_dict()
+            for record in self._store.list_decisions(org, project, review_label=label)
+        })
+        self._store.list_finding_dispositions(org, project, review_label=label)
+        cutoffs = self._store._snapshot_review_cutoffs(org, project)
+        cutoff = cutoffs.get(label)
+
+        def within_review(event_label: str, event_at: str) -> bool:
+            if event_label == label:
+                return True
+            if cutoff is None:
+                return False
+            event_cutoff = cutoffs.get(event_label)
+            if event_cutoff is not None:
+                return (event_cutoff, event_label) <= (cutoff, label)
+            return parse_aware_datetime(event_at, "ledger timestamp") <= cutoff
+
+        transitions = {
+            transition.commitment_id: transition
+            for transition in self._store._load_commitment_transitions(org, project)
+            if within_review(transition.review_label, transition.recorded_at)
+        }
+        items = {key: dict(item, status=item["status_at_preparation"])
+                 for key, item in prepared_items.items()}
+        for record in self._store.list_commitments(org, project):
+            key = record.commitment_id
+            if key in items or not within_review(record.origin_review_label, record.created_at):
+                continue
+            item = record.to_dict()
+            item.pop("idempotency_key")
+            items[key] = dict(item, external_key=key, status="open", status_at_preparation=None)
+
+        counts = dict.fromkeys(
+            ("total_count", "open_count", "completed_count", "cancelled_count",
+             "superseded_count", "overdue_open_count"), 0,
+        )
+        updated = []
+        for key, item in sorted(items.items()):
+            transition = transitions.get(key)
+            if transition is not None:
+                item["status"] = transition.to_status
+                event = transition.to_dict()
+                event.pop("idempotency_key")
+                item["latest_transition"] = event
+            due_at = item.get("due_at")
+            item["overdue"] = item["status"] == "open" and (
+                parse_aware_datetime(due_at, "commitment due_at") < cutoff
+                if due_at is not None and cutoff is not None else bool(item.get("overdue"))
+            )
+            counts["total_count"] += 1
+            counts[f'{item["status"]}_count'] += 1
+            counts["overdue_open_count"] += int(item["overdue"])
+            if item["status"] != item["status_at_preparation"]:
+                updated.append(item)
+        return {
+            "commitment_counts": counts,
+            "commitments": list(items.values()),
+            "decisions": list(decisions.values()),
+            "at_preparation": {
+                "commitment_counts": {key: prepared.get(key, 0) for key in counts},
+                "decision_count": len(prepared_decisions),
+            },
+            "recorded_since_preparation": {
+                "commitments": updated,
+                "decisions": [row for key, row in decisions.items() if key not in prepared_decisions],
+            },
+        }
+
+    @staticmethod
+    def _combine_review_history(
+        histories: list[dict[str, Any]],
+        *,
+        portfolio: bool,
+        limit: int,
+        offset: int = 0,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        metadata: dict[str, Any] = {}
+
+        def aggregate(section: str, rows: list[dict[str, Any]], collection: str) -> list[dict[str, Any]]:
+            items = [item for row in rows for item in row[section]]
+            if portfolio:
+                # Keep a stable order even when different project ledgers contain equal timestamps.
+                items.sort(key=lambda item: (item.get("project_key") or "", item.get("external_key")
+                                             or item.get("decision_id") or ""))
+            page, metadata[collection] = truncate_list(items, limit, offset=offset)
+            return page
+
+        prepared = [row["at_preparation"] for row in histories]
+        recorded = [row["recorded_since_preparation"] for row in histories]
+        count_keys = ("total_count", "open_count", "completed_count", "cancelled_count",
+                      "superseded_count", "overdue_open_count")
+        return {
+            "commitment_counts": {
+                key: sum(row["commitment_counts"][key] for row in histories) for key in count_keys
+            },
+            "commitments": aggregate("commitments", histories, "commitments"),
+            "decisions": aggregate("decisions", histories, "decisions"),
+            "at_preparation": {
+                "commitment_counts": {
+                    key: sum(row["commitment_counts"][key] for row in prepared) for key in count_keys
+                },
+                "decision_count": sum(row["decision_count"] for row in prepared),
+            },
+            "recorded_since_preparation": {
+                "commitments": aggregate("commitments", recorded, "commitments_since_preparation"),
+                "decisions": aggregate("decisions", recorded, "decisions_since_preparation"),
+            },
+        }, metadata
 
     def _summarize_single_snapshot(
         self,
@@ -992,7 +1041,11 @@ class OrbitV0Toolkit:
                 row_b["project_key"] = project_key
             finding_summaries.append(row_b)
 
-        commitments = self._overlay_live_commitments(snap)
+        history = self._review_history(snap)
+        if apply_caps:
+            history, history_meta = self._combine_review_history(
+                [history], portfolio=False, limit=DEFAULT_BOUNDED_LIST_CAP,
+            )
         limitations = proj.get("limitations", {})
 
         by_status: dict[str, int] = {}
@@ -1319,6 +1372,7 @@ class OrbitV0Toolkit:
             )
             truncation = build_truncation_summary(
                 {
+                    **history_meta,
                     "work_item_digest": digest_meta,
                     "pull_request_summaries": pr_meta,
                     "unresolved_reference_summary": unres_meta,
@@ -1370,14 +1424,7 @@ class OrbitV0Toolkit:
             "unresolved_reference_summary": unresolved_reference_summary,
             "suppressed_track_b_summaries": suppressed_track_b_summaries,
             "finding_summaries": finding_summaries_out,
-            "commitment_counts": {
-                "total_count": commitments.get("total_count", 0),
-                "open_count": commitments.get("open_count", 0),
-                "overdue_open_count": commitments.get("overdue_open_count", 0),
-                "completed_count": commitments.get("completed_count", 0),
-                "cancelled_count": commitments.get("cancelled_count", 0),
-                "superseded_count": commitments.get("superseded_count", 0),
-            },
+            **history,
             "limitation_counts": {
                 "condition_count": limitations.get("condition_count", 0),
                 "quarantined_record_count": limitations.get("quarantined_record_count", 0),
@@ -1410,17 +1457,33 @@ class OrbitV0Toolkit:
         self,
         organization_key: str | None = None,
         project_key: str = "ALL",
-        review_label: str = "",
+        review_label: str | None = None,
     ) -> dict[str, Any]:
         resolved_org, org_err = self._resolve_organization_key(organization_key)
         if org_err is not None:
             return org_err
         assert resolved_org is not None
         organization_key = resolved_org
-        if not isinstance(review_label, str) or not review_label.strip():
-            return _err("INVALID_INPUT", "review_label must be a non-empty string.")
         if project_key is None or not str(project_key).strip():
             project_key = "ALL"
+        if review_label is None:
+            try:
+                if _is_portfolio_project_key(project_key):
+                    dated = [
+                        (cutoff, label)
+                        for pk in self._store.list_projects(organization_key)
+                        for label, cutoff in self._store._snapshot_review_cutoffs(organization_key, pk).items()
+                        if cutoff is not None
+                    ]
+                    review_label = max(dated)[1] if dated else None
+                else:
+                    review_label = self._store.latest_review_label(organization_key, project_key)
+            except Exception as exc:
+                return self._map_store_error(exc)
+            if review_label is None:
+                return _err("NOT_FOUND", "No dated review snapshot is available.")
+        if not isinstance(review_label, str) or not review_label.strip():
+            return _err("INVALID_INPUT", "review_label must be a non-empty string.")
         if _is_portfolio_project_key(project_key):
             try:
                 snaps = self._load_portfolio_snapshots(organization_key, review_label)
@@ -1445,7 +1508,7 @@ class OrbitV0Toolkit:
             merged_prio: dict[str, int] = {}
             merged_pb: dict[str, int] = {}
             merged_facts: dict[str, Any] = {}
-            merged_commits: dict[str, int] = {}
+            histories: list[dict[str, Any]] = []
             merged_limits: dict[str, int] = {}
             merged_code_counts: dict[str, int] = {
                 "pull_requests_total": 0,
@@ -1463,9 +1526,13 @@ class OrbitV0Toolkit:
             first_review: dict[str, Any] | None = None
             first_cov: dict[str, Any] | None = None
             for pk in sorted(snaps):
-                part = self._summarize_single_snapshot(
-                    snaps[pk], include_project_key_tag=True, apply_caps=False
-                )
+                try:
+                    part = self._summarize_single_snapshot(
+                        snaps[pk], include_project_key_tag=True, apply_caps=False
+                    )
+                except OrbitStoreError as exc:
+                    return self._map_store_error(exc)
+                histories.append(part)
                 if first_review is None:
                     first_review = dict(part["review"])
                     first_cov = dict(part["source_coverage"])
@@ -1482,7 +1549,6 @@ class OrbitV0Toolkit:
                     (merged_cat, part["work_item_breakdowns"]["by_status_category"]),
                     (merged_prio, part["work_item_breakdowns"]["by_priority"]),
                     (merged_pb, part["work_item_breakdowns"]["by_priority_band"]),
-                    (merged_commits, part["commitment_counts"]),
                     (merged_limits, part["limitation_counts"]),
                 ):
                     for k, v in src.items():
@@ -1553,8 +1619,12 @@ class OrbitV0Toolkit:
                 DEFAULT_BOUNDED_LIST_CAP,
             )
 
+            history, history_meta = self._combine_review_history(
+                histories, portfolio=True, limit=DEFAULT_BOUNDED_LIST_CAP,
+            )
             portfolio_truncation = build_truncation_summary(
                 {
+                    **history_meta,
                     "work_item_digest": digest_meta,
                     "pull_request_summaries": pr_meta,
                     "unresolved_reference_summary": unres_meta,
@@ -1600,7 +1670,7 @@ class OrbitV0Toolkit:
                 "unresolved_reference_summary": unres_out,
                 "suppressed_track_b_summaries": sup_b_out,
                 "finding_summaries": findings_out,
-                "commitment_counts": merged_commits,
+                **history,
                 "limitation_counts": merged_limits,
                 "truncation": portfolio_truncation,
             }
@@ -1623,7 +1693,10 @@ class OrbitV0Toolkit:
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
-        return _ok(self._summarize_single_snapshot(snap, sibling_projects=siblings or None))
+        try:
+            return _ok(self._summarize_single_snapshot(snap, sibling_projects=siblings or None))
+        except OrbitStoreError as exc:
+            return self._map_store_error(exc)
 
     def get_finding_evidence(
         self,
@@ -2032,15 +2105,15 @@ class OrbitV0Toolkit:
                     }, prior_b[key]["finding_id"], curr_b[key]["finding_id"])
                 )
 
-        prior_live_c = self._overlay_live_commitments(prior_snap)
-        curr_live_c = self._overlay_live_commitments(current_snap)
+        prior_live_c = self._review_history(prior_snap)
+        curr_live_c = self._review_history(current_snap)
         prior_c = {
             c["external_key"]: c
-            for c in prior_live_c.get("items", [])
+            for c in prior_live_c["commitments"]
         }
         curr_c = {
             c["external_key"]: c
-            for c in curr_live_c.get("items", [])
+            for c in curr_live_c["commitments"]
         }
         commitment_progression: list[dict[str, Any]] = []
         for cid in sorted(set(prior_c) | set(curr_c)):
@@ -2052,10 +2125,10 @@ class OrbitV0Toolkit:
                     "origin_review_label": (c_entry or p_entry)["origin_review_label"],  # type: ignore[index]
                     "summary": (c_entry or p_entry)["summary"],  # type: ignore[index]
                     "prior_status": (
-                        p_entry["status_at_preparation"] if p_entry is not None else None
+                        p_entry["status"] if p_entry is not None else None
                     ),
                     "current_status": (
-                        c_entry["status_at_preparation"] if c_entry is not None else None
+                        c_entry["status"] if c_entry is not None else None
                     ),
                     "overdue_in_current": (
                         c_entry.get("overdue", False) if c_entry is not None else False
@@ -2165,16 +2238,19 @@ class OrbitV0Toolkit:
             per_project: dict[str, Any] = {}
 
             for pk in all_pks:
-                sub = self._compare_single_project_snaps(
-                    prior_snap=prior_snaps[pk],
-                    current_snap=curr_snaps[pk],
-                    organization_key=organization_key,
-                    project_key=pk,
-                    prior_review_label=prior_review_label,
-                    current_review_label=current_review_label,
-                    include_project_key_tag=True,
-                    apply_caps=False,
-                )
+                try:
+                    sub = self._compare_single_project_snaps(
+                        prior_snap=prior_snaps[pk],
+                        current_snap=curr_snaps[pk],
+                        organization_key=organization_key,
+                        project_key=pk,
+                        prior_review_label=prior_review_label,
+                        current_review_label=current_review_label,
+                        include_project_key_tag=True,
+                        apply_caps=False,
+                    )
+                except OrbitStoreError as exc:
+                    return self._map_store_error(exc)
                 modes.add(sub["comparison_mode"])
                 all_deltas.extend(sub["work_item_deltas"])
                 all_open.extend(sub["still_open_items"])
@@ -2257,17 +2333,20 @@ class OrbitV0Toolkit:
                 exc, organization_key=organization_key, project_key=project_key
             )
 
-        return _ok(
-            self._compare_single_project_snaps(
-                prior_snap=prior_snap,
-                current_snap=current_snap,
-                organization_key=organization_key,
-                project_key=project_key,
-                prior_review_label=prior_review_label,
-                current_review_label=current_review_label,
-                sibling_projects=siblings or None,
+        try:
+            return _ok(
+                self._compare_single_project_snaps(
+                    prior_snap=prior_snap,
+                    current_snap=current_snap,
+                    organization_key=organization_key,
+                    project_key=project_key,
+                    prior_review_label=prior_review_label,
+                    current_review_label=current_review_label,
+                    sibling_projects=siblings or None,
+                )
             )
-        )
+        except OrbitStoreError as exc:
+            return self._map_store_error(exc)
 
     @staticmethod
     def _fallback_snapshot_work_item_deltas(
@@ -3373,6 +3452,14 @@ class OrbitV0Toolkit:
             if status != "OBSERVED"
         }
 
+        try:
+            histories = [self._review_history(snap) for snap in snaps_ordered]
+        except OrbitStoreError as exc:
+            return self._map_store_error(exc)
+        history, history_meta = self._combine_review_history(
+            histories, portfolio=is_portfolio, limit=limit, offset=offset,
+        )
+
         work_items_page, work_items_meta = truncate_list(compact_work_items_all, limit, offset=offset)
         code_entities_page, code_entities_meta = truncate_list(code_entities, limit, offset=offset)
         track_a_page, track_a_meta = truncate_list(compact_track_a_all, limit, offset=offset)
@@ -3383,6 +3470,7 @@ class OrbitV0Toolkit:
         unresolved_page, unresolved_meta = truncate_list(compact_unresolved_all, limit, offset=offset)
 
         raw_collections = {
+            **history_meta,
             "work_items": work_items_meta,
             "code_entities": code_entities_meta,
             "track_a_findings": track_a_meta,
@@ -3467,6 +3555,7 @@ class OrbitV0Toolkit:
                 "unconfirmed_mentions_excluded_count": excluded_mentions_total,
             },
             "unresolved_references": unresolved_page,
+            **history,
             "evidence_boundaries": {
                 "jira_status": cov["jira_status"],
                 "github_status": cov["github_status"],
@@ -3500,7 +3589,7 @@ class OrbitV0Toolkit:
         decision_statement: str = "",
         recorded_by: str = "",
         confirmed_by_human: bool = False,
-        idempotency_key: str = "",
+        idempotency_key: str | None = None,
         linked_entity_ids: list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         if confirmed_by_human is not True:
@@ -3545,7 +3634,7 @@ class OrbitV0Toolkit:
         due_at: str | datetime = "",
         recorded_by: str = "",
         confirmed_by_human: bool = False,
-        idempotency_key: str = "",
+        idempotency_key: str | None = None,
         origin_decision_id: str | None = None,
         verification_criteria: str | None = None,
     ) -> dict[str, Any]:
@@ -3624,33 +3713,23 @@ class OrbitV0Toolkit:
         if not isinstance(effective_recorded_by, str) or not effective_recorded_by.strip():
             return _err("INVALID_INPUT", "recorded_by must be a non-empty string or null.")
 
-        if idempotency_key is None:
-            effective_idem = f"auto_{uuid.uuid4().hex[:16]}"
-        elif isinstance(idempotency_key, str) and idempotency_key.strip():
-            effective_idem = idempotency_key
-        else:
-            return _err("INVALID_INPUT", "idempotency_key must be a non-empty string or null.")
-
         try:
             proj = validate_tenant_identifier(project_key, "project_key")
-            existing = self._store.get_commitment(organization_key, proj, commitment_id)
-            if review_label is not None:
-                effective_label = validate_tenant_identifier(review_label, "review_label")
-            else:
-                labels = self._store.list_review_labels(organization_key, proj)
-                effective_label = labels[-1] if labels else existing.origin_review_label
-
             target_status: Any = new_status.lower()
             updated = self._store.transition_commitment_status(
                 organization_key=organization_key,
                 project_key=proj,
                 commitment_id=commitment_id,
-                review_label=effective_label,
+                review_label=review_label,
                 to_status=target_status,
                 recorded_by=effective_recorded_by,
-                idempotency_key=effective_idem,
+                idempotency_key=idempotency_key,
                 reason=note,
                 superseded_by_commitment_id=superseded_by_commitment_id,
+            )
+            transition = next(
+                row for row in self._store._load_commitment_transitions(organization_key, proj)
+                if row.commitment_id == updated.commitment_id
             )
         except Exception as exc:
             return self._map_store_error(
@@ -3658,7 +3737,7 @@ class OrbitV0Toolkit:
             )
 
         payload = updated.to_dict()
-        payload["review_label"] = effective_label
+        payload["review_label"] = transition.review_label
         if note is not None:
             payload["note"] = note
         if superseded_by_commitment_id is not None:
@@ -3702,13 +3781,6 @@ class OrbitV0Toolkit:
         if not isinstance(effective_recorded_by, str) or not effective_recorded_by.strip():
             return _err("INVALID_INPUT", "recorded_by must be a non-empty string or null.")
 
-        if idempotency_key is None:
-            effective_idem = f"auto_{uuid.uuid4().hex[:16]}"
-        elif isinstance(idempotency_key, str) and idempotency_key.strip():
-            effective_idem = idempotency_key
-        else:
-            return _err("INVALID_INPUT", "idempotency_key must be a non-empty string or null.")
-
         try:
             snap = self._store.load_review_snapshot(
                 organization_key, project_key, review_label
@@ -3741,7 +3813,7 @@ class OrbitV0Toolkit:
                 finding_id=finding_id,
                 disposition=disp_literal,
                 recorded_by=effective_recorded_by,
-                idempotency_key=effective_idem,
+                idempotency_key=idempotency_key,
                 rationale=rationale,
             )
         except Exception as exc:

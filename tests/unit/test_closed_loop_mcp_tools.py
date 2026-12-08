@@ -393,7 +393,8 @@ class TestUpdateCommitmentStatus:
         summ = toolkit.get_review_summary(project_key="CORE", review_label="2026-W07")
         assert summ["ok"] is True
         counts = summ["data"]["commitment_counts"]
-        assert counts["open_count"] == 1
+        assert counts["open_count"] == 2  # Carry-forward plus the replacement created for this review.
+        assert summ["data"]["at_preparation"]["commitment_counts"]["open_count"] == 4
         assert counts["completed_count"] == 1
         assert counts["cancelled_count"] == 1
         assert counts["superseded_count"] == 1

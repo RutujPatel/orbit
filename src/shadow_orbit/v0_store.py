@@ -14,15 +14,20 @@ invariants:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
+import threading
 from typing import Any, Literal
+from weakref import WeakValueDictionary
 
 from shadow_orbit.human_state import (
     CONTRACT_VERSION as HUMAN_STATE_CONTRACT_VERSION,
@@ -55,6 +60,10 @@ class TenantIsolationError(OrbitStoreError):
 
 class ImmutableHistoryViolationError(OrbitStoreError):
     """Raised when attempting to overwrite or mutate immutable historical state."""
+
+
+class OrbitStoreIntegrityError(ImmutableHistoryViolationError):
+    """Raised when persisted history cannot be verified."""
 
 
 class IdempotencyConflictError(OrbitStoreError):
@@ -91,6 +100,14 @@ def _canonical_json_bytes(value: Any) -> bytes:
 
 def _sha256_canonical(value: Any) -> str:
     return hashlib.sha256(_canonical_json_bytes(value)).hexdigest()
+
+
+def _operation_key(operation: str, provided: str | None, payload: dict[str, Any]) -> str:
+    if provided is None:
+        return "auto_" + _sha256_canonical({"operation": operation, "payload": payload})
+    if not isinstance(provided, str) or not provided.strip():
+        raise OrbitStoreError("idempotency_key must be a non-empty string or None.")
+    return provided
 
 
 def _utc_now_iso() -> str:
@@ -305,6 +322,12 @@ class FindingDispositionRecord:
         )
 
 
+# Use the resolved project directory to share the lock across store instances.
+_PROJECT_LOCKS: WeakValueDictionary = WeakValueDictionary()
+_PROJECT_LOCKS_GUARD = threading.Lock()
+
+
+
 class LocalOrbitStore:
     """Tenant-scoped, append-only, immutable local JSON persistence store."""
 
@@ -323,6 +346,26 @@ class LocalOrbitStore:
         if not candidate.is_relative_to(self._root):
             raise TenantIsolationError("Resolved project directory escapes store root.")
         return candidate
+
+    @contextmanager
+    def _project_write_lock(self, organization_key: str, project_key: str):
+        project = self._project_dir(organization_key, project_key)
+        with _PROJECT_LOCKS_GUARD:
+            lock = _PROJECT_LOCKS.get(project)
+            if lock is None:
+                lock = threading.RLock()
+                _PROJECT_LOCKS[project] = lock
+        with lock:
+            project.mkdir(parents=True, exist_ok=True)
+            path = project / ".lock"
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OrbitStoreIntegrityError("Project lock must be a regular file.")
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                os.close(fd)
 
     def _snapshot_path(
         self,
@@ -380,9 +423,10 @@ class LocalOrbitStore:
             if not resolved.is_relative_to(proj_dir.resolve()):
                 raise TenantIsolationError("Ledger write path escapes project tenant boundary.")
         path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(line)
+        row = {**record, "content_sha256": _sha256_canonical(record)}
+        with path.open("ab") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            handle.write(_canonical_json_bytes(row) + b"\n")
 
     def _read_jsonl(
         self,
@@ -399,29 +443,30 @@ class LocalOrbitStore:
         if not path.exists():
             return []
         entries: list[dict[str, Any]] = []
-        with path.open("r", encoding="utf-8") as handle:
-            for line_no, raw_line in enumerate(handle, start=1):
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                try:
-                    row = json.loads(stripped)
-                except json.JSONDecodeError as exc:
-                    raise ImmutableHistoryViolationError(
-                        f"Corrupted JSONL record in {path.name}:{line_no}."
-                    ) from exc
-                if not isinstance(row, dict):
-                    raise ImmutableHistoryViolationError(
-                        f"Malformed non-object JSONL record in {path.name}:{line_no}."
-                    )
-                if (
-                    row.get("organization_key") != organization_key
-                    or row.get("project_key") != project_key
-                ):
-                    raise TenantIsolationError(
-                        f"Cross-tenant record detected in {path.name}:{line_no}."
-                    )
-                entries.append(row)
+        try:
+            with path.open("rb") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+                for line_no, raw_line in enumerate(handle, start=1):
+                    location = f"{path.name}:{line_no}"
+                    try:
+                        if not raw_line.endswith(b"\n"):
+                            raise ValueError("Ledger row is missing its terminator.")
+                        row = json.loads(raw_line.decode("utf-8"))
+                    except ValueError as exc:
+                        raise OrbitStoreIntegrityError(f"Corrupted JSONL record in {location}.") from exc
+                    if not isinstance(row, dict):
+                        raise OrbitStoreIntegrityError(f"Malformed non-object JSONL record in {location}.")
+                    if (
+                        row.get("organization_key") != organization_key
+                        or row.get("project_key") != project_key
+                    ):
+                        raise TenantIsolationError(f"Cross-tenant record detected in {location}.")
+                    digest = row.pop("content_sha256", None)
+                    if digest != _sha256_canonical(row):
+                        raise OrbitStoreIntegrityError(f"Ledger SHA-256 verification failed in {location}.")
+                    entries.append(row)
+        except OSError as exc:
+            raise OrbitStoreIntegrityError(f"Cannot read ledger {path.name}.") from exc
         return entries
 
     @staticmethod
@@ -433,7 +478,7 @@ class LocalOrbitStore:
     ) -> dict[str, Any]:
         """Verify snapshot schema, tenant isolation, and SHA-256 content digest."""
         if not isinstance(envelope, dict):
-            raise ImmutableHistoryViolationError("Snapshot envelope must be a JSON object.")
+            raise OrbitStoreIntegrityError("Snapshot envelope must be a JSON object.")
 
         if (
             envelope.get("organization_key") != organization_key
@@ -454,13 +499,13 @@ class LocalOrbitStore:
         )
         missing = [k for k in required_keys if k not in envelope]
         if missing:
-            raise ImmutableHistoryViolationError(
+            raise OrbitStoreIntegrityError(
                 f"Snapshot envelope missing required integrity fields: {missing}."
             )
 
         recorded_sha = envelope.get("content_sha256")
         if not isinstance(recorded_sha, str) or not recorded_sha:
-            raise ImmutableHistoryViolationError(
+            raise OrbitStoreIntegrityError(
                 "Snapshot envelope has missing or invalid content_sha256."
             )
 
@@ -472,9 +517,11 @@ class LocalOrbitStore:
             "evidence_bundle": envelope["evidence_bundle"],
             "fixtures_by_id": envelope["fixtures_by_id"],
         }
+        if "prepared_decisions" in envelope:
+            payload_body["prepared_decisions"] = envelope["prepared_decisions"]
         computed_sha = _sha256_canonical(payload_body)
         if computed_sha != recorded_sha:
-            raise ImmutableHistoryViolationError(
+            raise OrbitStoreIntegrityError(
                 f"Snapshot tamper detected for {organization_key}/{project_key}/{review_label}: "
                 f"expected sha256={recorded_sha}, computed sha256={computed_sha}."
             )
@@ -523,56 +570,64 @@ class LocalOrbitStore:
             "evidence_bundle": evidence_bundle_dict,
             "fixtures_by_id": fixtures_by_id,
         }
-        digest = _sha256_canonical(payload_body)
-
-        snapshot_path = self._snapshot_path(org, proj, label)
-        if snapshot_path.exists():
-            try:
-                existing_raw = json.loads(snapshot_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
-                raise ImmutableHistoryViolationError(
-                    f"Existing snapshot {org}/{proj}/{label} is corrupted JSON."
-                ) from exc
-            existing = self._verify_snapshot_envelope(existing_raw, org, proj, label)
-            if existing["content_sha256"] == digest:
-                return existing
-            raise ImmutableHistoryViolationError(
-                f"Snapshot {org}/{proj}/{label} already exists with different content "
-                f"(existing sha256={existing['content_sha256']}, new sha256={digest})."
-            )
-
-        envelope = {
-            "schema_version": "orbit-v0-snapshot-v1",
-            "content_sha256": digest,
-            **payload_body,
-        }
-        snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-        proj_dir = self._project_dir(org, proj)
-        if not snapshot_path.parent.resolve().is_relative_to(proj_dir):
-            raise TenantIsolationError("Snapshot parent escapes project tenant boundary.")
-
-        serialized = json.dumps(envelope, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
-        tmp_name: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=snapshot_path.parent,
-                prefix=f".{label}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_name = tmp_file.name
-                tmp_file.write(serialized)
-            os.replace(tmp_name, snapshot_path)
-            tmp_name = None
-        finally:
-            if tmp_name is not None and os.path.exists(tmp_name):
+        with self._project_write_lock(org, proj):
+            snapshot_path = self._snapshot_path(org, proj, label)
+            if snapshot_path.exists():
                 try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-        return envelope
+                    existing_raw = json.loads(snapshot_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise OrbitStoreIntegrityError(
+                        f"Existing snapshot {org}/{proj}/{label} is corrupted JSON."
+                    ) from exc
+                existing = self._verify_snapshot_envelope(existing_raw, org, proj, label)
+                if "prepared_decisions" in existing:
+                    payload_body["prepared_decisions"] = existing["prepared_decisions"]
+                digest = _sha256_canonical(payload_body)
+                if existing["content_sha256"] == digest:
+                    return existing
+                raise ImmutableHistoryViolationError(
+                    f"Snapshot {org}/{proj}/{label} already exists with different content "
+                    f"(existing sha256={existing['content_sha256']}, new sha256={digest})."
+                )
+
+            prepared_decisions = [
+                record.to_dict()
+                for record in self.list_decisions(org, proj, review_label=label)
+            ]
+            if prepared_decisions:
+                payload_body["prepared_decisions"] = prepared_decisions
+            envelope = {
+                "schema_version": "orbit-v0-snapshot-v1",
+                "content_sha256": _sha256_canonical(payload_body),
+                **payload_body,
+            }
+            snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+            proj_dir = self._project_dir(org, proj)
+            if not snapshot_path.parent.resolve().is_relative_to(proj_dir):
+                raise TenantIsolationError("Snapshot parent escapes project tenant boundary.")
+
+            serialized = json.dumps(envelope, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+            tmp_name: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=snapshot_path.parent,
+                    prefix=f".{label}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp_file:
+                    tmp_name = tmp_file.name
+                    tmp_file.write(serialized)
+                os.replace(tmp_name, snapshot_path)
+                tmp_name = None
+            finally:
+                if tmp_name is not None and os.path.exists(tmp_name):
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            return envelope
 
     def load_review_snapshot(
         self,
@@ -591,8 +646,8 @@ class LocalOrbitStore:
             )
         try:
             raw = json.loads(snapshot_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            raise ImmutableHistoryViolationError(
+        except (OSError, ValueError) as exc:
+            raise OrbitStoreIntegrityError(
                 f"Corrupted snapshot JSON for {org}/{proj}/{label}."
             ) from exc
         return self._verify_snapshot_envelope(raw, org, proj, label)
@@ -638,16 +693,10 @@ class LocalOrbitStore:
         organization_key: str,
         project_key: str,
     ) -> list[str]:
-        """List stored review labels for `(organization_key, project_key)`."""
-        proj_dir = self._project_dir(organization_key, project_key)
-        snap_dir = proj_dir / "snapshots"
-        if not snap_dir.exists():
-            return []
-        return sorted(
-            p.stem
-            for p in snap_dir.iterdir()
-            if p.is_file() and p.suffix == ".json"
-        )
+        """List saved reviews in ascending cutoff order."""
+        cutoffs = self._snapshot_review_cutoffs(organization_key, project_key)
+        undated = datetime.min.replace(tzinfo=timezone.utc)
+        return sorted(cutoffs, key=lambda label: (cutoffs[label] or undated, label))
 
     # ── Append-Only Decisions & Commitments Ledger ──────────────────────
 
@@ -686,7 +735,7 @@ class LocalOrbitStore:
         review_label: str,
         decision_statement: str,
         recorded_by: str,
-        idempotency_key: str,
+        idempotency_key: str | None = None,
         linked_entity_ids: list[str] | tuple[str, ...] | None = None,
         origin: Literal["FINDING_BACKED", "MANUAL"] | None = None,
         recorded_at: datetime | str | None = None,
@@ -699,8 +748,6 @@ class LocalOrbitStore:
             raise OrbitStoreError("decision_statement must be a non-empty string.")
         if not isinstance(recorded_by, str) or not recorded_by.strip():
             raise OrbitStoreError("recorded_by must be a non-empty string.")
-        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
-            raise OrbitStoreError("idempotency_key must be a non-empty string.")
 
         if linked_entity_ids is None:
             links: tuple[str, ...] = ()
@@ -734,53 +781,55 @@ class LocalOrbitStore:
             "recorded_by": recorded_by,
             "recorded_at": explicit_ts,
         }
+        idempotency_key = _operation_key("record_decision", idempotency_key, semantic_payload)
         payload_hash = _sha256_canonical(semantic_payload)
 
-        proj_dir = self._project_dir(org, proj)
-        decisions_path = self._verified_ledger_file(
-            org, proj, "decisions.jsonl", create_dir=True
-        )
-        for row in self._read_jsonl(decisions_path, org, proj, proj_dir=proj_dir):
-            if row.get("idempotency_key") == idempotency_key:
-                if row.get("payload_sha256") != payload_hash:
-                    raise IdempotencyConflictError(
-                        f"Idempotency key {idempotency_key!r} already used for a different decision payload."
-                    )
-                return DecisionRecord.from_dict(row)
+        with self._project_write_lock(org, proj):
+            proj_dir = self._project_dir(org, proj)
+            decisions_path = self._verified_ledger_file(
+                org, proj, "decisions.jsonl", create_dir=True
+            )
+            for row in self._read_jsonl(decisions_path, org, proj, proj_dir=proj_dir):
+                if row.get("idempotency_key") == idempotency_key:
+                    if row.get("payload_sha256") != payload_hash:
+                        raise IdempotencyConflictError(
+                            f"Idempotency key {idempotency_key!r} already used for a different decision payload."
+                        )
+                    return DecisionRecord.from_dict(row)
 
-        resolved_origin: Literal["FINDING_BACKED", "MANUAL"]
-        if origin is None:
-            resolved_origin = self._derive_decision_origin(org, proj, label, links)
-        else:
-            resolved_origin = origin
+            resolved_origin: Literal["FINDING_BACKED", "MANUAL"]
+            if origin is None:
+                resolved_origin = self._derive_decision_origin(org, proj, label, links)
+            else:
+                resolved_origin = origin
 
-        decision_id = "dec_" + _sha256_canonical(
-            {
-                "org": org,
-                "proj": proj,
-                "idempotency_key": idempotency_key,
+            decision_id = "dec_" + _sha256_canonical(
+                {
+                    "org": org,
+                    "proj": proj,
+                    "idempotency_key": idempotency_key,
+                    "payload_sha256": payload_hash,
+                }
+            )[:16]
+
+            record = DecisionRecord(
+                decision_id=decision_id,
+                organization_key=org,
+                project_key=proj,
+                review_label=label,
+                decision_statement=decision_statement,
+                linked_entity_ids=links,
+                origin=resolved_origin,
+                recorded_by=recorded_by,
+                recorded_at=explicit_ts or _utc_now_iso(),
+                idempotency_key=idempotency_key,
+            )
+            stored_row = {
+                **record.to_dict(),
                 "payload_sha256": payload_hash,
             }
-        )[:16]
-
-        record = DecisionRecord(
-            decision_id=decision_id,
-            organization_key=org,
-            project_key=proj,
-            review_label=label,
-            decision_statement=decision_statement,
-            linked_entity_ids=links,
-            origin=resolved_origin,
-            recorded_by=recorded_by,
-            recorded_at=explicit_ts or _utc_now_iso(),
-            idempotency_key=idempotency_key,
-        )
-        stored_row = {
-            **record.to_dict(),
-            "payload_sha256": payload_hash,
-        }
-        self._append_jsonl(decisions_path, stored_row, proj_dir=proj_dir)
-        return record
+            self._append_jsonl(decisions_path, stored_row, proj_dir=proj_dir)
+            return record
 
     def list_decisions(
         self,
@@ -810,7 +859,7 @@ class LocalOrbitStore:
         owner: str,
         due_at: datetime | str,
         recorded_by: str,
-        idempotency_key: str,
+        idempotency_key: str | None = None,
         origin_decision_id: str | None = None,
         verification_criteria: str | None = None,
         created_at: datetime | str | None = None,
@@ -827,8 +876,6 @@ class LocalOrbitStore:
             raise OrbitStoreError("owner must be a non-empty string.")
         if not isinstance(recorded_by, str) or not recorded_by.strip():
             raise OrbitStoreError("recorded_by must be a non-empty string.")
-        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
-            raise OrbitStoreError("idempotency_key must be a non-empty string.")
         if origin_decision_id is not None and (
             not isinstance(origin_decision_id, str) or not origin_decision_id.strip()
         ):
@@ -855,50 +902,55 @@ class LocalOrbitStore:
             "recorded_by": recorded_by,
             "created_at": explicit_created_iso,
         }
+        idempotency_key = _operation_key("create_commitment", idempotency_key, semantic_payload)
         payload_hash = _sha256_canonical(semantic_payload)
 
-        proj_dir = self._project_dir(org, proj)
-        created_path = self._verified_ledger_file(
-            org, proj, "commitments_created.jsonl", create_dir=True
-        )
-        for row in self._read_jsonl(created_path, org, proj, proj_dir=proj_dir):
-            if row.get("idempotency_key") == idempotency_key:
-                if row.get("payload_sha256") != payload_hash:
-                    raise IdempotencyConflictError(
-                        f"Idempotency key {idempotency_key!r} already used for a different commitment payload."
-                    )
-                return self.get_commitment(org, proj, row["commitment_id"])
+        with self._project_write_lock(org, proj):
+            proj_dir = self._project_dir(org, proj)
+            created_path = self._verified_ledger_file(
+                org, proj, "commitments_created.jsonl", create_dir=True
+            )
+            self._load_commitment_transitions(org, proj)
+            if origin_decision_id is not None:
+                self.list_decisions(org, proj)
+            for row in self._read_jsonl(created_path, org, proj, proj_dir=proj_dir):
+                if row.get("idempotency_key") == idempotency_key:
+                    if row.get("payload_sha256") != payload_hash:
+                        raise IdempotencyConflictError(
+                            f"Idempotency key {idempotency_key!r} already used for a different commitment payload."
+                        )
+                    return self.get_commitment(org, proj, row["commitment_id"])
 
-        commitment_id = "cmt_" + _sha256_canonical(
-            {
-                "org": org,
-                "proj": proj,
-                "idempotency_key": idempotency_key,
+            commitment_id = "cmt_" + _sha256_canonical(
+                {
+                    "org": org,
+                    "proj": proj,
+                    "idempotency_key": idempotency_key,
+                    "payload_sha256": payload_hash,
+                }
+            )[:16]
+
+            record = CommitmentRecord(
+                commitment_id=commitment_id,
+                organization_key=org,
+                project_key=proj,
+                origin_review_label=origin_label,
+                origin_decision_id=origin_decision_id,
+                summary=summary,
+                owner=owner,
+                due_at=due_at_iso,
+                status="open",
+                verification_criteria=verification_criteria,
+                recorded_by=recorded_by,
+                created_at=explicit_created_iso or _utc_now_iso(),
+                idempotency_key=idempotency_key,
+            )
+            stored_row = {
+                **record.to_dict(),
                 "payload_sha256": payload_hash,
             }
-        )[:16]
-
-        record = CommitmentRecord(
-            commitment_id=commitment_id,
-            organization_key=org,
-            project_key=proj,
-            origin_review_label=origin_label,
-            origin_decision_id=origin_decision_id,
-            summary=summary,
-            owner=owner,
-            due_at=due_at_iso,
-            status="open",
-            verification_criteria=verification_criteria,
-            recorded_by=recorded_by,
-            created_at=explicit_created_iso or _utc_now_iso(),
-            idempotency_key=idempotency_key,
-        )
-        stored_row = {
-            **record.to_dict(),
-            "payload_sha256": payload_hash,
-        }
-        self._append_jsonl(created_path, stored_row, proj_dir=proj_dir)
-        return record
+            self._append_jsonl(created_path, stored_row, proj_dir=proj_dir)
+            return record
 
     def transition_commitment_status(
         self,
@@ -906,10 +958,10 @@ class LocalOrbitStore:
         organization_key: str,
         project_key: str,
         commitment_id: str,
-        review_label: str,
+        review_label: str | None,
         to_status: Literal["completed", "cancelled", "superseded"],
         recorded_by: str,
-        idempotency_key: str,
+        idempotency_key: str | None = None,
         reason: str | None = None,
         superseded_by_commitment_id: str | None = None,
         recorded_at: datetime | str | None = None,
@@ -917,7 +969,8 @@ class LocalOrbitStore:
         """Append a governed status transition (`open -> terminal`) without mutating history."""
         org = validate_tenant_identifier(organization_key, "organization_key")
         proj = validate_tenant_identifier(project_key, "project_key")
-        label = validate_tenant_identifier(review_label, "review_label")
+        label = (validate_tenant_identifier(review_label, "review_label")
+                 if review_label is not None else None)
         if not isinstance(commitment_id, str) or not commitment_id.strip():
             raise OrbitStoreError("commitment_id must be a non-empty string.")
         if reason is not None and not isinstance(reason, str):
@@ -941,77 +994,80 @@ class LocalOrbitStore:
             )
         if not isinstance(recorded_by, str) or not recorded_by.strip():
             raise OrbitStoreError("recorded_by must be a non-empty string.")
-        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
-            raise OrbitStoreError("idempotency_key must be a non-empty string.")
 
-        proj_dir = self._project_dir(org, proj)
-        trans_path = self._verified_ledger_file(
-            org, proj, "commitment_transitions.jsonl", create_dir=True
-        )
-        explicit_ts = (
-            _normalize_timestamp(recorded_at, "recorded_at")
-            if recorded_at is not None
-            else None
-        )
-        semantic_payload: dict[str, Any] = {
-            "organization_key": org,
-            "project_key": proj,
-            "commitment_id": commitment_id,
-            "review_label": label,
-            "to_status": to_status,
-            "reason": reason,
-            "recorded_by": recorded_by,
-            "recorded_at": explicit_ts,
-        }
-        if superseded_by_commitment_id is not None:
-            semantic_payload["superseded_by_commitment_id"] = superseded_by_commitment_id
-        payload_hash = _sha256_canonical(semantic_payload)
-
-        for row in self._read_jsonl(trans_path, org, proj, proj_dir=proj_dir):
-            if row.get("idempotency_key") == idempotency_key:
-                if row.get("payload_sha256") != payload_hash:
-                    raise IdempotencyConflictError(
-                        f"Idempotency key {idempotency_key!r} already used for a different transition payload."
-                    )
-                return self.get_commitment(org, proj, commitment_id)
-
-        current = self.get_commitment(org, proj, commitment_id)
-        if current.status != "open":
-            raise ImmutableHistoryViolationError(
-                f"Commitment {commitment_id} is already in terminal state {current.status!r}."
+        with self._project_write_lock(org, proj):
+            proj_dir = self._project_dir(org, proj)
+            trans_path = self._verified_ledger_file(
+                org, proj, "commitment_transitions.jsonl", create_dir=True
             )
-
-        transition_id = "tr_" + _sha256_canonical(
-            {
-                "org": org,
-                "proj": proj,
-                "idempotency_key": idempotency_key,
-                "payload_sha256": payload_hash,
+            explicit_ts = (
+                _normalize_timestamp(recorded_at, "recorded_at")
+                if recorded_at is not None
+                else None
+            )
+            semantic_payload: dict[str, Any] = {
+                "organization_key": org,
+                "project_key": proj,
+                "commitment_id": commitment_id,
+                "review_label": label,
+                "to_status": to_status,
+                "reason": reason,
+                "recorded_by": recorded_by,
+                "recorded_at": explicit_ts,
             }
-        )[:16]
-        trans = CommitmentTransitionRecord(
-            transition_id=transition_id,
-            commitment_id=commitment_id,
-            organization_key=org,
-            project_key=proj,
-            review_label=label,
-            from_status=current.status,
-            to_status=to_status,
-            reason=reason,
-            recorded_by=recorded_by,
-            recorded_at=explicit_ts or _utc_now_iso(),
-            idempotency_key=idempotency_key,
-            superseded_by_commitment_id=superseded_by_commitment_id,
-        )
-        self._append_jsonl(
-            trans_path,
-            {
-                **trans.to_dict(),
-                "payload_sha256": payload_hash,
-            },
-            proj_dir=proj_dir,
-        )
-        return self.get_commitment(org, proj, commitment_id)
+            if superseded_by_commitment_id is not None:
+                semantic_payload["superseded_by_commitment_id"] = superseded_by_commitment_id
+            idempotency_key = _operation_key("transition_commitment_status", idempotency_key, semantic_payload)
+            payload_hash = _sha256_canonical(semantic_payload)
+
+            for row in self._read_jsonl(trans_path, org, proj, proj_dir=proj_dir):
+                if row.get("idempotency_key") == idempotency_key:
+                    if row.get("payload_sha256") != payload_hash:
+                        raise IdempotencyConflictError(
+                            f"Idempotency key {idempotency_key!r} already used for a different transition payload."
+                        )
+                    return self.get_commitment(org, proj, commitment_id)
+
+            current = self.get_commitment(org, proj, commitment_id)
+            if current.status != "open":
+                raise ImmutableHistoryViolationError(
+                    f"Commitment {commitment_id} is already in terminal state {current.status!r}."
+                )
+
+            if label is None:
+                label = self.latest_review_label(org, proj) or current.origin_review_label
+
+            transition_id = "tr_" + _sha256_canonical(
+                {
+                    "org": org,
+                    "proj": proj,
+                    "idempotency_key": idempotency_key,
+                    "payload_sha256": payload_hash,
+                }
+            )[:16]
+            trans = CommitmentTransitionRecord(
+                transition_id=transition_id,
+                commitment_id=commitment_id,
+                organization_key=org,
+                project_key=proj,
+                review_label=label,
+                from_status=current.status,
+                to_status=to_status,
+                reason=reason,
+                recorded_by=recorded_by,
+                recorded_at=explicit_ts or _utc_now_iso(),
+                idempotency_key=idempotency_key,
+                superseded_by_commitment_id=superseded_by_commitment_id,
+            )
+            self._append_jsonl(
+                trans_path,
+                {
+                    **trans.to_dict(),
+                    "payload_sha256": payload_hash,
+                },
+                proj_dir=proj_dir,
+            )
+            return self.get_commitment(org, proj, commitment_id)
 
     def _load_commitment_transitions(
         self,
@@ -1091,7 +1147,7 @@ class LocalOrbitStore:
         finding_id: str,
         disposition: Literal["ACKNOWLEDGED", "DISCUSSED", "DEFERRED", "RESOLVED"],
         recorded_by: str,
-        idempotency_key: str,
+        idempotency_key: str | None = None,
         rationale: str | None = None,
         recorded_at: datetime | str | None = None,
     ) -> FindingDispositionRecord:
@@ -1110,8 +1166,6 @@ class LocalOrbitStore:
             raise OrbitStoreError("rationale must be a string or None.")
         if not isinstance(recorded_by, str) or not recorded_by.strip():
             raise OrbitStoreError("recorded_by must be a non-empty string.")
-        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
-            raise OrbitStoreError("idempotency_key must be a non-empty string.")
 
         explicit_ts = (
             _normalize_timestamp(recorded_at, "recorded_at")
@@ -1128,49 +1182,51 @@ class LocalOrbitStore:
             "recorded_by": recorded_by,
             "recorded_at": explicit_ts,
         }
+        idempotency_key = _operation_key("record_finding_disposition", idempotency_key, semantic_payload)
         payload_hash = _sha256_canonical(semantic_payload)
 
-        proj_dir = self._project_dir(org, proj)
-        disp_path = self._verified_ledger_file(
-            org, proj, "finding_dispositions.jsonl", create_dir=True
-        )
-        for row in self._read_jsonl(disp_path, org, proj, proj_dir=proj_dir):
-            if row.get("idempotency_key") == idempotency_key:
-                if row.get("payload_sha256") != payload_hash:
-                    raise IdempotencyConflictError(
-                        f"Idempotency key {idempotency_key!r} already used for a different disposition payload."
-                    )
-                return FindingDispositionRecord.from_dict(row)
+        with self._project_write_lock(org, proj):
+            proj_dir = self._project_dir(org, proj)
+            disp_path = self._verified_ledger_file(
+                org, proj, "finding_dispositions.jsonl", create_dir=True
+            )
+            for row in self._read_jsonl(disp_path, org, proj, proj_dir=proj_dir):
+                if row.get("idempotency_key") == idempotency_key:
+                    if row.get("payload_sha256") != payload_hash:
+                        raise IdempotencyConflictError(
+                            f"Idempotency key {idempotency_key!r} already used for a different disposition payload."
+                        )
+                    return FindingDispositionRecord.from_dict(row)
 
-        disposition_id = "disp_" + _sha256_canonical(
-            {
-                "org": org,
-                "proj": proj,
-                "idempotency_key": idempotency_key,
-                "payload_sha256": payload_hash,
-            }
-        )[:16]
-        record = FindingDispositionRecord(
-            disposition_id=disposition_id,
-            organization_key=org,
-            project_key=proj,
-            review_label=label,
-            finding_id=finding_id,
-            disposition=disposition,
-            rationale=rationale,
-            recorded_by=recorded_by,
-            recorded_at=explicit_ts or _utc_now_iso(),
-            idempotency_key=idempotency_key,
-        )
-        self._append_jsonl(
-            disp_path,
-            {
-                **record.to_dict(),
-                "payload_sha256": payload_hash,
-            },
-            proj_dir=proj_dir,
-        )
-        return record
+            disposition_id = "disp_" + _sha256_canonical(
+                {
+                    "org": org,
+                    "proj": proj,
+                    "idempotency_key": idempotency_key,
+                    "payload_sha256": payload_hash,
+                }
+            )[:16]
+            record = FindingDispositionRecord(
+                disposition_id=disposition_id,
+                organization_key=org,
+                project_key=proj,
+                review_label=label,
+                finding_id=finding_id,
+                disposition=disposition,
+                rationale=rationale,
+                recorded_by=recorded_by,
+                recorded_at=explicit_ts or _utc_now_iso(),
+                idempotency_key=idempotency_key,
+            )
+            self._append_jsonl(
+                disp_path,
+                {
+                    **record.to_dict(),
+                    "payload_sha256": payload_hash,
+                },
+                proj_dir=proj_dir,
+            )
+            return record
 
     def list_finding_dispositions(
         self,
@@ -1200,19 +1256,31 @@ class LocalOrbitStore:
         self,
         organization_key: str,
         project_key: str,
-    ) -> dict[str, datetime]:
-        cutoffs: dict[str, datetime] = {}
-        for lbl in self.list_review_labels(organization_key, project_key):
-            snap = self.load_review_snapshot(organization_key, project_key, lbl)
-            cutoff_raw = snap.get("projection", {}).get("review", {}).get("review_cutoff_at")
-            if isinstance(cutoff_raw, str) and cutoff_raw:
-                try:
-                    cutoffs[lbl] = parse_aware_datetime(
-                        cutoff_raw, f"snapshot[{lbl}].review_cutoff_at"
-                    )
-                except ValueError:
-                    pass
+    ) -> dict[str, datetime | None]:
+        proj_dir = self._project_dir(organization_key, project_key)
+        snap_dir = proj_dir / "snapshots"
+        if not snap_dir.exists():
+            return {}
+        cutoffs: dict[str, datetime | None] = {}
+        for path in sorted(snap_dir.glob("*.json")):
+            if not path.is_file():
+                continue
+            label = path.stem
+            snap = self.load_review_snapshot(organization_key, project_key, label)
+            cutoff = snap["projection"].get("review", {}).get("review_cutoff_at")
+            try:
+                cutoffs[label] = (
+                    parse_aware_datetime(cutoff, "review_cutoff_at").astimezone(timezone.utc)
+                    if cutoff is not None else None
+                )
+            except ValueError as exc:
+                raise OrbitStoreIntegrityError(f"Invalid review cutoff in snapshot {label}.") from exc
         return cutoffs
+
+    def latest_review_label(self, organization_key: str, project_key: str) -> str | None:
+        cutoffs = self._snapshot_review_cutoffs(organization_key, project_key)
+        dated = [(cutoff, label) for label, cutoff in cutoffs.items() if cutoff is not None]
+        return max(dated)[1] if dated else None
 
     def export_prior_human_state(
         self,
@@ -1257,6 +1325,8 @@ class LocalOrbitStore:
         if not resolved_team:
             resolved_team = proj
 
+        self.list_decisions(org, proj)
+        self.list_finding_dispositions(org, proj)
         label_to_cutoff = self._snapshot_review_cutoffs(org, proj)
         resolved_prior_cutoff = prior_cutoff_at or label_to_cutoff.get(prior_label)
         resolved_current_cutoff = current_cutoff_at or label_to_cutoff.get(current_label)
@@ -1271,8 +1341,8 @@ class LocalOrbitStore:
         ) -> bool:
             if target_label == boundary_label:
                 return True
-            if boundary_cutoff is not None and target_label in label_to_cutoff:
-                return label_to_cutoff[target_label] <= boundary_cutoff
+            if boundary_cutoff is not None and (target_cutoff := label_to_cutoff.get(target_label)) is not None:
+                return (target_cutoff, target_label) <= (boundary_cutoff, boundary_label)
             if explicit_cutoff is not None and record_ts is not None:
                 if parse_aware_datetime(record_ts, "record_ts") > explicit_cutoff:
                     return False
