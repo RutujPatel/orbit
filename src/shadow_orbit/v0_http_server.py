@@ -1,0 +1,530 @@
+"""Bearer-authenticated MCP Streamable HTTP and a frozen review brief."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import hmac
+import json
+import math
+import os
+import secrets
+import signal
+import sys
+from threading import Lock
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from shadow_orbit.v0_mcp_server import (
+    SUPPORTED_PROTOCOL_VERSIONS,
+    _jsonrpc_error,
+    _jsonrpc_result,
+    handle_jsonrpc_message,
+)
+from shadow_orbit.v0_review import render_v0_review_markdown
+from shadow_orbit.v0_store import (
+    LocalOrbitStore,
+    OrbitStoreError,
+    SnapshotNotFoundError,
+    TenantIsolationError,
+    validate_tenant_identifier,
+)
+from shadow_orbit.v0_tools import OrbitV0Toolkit, _is_portfolio_project_key
+
+
+_DEFAULT_HTTP_VERSION = "2025-03-26"
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _origin_host(value: str) -> tuple[str, str] | None:
+    """Accept only a serialized web origin, with an optional valid port."""
+    if not isinstance(value, str) or not value.isascii() or any(char.isspace() for char in value):
+        return None
+    try:
+        origin = urlsplit(value)
+        host = origin.hostname
+        port = origin.port
+    except ValueError:
+        return None
+    if origin.scheme not in {"http", "https"} or not host:
+        return None
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority = f"{authority}:{port}"
+    if value != f"{origin.scheme}://{authority}":
+        return None
+    return origin.scheme, host
+
+
+def _comma_separated(value: str) -> frozenset[str]:
+    return frozenset(part.strip() for part in value.split(",") if part.strip())
+
+
+@dataclass(frozen=True, slots=True)
+class HttpAuthPrincipal:
+    principal_id: str
+    organization_key: str
+    token: str = field(repr=False)
+    allowed_project_keys: frozenset[str] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.principal_id, str) or not self.principal_id.strip():
+            raise ValueError("principal_id must be a non-empty string.")
+        if (
+            not isinstance(self.token, str)
+            or not self.token
+            or not self.token.isascii()
+            or not self.token.isprintable()
+            or any(char.isspace() for char in self.token)
+        ):
+            raise ValueError("Each principal must have a non-empty bearer credential.")
+        try:
+            validate_tenant_identifier(self.organization_key, "organization_key")
+            if self.allowed_project_keys is not None:
+                if not isinstance(self.allowed_project_keys, (frozenset, set, list, tuple)):
+                    raise ValueError("allowed_project_keys must be a collection.")
+                for key in self.allowed_project_keys:
+                    validate_tenant_identifier(key, "project_key")
+                object.__setattr__(self, "allowed_project_keys", frozenset(self.allowed_project_keys))
+        except (TypeError, ValueError):
+            raise ValueError("Invalid principal organization or project scope.") from None
+
+    @property
+    def identity(self) -> tuple[str, str]:
+        return self.principal_id, self.organization_key
+
+    def can_access(self, project_key: Any) -> bool:
+        return (
+            self.allowed_project_keys is None
+            or (
+                isinstance(project_key, str)
+                and not _is_portfolio_project_key(project_key)
+                and project_key in self.allowed_project_keys
+            )
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HttpServerConfig:
+    principals: tuple[HttpAuthPrincipal, ...]
+    # None enables the port-independent loopback policy. An explicit empty set accepts no Origin.
+    allowed_origins: frozenset[str] | None = None
+    max_body_bytes: int = 262_144
+
+    def __post_init__(self) -> None:
+        principals = tuple(self.principals)
+        if not principals or not all(isinstance(value, HttpAuthPrincipal) for value in principals):
+            raise ValueError("At least one valid authentication principal is required.")
+        if len({principal.token for principal in principals}) != len(principals):
+            raise ValueError("Authentication credentials must be unique.")
+        object.__setattr__(self, "principals", principals)
+        if self.allowed_origins is not None:
+            origins = frozenset(self.allowed_origins)
+            if any(_origin_host(origin) is None for origin in origins):
+                raise ValueError("Allowed origins must be exact web origins.")
+            object.__setattr__(self, "allowed_origins", origins)
+        if type(self.max_body_bytes) is not int or self.max_body_bytes < 1:
+            raise ValueError("max_body_bytes must be a positive integer.")
+
+    @classmethod
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+        *,
+        allowed_origins: str | None = None,
+    ) -> HttpServerConfig:
+        env = os.environ if environ is None else environ
+        try:
+            if "ORBIT_AUTH_PRINCIPALS_JSON" in env:
+                records = json.loads(env["ORBIT_AUTH_PRINCIPALS_JSON"])
+                if not isinstance(records, list):
+                    raise ValueError("Expected a list of principals.")
+                principals = tuple(HttpAuthPrincipal(**row) for row in records)
+            else:
+                projects = env.get("ORBIT_ALLOWED_PROJECTS")
+                principals = (HttpAuthPrincipal(
+                    env.get("ORBIT_PRINCIPAL_ID", "pilot-operator"),
+                    env.get("ORBIT_ORGANIZATION_KEY", ""),
+                    env.get("ORBIT_AUTH_TOKEN", ""),
+                    _comma_separated(projects) if projects is not None else None,
+                ),)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid ORBIT authentication configuration.") from None
+        origin_setting = allowed_origins if allowed_origins is not None else env.get("ORBIT_ALLOWED_ORIGINS")
+        return cls(
+            principals=principals,
+            allowed_origins=_comma_separated(origin_setting) if origin_setting is not None else None,
+        )
+
+    def permits_origin(self, value: str) -> bool:
+        if self.allowed_origins is not None:
+            return value in self.allowed_origins
+        origin = _origin_host(value)
+        return origin is not None and origin[0] == "http" and origin[1] in _LOOPBACK_HOSTS
+
+
+class _PrincipalStore(LocalOrbitStore):
+    """Keep toolkit lookups, including its sibling-project queries, inside the principal's scope."""
+
+    def __init__(self, store: LocalOrbitStore, principal: HttpAuthPrincipal) -> None:
+        super().__init__(store.root_dir)
+        self._principal = principal
+
+    def _project_dir(self, organization_key: str, project_key: str) -> Path:
+        if organization_key != self._principal.organization_key or not self._principal.can_access(project_key):
+            raise TenantIsolationError("Access denied.")
+        return super()._project_dir(organization_key, project_key)
+
+    def list_projects(self, organization_key: str) -> list[str]:
+        if organization_key != self._principal.organization_key:
+            raise TenantIsolationError("Access denied.")
+        return [
+            key for key in super().list_projects(organization_key)
+            if self._principal.can_access(key)
+        ]
+
+
+@dataclass(frozen=True, slots=True)
+class _Session:
+    principal_identity: tuple[str, str]
+    protocol_version: str
+
+
+class _OrbitHTTPServer(ThreadingHTTPServer):
+    daemon_threads = False
+
+    def __init__(
+        self,
+        address: tuple[str, int],
+        store: LocalOrbitStore,
+        config: HttpServerConfig,
+    ) -> None:
+        self.config = config
+        self.credentials = tuple((principal.token.encode("ascii"), principal)
+                                 for principal in config.principals)
+        self.scoped_stores = {id(principal): _PrincipalStore(store, principal)
+                              for principal in config.principals}
+        self.sessions: dict[str, _Session] = {}
+        self.session_lock = Lock()
+        super().__init__(address, _OrbitHandler)
+
+    def authenticate(self, authorization: list[str]) -> HttpAuthPrincipal | None:
+        scheme, _, supplied = (authorization[0] if len(authorization) == 1 else "").partition(" ")
+        candidate = supplied.encode("utf-8") if scheme.lower() == "bearer" else b""
+        authenticated = None
+        for token, principal in self.credentials:
+            if hmac.compare_digest(candidate, token):
+                authenticated = principal
+        return authenticated
+
+    def handle_error(self, request, client_address) -> None:
+        # Avoid echoing request details, credentials, and caller-controlled data.
+        sys.stderr.write("ORBIT HTTP request failed.\n")
+
+
+def _tool_access_error(request_id: Any, code: str, message: str) -> dict[str, Any]:
+    payload = {"ok": False, "error": {"code": code, "message": message}}
+    return _jsonrpc_result(request_id, {
+        "content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"))}],
+        "structuredContent": payload,
+        "isError": True,
+    })
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError("Non-finite JSON constant.")
+
+
+class _OrbitHandler(BaseHTTPRequestHandler):
+    server: _OrbitHTTPServer
+    timeout = 10
+
+    def version_string(self) -> str:
+        return "orbit-v0-mcp"
+
+    def log_message(self, format, *args) -> None:
+        pass
+
+    def send_error(self, code, message=None, explain=None) -> None:
+        # BaseHTTPRequestHandler includes parts of invalid requests in its default error body.
+        self._error(HTTPStatus(code), "HTTP_ERROR", "HTTP request rejected.")
+
+    def _send(
+        self,
+        status: HTTPStatus,
+        payload: Any = None,
+        *,
+        headers: dict[str, str] | None = None,
+        markdown: str | None = None,
+    ) -> None:
+        content_type = None
+        if markdown is not None:
+            content = markdown.encode("utf-8")
+            content_type = "text/markdown; charset=utf-8"
+        elif payload is not None:
+            content = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            content_type = "application/json"
+        else:
+            content = b""
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if content_type:
+            self.send_header("Content-Type", content_type)
+        if status != HTTPStatus.NO_CONTENT:
+            self.send_header("Content-Length", str(len(content)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        if content:
+            self.wfile.write(content)
+
+    def _error(self, status: HTTPStatus, code: str, message: str, **headers: str) -> None:
+        self._send(status, {"error": {"code": code, "message": message}}, headers=headers)
+
+    def _principal(self) -> HttpAuthPrincipal | None:
+        principal = self.server.authenticate(self.headers.get_all("Authorization", []))
+        if principal is None:
+            self._error(HTTPStatus.UNAUTHORIZED, "UNAUTHORIZED", "Authentication required.",
+                        **{"WWW-Authenticate": "Bearer"})
+            return None
+        return principal if self._check_origin() else None
+
+    def _check_origin(self) -> bool:
+        origins = self.headers.get_all("Origin", [])
+        if origins and (len(origins) != 1 or not self.server.config.permits_origin(origins[0])):
+            self._error(HTTPStatus.FORBIDDEN, "ORIGIN_DENIED", "Origin is not allowed.")
+            return False
+        return True
+
+    def _session(self, principal: HttpAuthPrincipal, *, revoke: bool = False) -> tuple[bool, _Session | None]:
+        ids = self.headers.get_all("Mcp-Session-Id", [])
+        if not ids and not revoke:
+            return True, None
+        session_id = ids[0] if len(ids) == 1 else ""
+        with self.server.session_lock:
+            session = self.server.sessions.get(session_id)
+            if session is not None and session.principal_identity == principal.identity:
+                if revoke:
+                    del self.server.sessions[session_id]
+                return True, session
+        if session is None:
+            self._error(HTTPStatus.NOT_FOUND, "SESSION_NOT_FOUND", "MCP session not found.")
+        else:
+            self._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "MCP session access denied.")
+        return False, None
+
+    def _read_request(self) -> tuple[bool, Any]:
+        types = self.headers.get_all("Content-Type", [])
+        if len(types) != 1 or self.headers.get_content_type() != "application/json":
+            self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json.")
+            return False, None
+        lengths = self.headers.get_all("Content-Length", [])
+        length_text = lengths[0] if len(lengths) == 1 else ""
+        if self.headers.get_all("Transfer-Encoding") or not (length_text.isascii() and length_text.isdecimal()):
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_LENGTH", "A single Content-Length is required.")
+            return False, None
+        digits = length_text.lstrip("0") or "0"
+        maximum = self.server.config.max_body_bytes
+        if len(digits) > len(str(maximum)) or int(digits) > maximum:
+            self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "BODY_TOO_LARGE", "Request body exceeds the limit.")
+            return False, None
+
+        length = int(digits)
+        try:
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise ValueError("Incomplete JSON body.")
+            return True, json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (OSError, ValueError, RecursionError):
+            self._send(HTTPStatus.BAD_REQUEST, _jsonrpc_error(None, -32700, "Invalid JSON request body."))
+            return False, None
+
+    def do_POST(self) -> None:
+        if self.path.split("?", 1)[0] != "/mcp":
+            self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+            return
+        principal = self._principal()
+        if principal is None:
+            return
+        valid, session = self._session(principal)
+        if not valid:
+            return
+        versions = self.headers.get_all("MCP-Protocol-Version", [])
+        if versions and (
+            len(versions) != 1
+            or versions[0] not in SUPPORTED_PROTOCOL_VERSIONS
+            or (session is not None and versions[0] != session.protocol_version)
+        ):
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_PROTOCOL_VERSION", "Invalid MCP protocol version.")
+            return
+        protocol = session.protocol_version if session else (versions[0] if versions else _DEFAULT_HTTP_VERSION)
+        read, message = self._read_request()
+        if not read:
+            return
+
+        response = self._dispatch(message, principal)
+        headers = {"MCP-Protocol-Version": protocol}
+        if response is None:
+            self._send(HTTPStatus.ACCEPTED, headers=headers)
+            return
+
+        if isinstance(message, dict) and message.get("method") == "initialize" and "result" in response:
+            protocol = response["result"]["protocolVersion"]
+            session_id = secrets.token_hex(16)
+            with self.server.session_lock:
+                self.server.sessions[session_id] = _Session(principal.identity, protocol)
+            headers.update({"MCP-Protocol-Version": protocol, "Mcp-Session-Id": session_id})
+        self._send(HTTPStatus.OK, response, headers=headers)
+
+    def _dispatch(self, message: Any, principal: HttpAuthPrincipal) -> dict[str, Any] | None:
+        if isinstance(message, dict) and "id" in message:
+            request_id = message["id"]
+            if (
+                type(request_id) not in {str, int, float, type(None)}
+                or (isinstance(request_id, float) and not math.isfinite(request_id))
+                or (isinstance(request_id, str) and self._contains_credential(request_id))
+            ):
+                return _jsonrpc_error(None, -32600, "Invalid request ID.")
+            if message.get("jsonrpc") == "2.0" and message.get("method") == "tools/call":
+                params = message.get("params")
+                args = params.get("arguments", {}) if isinstance(params, dict) else None
+                if isinstance(args, dict):
+                    if "organization_key" in args and args["organization_key"] != principal.organization_key:
+                        return _tool_access_error(
+                            message["id"], "TENANT_MISMATCH", "Tool call does not match the authenticated tenant.",
+                        )
+                    if not principal.can_access(args.get("project_key")):
+                        return _tool_access_error(message["id"], "ACCESS_DENIED", "Project access denied.")
+                elif args is None and not principal.can_access(None):
+                    return _tool_access_error(message["id"], "ACCESS_DENIED", "Project access denied.")
+        toolkit = OrbitV0Toolkit(
+            self.server.scoped_stores[id(principal)],
+            default_organization_key=principal.organization_key,
+            authenticated_principal=principal.principal_id,
+        )
+        response = handle_jsonrpc_message(message, toolkit)
+        if response is not None:
+            error = response.get("error")
+            if error and self._contains_credential(error["message"]):
+                return _jsonrpc_error(response["id"], error["code"], "Request rejected.")
+            result = response.get("result", {})
+            if result.get("isError"):
+                error = result["structuredContent"]["error"]
+                if self._contains_credential(error["message"]):
+                    return _tool_access_error(response["id"], error["code"], "Request rejected.")
+        return response
+
+    def _contains_credential(self, value: str) -> bool:
+        return any(principal.token in value for principal in self.server.config.principals)
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path == "/healthz":
+            if self._check_origin():
+                self._send(HTTPStatus.OK, {"status": "ok", "service": "orbit-v0-mcp"})
+            return
+        if path != "/mcp" and not path.startswith("/brief/"):
+            self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+            return
+        principal = self._principal()
+        if principal is None:
+            return
+        if path == "/mcp":
+            valid, _ = self._session(principal)
+            if valid:
+                self._error(HTTPStatus.METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED",
+                            "Use POST for MCP requests.", Allow="POST, DELETE")
+            return
+        self._brief(path, principal)
+
+    def _brief(self, path: str, principal: HttpAuthPrincipal) -> None:
+        try:
+            project, label = (unquote(part, errors="strict") for part in path.split("/")[2:])
+            validate_tenant_identifier(project, "project_key")
+            validate_tenant_identifier(label, "review_label")
+        except ValueError:
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Invalid project or review label.")
+            return
+        if not principal.can_access(project):
+            self._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Project access denied.")
+            return
+        store = self.server.scoped_stores[id(principal)]
+        org = principal.organization_key
+        try:
+            snapshot = store.load_review_snapshot(org, project, label)
+            store.list_decisions(org, project)
+            store.list_commitments(org, project)
+            store.list_finding_dispositions(org, project)
+            markdown = render_v0_review_markdown(snapshot["projection"])
+        except SnapshotNotFoundError:
+            self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Review not found.")
+            return
+        except (OSError, OrbitStoreError, KeyError, TypeError):
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "Review history could not be verified.")
+            return
+        self._send(HTTPStatus.OK, markdown=markdown)
+
+    def do_DELETE(self) -> None:
+        if self.path.split("?", 1)[0] != "/mcp":
+            self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+            return
+        principal = self._principal()
+        if principal is not None:
+            valid, _ = self._session(principal, revoke=True)
+            if valid:
+                self._send(HTTPStatus.NO_CONTENT)
+
+
+def create_server(
+    store: LocalOrbitStore,
+    config: HttpServerConfig,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+) -> ThreadingHTTPServer:
+    return _OrbitHTTPServer((host, port), store, config)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Authenticated ORBIT MCP Streamable HTTP server.")
+    parser.add_argument("--store-dir", default=os.environ.get("ORBIT_STORE_DIR"))
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", default=8080, type=int)
+    parser.add_argument("--allowed-origins")
+    args = parser.parse_args(argv)
+    if not args.store_dir:
+        parser.error("--store-dir or ORBIT_STORE_DIR is required.")
+    try:
+        config = HttpServerConfig.from_env(allowed_origins=args.allowed_origins)
+        server = create_server(LocalOrbitStore(args.store_dir), config, host=args.host, port=args.port)
+    except (OSError, ValueError, OverflowError):
+        sys.stderr.write("Could not start ORBIT HTTP server. Check configuration and bind address.\n")
+        return 2
+
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    with server:
+        previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            print(f"{args.host}:{server.server_port} ({len(config.principals)} principals)", flush=True)
+            server.timeout = 0.25
+            while not stopping:
+                server.handle_request()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
