@@ -6,6 +6,7 @@ idempotent write tools over `LocalOrbitStore`.
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 from typing import Any
 import uuid
@@ -222,8 +223,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "compare_review_periods",
         "description": (
-            "Compare two persisted review snapshots: work-item deltas (including pre-existing "
-            "newly_blocked), newly appeared vs. resolved findings, and commitment progression. "
+            "Compare two persisted review snapshots for work-item deltas, finding changes, and commitment progression. "
+            "Discloses findings that could not be reassessed and projects missing from either period. "
             "Defaults to project_key='ALL' for single-tenant portfolio comparison."
         ),
         "inputSchema": {
@@ -634,7 +635,7 @@ def _extract_pr_review_metadata(
         if isinstance(embedded_counts, dict):
             pr_bucket: dict[str, int] = {}
             for k, v in embedded_counts.items():
-                if k == "total" or isinstance(v, bool) or not isinstance(v, int):
+                if k == "total" or type(v) is not int or v <= 0:
                     continue
                 upper_k = str(k).strip().upper()
                 norm_k = (
@@ -643,7 +644,7 @@ def _extract_pr_review_metadata(
                     else "unknown"
                 )
                 pr_bucket[norm_k] = pr_bucket.get(norm_k, 0) + v
-            if pr_bucket or embedded_counts.get("total") == 0:
+            if pr_bucket:
                 raw_counts_by_pr[pr_eid] = pr_bucket
         elif isinstance(state_obj.get("reviews"), list):
             pr_bucket = {}
@@ -657,7 +658,8 @@ def _extract_pr_review_metadata(
                     else "unknown"
                 )
                 pr_bucket[norm_state] = pr_bucket.get(norm_state, 0) + 1
-            raw_counts_by_pr[pr_eid] = pr_bucket
+            if pr_bucket or not state_obj["reviews"]:
+                raw_counts_by_pr[pr_eid] = pr_bucket
 
     # Fallback 2: check raw GitHub fixture in fixtures_by_id for explicitly empty `reviews: []`
     # (never conflate omitted reviews field with observed 0 reviews)
@@ -675,7 +677,7 @@ def _extract_pr_review_metadata(
                     if not isinstance(raw_pr, dict) or raw_pr.get("number") is None:
                         continue
                     pr_eid = f"{repo_id}/{raw_pr['number']}"
-                    if pr_eid not in raw_counts_by_pr and isinstance(raw_pr.get("reviews"), list):
+                    if pr_eid not in raw_counts_by_pr and raw_pr.get("reviews") == []:
                         raw_counts_by_pr[pr_eid] = {}
 
     formatted: dict[str, dict[str, int]] = {}
@@ -1826,7 +1828,7 @@ class OrbitV0Toolkit:
         for key in sorted(set(prior_idx_by_key) & set(curr_idx_by_key)):
             p_item = prior_idx_by_key[key]
             c_item = curr_idx_by_key[key]
-            if c_item.get("status_category") != "done":
+            if c_item.get("status_category") in {"todo", "in_progress", "blocked"}:
                 open_row: dict[str, Any] = {
                     "key": key,
                     "title": _bound_str(c_item.get("title"), 140),
@@ -1840,7 +1842,10 @@ class OrbitV0Toolkit:
                 if include_project_key_tag:
                     open_row["project_key"] = project_key
                 still_open_items.append(open_row)
-                if p_item.get("source_status") == c_item.get("source_status"):
+                if (
+                    p_item.get("status_category") == c_item.get("status_category") == "in_progress"
+                    and p_item.get("source_status") == c_item.get("source_status")
+                ):
                     unchanged_in_progress_count += 1
 
         prior_a = {_track_a_logical_key(f): f for f in prior_proj.get("track_a_findings", [])}
@@ -1857,6 +1862,7 @@ class OrbitV0Toolkit:
 
         newly_appeared: list[dict[str, Any]] = []
         resolved: list[dict[str, Any]] = []
+        unable_to_reassess: list[dict[str, Any]] = []
         persisting: list[dict[str, Any]] = []
 
         def _tag_proj(d: dict[str, Any]) -> dict[str, Any]:
@@ -1890,6 +1896,83 @@ class OrbitV0Toolkit:
                 row["prior_disposition"] = p_disp.disposition
             return _tag_proj(row)
 
+        coverage = current_proj.get("source_coverage") or {}
+        limitations = current_proj.get("limitations") or {}
+        suppressed_a = {
+            (entry["subject_key"], entry["rule_key"])
+            for entry in limitations.get("suppressed_track_a_evaluations", [])
+        }
+        suppressed_b = {
+            _track_b_logical_key(entry)
+            for entry in limitations.get("suppressed_track_b_evaluations", [])
+        }
+        bundle = current_snap.get("evidence_bundle") or {}
+        current_observations = {
+            _entity_identity_tuple(obs["entity_ref"]): obs.get("observed_state") or {}
+            for obs in bundle.get("observations", [])
+        }
+        current_pairs = {
+            frozenset((_entity_identity_tuple(entry["subject_ref"]),
+                       _entity_identity_tuple(entry["corroborating_ref"])))
+            for entry in bundle.get("cross_system_alignments", [])
+        }
+        for rel in bundle.get("relationships", []):
+            if (
+                rel.get("kind") in {"mentions", "explicit_link"}
+                or rel.get("basis") in {"declared_mention", "explicit_metadata"}
+            ):
+                current_pairs.add(frozenset((
+                    _entity_identity_tuple(rel["subject_ref"]),
+                    _entity_identity_tuple(rel["object_ref"]),
+                )))
+
+        def _record_absent_finding(row: dict[str, Any], key: tuple) -> None:
+            row = _attach_resolved_disp(row, row["prior_finding_id"])
+            sources = ("jira",) if key[0] == "A" else ("jira", "github")
+            for source in sources:
+                status = coverage.get(f"{source}_status") or "UNKNOWN"
+                if status != "OBSERVED":
+                    row["reason"] = f"source_coverage_unavailable:{source}:{status}"
+                    break
+            else:
+                subject = curr_idx_by_key.get(row["subject"])
+                if key[0] == "A":
+                    if any((row["subject"], rule) in suppressed_a for rule in row["rules"]):
+                        row["reason"] = "evaluation_suppressed"
+                    elif subject is None:
+                        row["reason"] = "subject_not_observed"
+                    elif subject.get("status_category") not in {"todo", "in_progress", "blocked", "done"}:
+                        row["reason"] = "subject_not_evaluable"
+                    elif subject["status_category"] != "done" and (
+                        (set(row["rules"]) & {"BLOCKED_HIGH_PRIORITY", "OVERDUE_HIGH_PRIORITY"}
+                         and subject.get("priority_band") in {None, "unknown"})
+                        or ("OVERDUE_HIGH_PRIORITY" in row["rules"] and subject.get("due_at") is None)
+                    ):
+                        row["reason"] = "subject_not_evaluable"
+                elif key in suppressed_b:
+                    row["reason"] = "evaluation_suppressed"
+                elif key[2] not in current_observations:
+                    row["reason"] = "subject_not_observed"
+                elif current_observations[key[2]].get("status_category") not in {
+                    "todo", "in_progress", "blocked", "done"
+                }:
+                    row["reason"] = "subject_not_evaluable"
+                elif any(ref not in current_observations for ref in key[3]):
+                    row["reason"] = "corroborating_evidence_not_observed"
+                elif any(frozenset((key[2], ref)) not in current_pairs for ref in key[3]):
+                    row["reason"] = "relationship_not_observed"
+                elif any(
+                    ref[2] in {"github_pull_request", "code_change"}
+                    and current_observations[ref].get("state") in {None, "unknown"}
+                    for ref in key[3]
+                ):
+                    row["reason"] = "corroborating_evidence_not_evaluable"
+
+            if "reason" in row:
+                unable_to_reassess.append(row)
+            else:
+                resolved.append(row)
+
         for key in sorted(set(prior_a) | set(curr_a)):
             if key in curr_a and key not in prior_a:
                 newly_appeared.append(
@@ -1901,14 +1984,12 @@ class OrbitV0Toolkit:
                     }, curr_a[key]["finding_id"])
                 )
             elif key in prior_a and key not in curr_a:
-                resolved.append(
-                    _attach_resolved_disp({
-                        "track": "A",
-                        "prior_finding_id": prior_a[key]["finding_id"],
-                        "subject": prior_a[key]["subject_key"],
-                        "rules": prior_a[key]["rule_keys"],
-                    }, prior_a[key]["finding_id"])
-                )
+                _record_absent_finding({
+                    "track": "A",
+                    "prior_finding_id": prior_a[key]["finding_id"],
+                    "subject": prior_a[key]["subject_key"],
+                    "rules": prior_a[key]["rule_keys"],
+                }, key)
             else:
                 persisting.append(
                     _attach_persisting_disp({
@@ -1932,15 +2013,13 @@ class OrbitV0Toolkit:
                     }, curr_b[key]["finding_id"])
                 )
             elif key in prior_b and key not in curr_b:
-                resolved.append(
-                    _attach_resolved_disp({
-                        "track": "B",
-                        "prior_finding_id": prior_b[key]["finding_id"],
-                        "subject": prior_b[key]["subject_ref"]["entity_id"],
-                        "subject_ref": prior_b[key]["subject_ref"],
-                        "rules": [prior_b[key]["rule_id"]],
-                    }, prior_b[key]["finding_id"])
-                )
+                _record_absent_finding({
+                    "track": "B",
+                    "prior_finding_id": prior_b[key]["finding_id"],
+                    "subject": prior_b[key]["subject_ref"]["entity_id"],
+                    "subject_ref": prior_b[key]["subject_ref"],
+                    "rules": [prior_b[key]["rule_id"]],
+                }, key)
             else:
                 persisting.append(
                     _attach_persisting_disp({
@@ -1989,6 +2068,7 @@ class OrbitV0Toolkit:
             open_out, open_meta = truncate_list(still_open_items, 25)
             new_f_out, new_f_meta = truncate_list(newly_appeared, DEFAULT_BOUNDED_LIST_CAP)
             res_f_out, res_f_meta = truncate_list(resolved, DEFAULT_BOUNDED_LIST_CAP)
+            unable_out, unable_meta = truncate_list(unable_to_reassess, DEFAULT_BOUNDED_LIST_CAP)
             per_f_out, per_f_meta = truncate_list(persisting, DEFAULT_BOUNDED_LIST_CAP)
             commit_out, commit_meta = truncate_list(commitment_progression, DEFAULT_BOUNDED_LIST_CAP)
             cmp_truncation = build_truncation_summary(
@@ -1997,6 +2077,7 @@ class OrbitV0Toolkit:
                     "still_open_items": open_meta,
                     "newly_appeared_findings": new_f_meta,
                     "resolved_findings": res_f_meta,
+                    "unable_to_reassess_findings": unable_meta,
                     "persisting_findings": per_f_meta,
                     "commitment_progression": commit_meta,
                 }
@@ -2006,6 +2087,7 @@ class OrbitV0Toolkit:
             open_out = still_open_items
             new_f_out = newly_appeared
             res_f_out = resolved
+            unable_out = unable_to_reassess
             per_f_out = persisting
             commit_out = commitment_progression
             cmp_truncation = {}
@@ -2021,6 +2103,7 @@ class OrbitV0Toolkit:
             "unchanged_in_progress_count": unchanged_in_progress_count,
             "newly_appeared_findings": new_f_out,
             "resolved_findings": res_f_out,
+            "unable_to_reassess_findings": unable_out,
             "persisting_findings": per_f_out,
             "commitment_progression": commit_out,
         }
@@ -2065,16 +2148,16 @@ class OrbitV0Toolkit:
                 return self._map_store_error(exc, organization_key=organization_key)
 
             all_pks = sorted(set(prior_snaps) & set(curr_snaps))
-            if not all_pks:
-                return _err(
-                    "NOT_FOUND",
-                    f"No projects in organization {organization_key!r} share both {prior_review_label!r} and {current_review_label!r}.",
-                )
+            omitted_projects = [
+                {"project_key": pk, "reason": "only_in_prior" if pk in prior_snaps else "only_in_current"}
+                for pk in sorted(set(prior_snaps) ^ set(curr_snaps))
+            ]
 
             all_deltas: list[dict[str, Any]] = []
             all_open: list[dict[str, Any]] = []
             all_new_f: list[dict[str, Any]] = []
             all_res_f: list[dict[str, Any]] = []
+            all_unable_f: list[dict[str, Any]] = []
             all_per_f: list[dict[str, Any]] = []
             all_commits: list[dict[str, Any]] = []
             unchanged_tot = 0
@@ -2097,6 +2180,7 @@ class OrbitV0Toolkit:
                 all_open.extend(sub["still_open_items"])
                 all_new_f.extend(sub["newly_appeared_findings"])
                 all_res_f.extend(sub["resolved_findings"])
+                all_unable_f.extend(sub["unable_to_reassess_findings"])
                 all_per_f.extend(sub["persisting_findings"])
                 all_commits.extend(sub["commitment_progression"])
                 unchanged_tot += sub["unchanged_in_progress_count"]
@@ -2112,6 +2196,8 @@ class OrbitV0Toolkit:
             open_out, open_meta = truncate_list(all_open, 50)
             new_f_out, new_f_meta = truncate_list(all_new_f, DEFAULT_BOUNDED_LIST_CAP)
             res_f_out, res_f_meta = truncate_list(all_res_f, DEFAULT_BOUNDED_LIST_CAP)
+            unable_out, unable_meta = truncate_list(all_unable_f, DEFAULT_BOUNDED_LIST_CAP)
+            omitted_out, omitted_meta = truncate_list(omitted_projects, DEFAULT_BOUNDED_LIST_CAP)
             per_f_out, per_f_meta = truncate_list(all_per_f, DEFAULT_BOUNDED_LIST_CAP)
             commit_out, commit_meta = truncate_list(all_commits, DEFAULT_BOUNDED_LIST_CAP)
             per_proj_items, per_proj_meta = truncate_list(
@@ -2124,6 +2210,8 @@ class OrbitV0Toolkit:
                     "still_open_items": open_meta,
                     "newly_appeared_findings": new_f_meta,
                     "resolved_findings": res_f_meta,
+                    "unable_to_reassess_findings": unable_meta,
+                    "omitted_projects": omitted_meta,
                     "persisting_findings": per_f_meta,
                     "commitment_progression": commit_meta,
                     "per_project": per_proj_meta,
@@ -2134,15 +2222,17 @@ class OrbitV0Toolkit:
                     "organization_key": organization_key,
                     "project_key": project_key.strip(),
                     "projects_included": all_pks,
+                    "omitted_projects": omitted_out,
                     "per_project": dict(per_proj_items),
                     "prior_review_label": prior_review_label,
                     "current_review_label": current_review_label,
-                    "comparison_mode": sorted(modes)[0] if len(modes) == 1 else "mixed",
+                    "comparison_mode": next(iter(modes)) if len(modes) == 1 else ("mixed" if modes else "unavailable"),
                     "work_item_deltas": deltas_out,
                     "still_open_items": open_out,
                     "unchanged_in_progress_count": unchanged_tot,
                     "newly_appeared_findings": new_f_out,
                     "resolved_findings": res_f_out,
+                    "unable_to_reassess_findings": unable_out,
                     "persisting_findings": per_f_out,
                     "commitment_progression": commit_out,
                     "truncation": port_truncation,
@@ -2944,8 +3034,6 @@ class OrbitV0Toolkit:
                 return ce
             out: dict[str, Any] = {}
             for k, v in ce.items():
-                if k in {"source_kind", "instance_id"}:
-                    continue
                 if v is None or (k == "linked_work_item_keys" and v == []):
                     continue
                 if k == "review_state_counts" and isinstance(v, dict):
@@ -3168,7 +3256,7 @@ class OrbitV0Toolkit:
         code_entities_omitted_total = 0
         structural_omitted_total = 0
         excluded_mentions_total = 0
-        seen_ce_ids: set[tuple[str, str]] = set()
+        seen_ce_ids: set[tuple[Any, Any, str, str]] = set()
 
         for snap in snaps_ordered:
             part = self._investigate_single_snapshot(
@@ -3194,7 +3282,10 @@ class OrbitV0Toolkit:
             excluded_mentions_total += part["unconfirmed_mentions_excluded_count"]
             compact_work_items_all.extend(part["work_items"])
             for ce in part["code_entities"]:
-                ce_key = (str(ce.get("entity_kind")), str(ce.get("entity_id")))
+                ce_key = (
+                    ce.get("source_kind"), ce.get("instance_id"),
+                    ce["entity_kind"], ce["entity_id"],
+                )
                 if ce_key not in seen_ce_ids:
                     seen_ce_ids.add(ce_key)
                     code_entities.append(ce)
@@ -3208,6 +3299,14 @@ class OrbitV0Toolkit:
         compact_work_items_all.sort(
             key=lambda w: (str(w.get("key") or ""), str(w.get("project_key") or ""))
         )
+        if not include_provenance:
+            identity_counts = Counter(
+                (entity["entity_kind"], entity["entity_id"]) for entity in code_entities
+            )
+            for entity in code_entities:
+                if identity_counts[entity["entity_kind"], entity["entity_id"]] == 1:
+                    entity.pop("source_kind", None)
+                    entity.pop("instance_id", None)
         code_entities.sort(
             key=lambda c: (c["entity_kind"], c["entity_id"], str(c.get("project_key") or ""))
         )

@@ -138,6 +138,7 @@ def _build_scale_fixtures(
         "work_items": work_items,
     }
 
+    merged_at = "2026-03-31T10:00:00Z" if prior_mode else "2026-04-03T10:00:00Z"
     prs: list[dict] = []
     for p in range(1, num_prs + 1):
         # Reference two distinct issues per PR when num_issues >= 2*num_prs so 120 mention edges exist
@@ -150,8 +151,8 @@ def _build_scale_fixtures(
                 "number": p,
                 "title": title,
                 "state": "open" if p % 2 == 0 else "merged",
-                "created_at": "2026-04-02T10:00:00Z",
-                "merged_at": "2026-04-03T10:00:00Z" if p % 2 == 1 else None,
+                "created_at": "2026-03-30T10:00:00Z" if prior_mode else "2026-04-02T10:00:00Z",
+                "merged_at": merged_at if p % 2 == 1 else None,
                 "author_login": f"dev{(p % 4) + 1}",
                 "source_branch": f"feat/{project_key}-{p}",
                 "target_branch": "main",

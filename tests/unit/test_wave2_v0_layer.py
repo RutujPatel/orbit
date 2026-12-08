@@ -1603,7 +1603,7 @@ class TestWave2AdversarialHardening:
         toolkit = OrbitV0Toolkit(store)
 
         def _snap_with_two_instances(label: str, *, include_second: bool) -> dict[str, Any]:
-            doc = _make_jira_doc(org_key="mi-org", project_key="MAHOUT", label=label)
+            doc = _make_jira_doc(org_key="acme-org", project_key="CORE", label=label)
             val = validate_fixture(doc)
             norm = normalize_fixture(val)
             proj = build_v0_review_projection(
@@ -1619,13 +1619,13 @@ class TestWave2AdversarialHardening:
                 "subject_ref": {
                     "source_instance": {"source_kind": "jira", "instance_id": "site-a"},
                     "entity_kind": "jira_issue",
-                    "entity_id": "MAHOUT-1",
+                    "entity_id": "CORE-1",
                 },
                 "corroborating_refs": [
                     {
                         "source_instance": {"source_kind": "github", "instance_id": "gh-1"},
                         "entity_kind": "github_pull_request",
-                        "entity_id": "apache/mahout/1",
+                        "entity_id": "acme/service/1",
                     }
                 ],
                 "disposition": "TRIGGERED",
@@ -1642,13 +1642,13 @@ class TestWave2AdversarialHardening:
                 "subject_ref": {
                     "source_instance": {"source_kind": "jira", "instance_id": "site-b"},
                     "entity_kind": "jira_issue",
-                    "entity_id": "MAHOUT-1",
+                    "entity_id": "CORE-1",
                 },
                 "corroborating_refs": [
                     {
                         "source_instance": {"source_kind": "github", "instance_id": "gh-1"},
                         "entity_kind": "github_pull_request",
-                        "entity_id": "apache/mahout/1",
+                        "entity_id": "acme/service/1",
                     }
                 ],
                 "disposition": "TRIGGERED",
@@ -1661,17 +1661,19 @@ class TestWave2AdversarialHardening:
             return proj
 
         store.save_review_snapshot(
-            "mi-org", "MAHOUT", "2026-W06", _snap_with_two_instances("2026-W06", include_second=True)
+            "acme-org", "CORE", "2026-W06", _snap_with_two_instances("2026-W06", include_second=True)
         )
         store.save_review_snapshot(
-            "mi-org", "MAHOUT", "2026-W07", _snap_with_two_instances("2026-W07", include_second=False)
+            "acme-org", "CORE", "2026-W07", _snap_with_two_instances("2026-W07", include_second=False)
         )
 
-        cmp_res = toolkit.compare_review_periods("mi-org", "MAHOUT", "2026-W06", "2026-W07")
+        cmp_res = toolkit.compare_review_periods("acme-org", "CORE", "2026-W06", "2026-W07")
         assert cmp_res["ok"] is True
         assert len(cmp_res["data"]["persisting_findings"]) == 1
-        assert len(cmp_res["data"]["resolved_findings"]) == 1
-        assert cmp_res["data"]["resolved_findings"][0]["subject_ref"]["source_instance"]["instance_id"] == "site-b"
+        assert cmp_res["data"]["resolved_findings"] == []
+        missing, = cmp_res["data"]["unable_to_reassess_findings"]
+        assert missing["subject_ref"]["source_instance"]["instance_id"] == "site-b"
+        assert missing["reason"] == "subject_not_observed"
 
     def test_non_adjacent_compare_review_periods_fallback_detects_due_date_and_overdue(
         self, tmp_path: Path

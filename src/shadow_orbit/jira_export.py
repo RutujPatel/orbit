@@ -239,8 +239,8 @@ def _validate_export_config(
 
 def _coerce_rest_issues(
     source: Mapping[str, Any] | Sequence[Mapping[str, Any]] | str | Path,
-) -> list[Mapping[str, Any]]:
-    """Load raw Jira REST issue dicts from memory, JSON text, or file path."""
+) -> tuple[list[Mapping[str, Any]], Mapping[str, Any]]:
+    """Load raw Jira REST issues and retain the response metadata."""
     loaded: Any
     if isinstance(source, Path):
         loaded = json.loads(source.read_text(encoding="utf-8"))
@@ -268,7 +268,7 @@ def _coerce_rest_issues(
         if not isinstance(entry, Mapping):
             raise ValueError(f"Jira REST issue at index {idx} must be a JSON object.")
         out.append(entry)
-    return out
+    return out, loaded if isinstance(loaded, Mapping) else {}
 
 
 def _coerce_csv_rows(
@@ -340,6 +340,21 @@ def _extract_nested_name(obj: Any) -> str | None:
     return None
 
 
+def _pagination_complete(metadata: Mapping[str, Any], received: int) -> bool:
+    start = metadata.get("startAt", 0)
+    is_last = metadata.get("isLast")
+    if type(start) is not int or start != 0 or is_last is False:
+        return False
+    if any(metadata.get(key) for key in (
+        "error", "errors", "errorMessages", "issueErrors", "nextPage", "nextPageToken",
+    )):
+        return False
+    if "total" in metadata:
+        total = metadata["total"]
+        return type(total) is int and 0 <= total <= received and (is_last is None or is_last is True)
+    return is_last is True
+
+
 def _extract_rest_changelog(
     issue: Mapping[str, Any],
 ) -> tuple[bool, list[dict[str, Any]], list[datetime | None]]:
@@ -356,66 +371,62 @@ def _extract_rest_changelog(
     if raw_entries is None:
         return False, [], []
 
-    start_at = raw_cl.get("startAt", 0)
-    total = raw_cl.get("total")
-    is_last = raw_cl.get("isLast")
+    pagination_complete = _pagination_complete(raw_cl, len(raw_entries))
+    parsed_changes: list[tuple[dict[str, Any], datetime | None]] = []
+    malformed = False
 
-    pagination_complete = False
-    if isinstance(start_at, int) and not isinstance(start_at, bool) and start_at == 0:
-        if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
-            pagination_complete = len(raw_entries) >= total and is_last is not False
-        elif isinstance(is_last, bool) and is_last is True:
-            pagination_complete = True
-
-    parsed_changes: list[tuple[tuple[int, str, int, int, int], dict[str, Any], datetime | None]] = []
-    any_invalid_change_ts = False
-
-    for entry_idx, entry in enumerate(raw_entries):
+    for entry in raw_entries:
         if not isinstance(entry, Mapping):
+            malformed = True
             continue
-        raw_id = entry.get("id")
-        numeric_id = int(raw_id) if isinstance(raw_id, str) and raw_id.isdigit() else (
-            raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else entry_idx
-        )
         changed_dt, changed_str = _parse_aware_timestamp(entry.get("created"))
-        if changed_dt is None:
-            any_invalid_change_ts = True
         items = entry.get("items")
+        if changed_dt is None or not isinstance(items, list):
+            malformed = True
         if not isinstance(items, list):
             continue
-        for item_idx, cl_item in enumerate(items):
+        for cl_item in items:
             if not isinstance(cl_item, Mapping):
+                malformed = True
                 continue
             field_name = cl_item.get("field")
-            from_val = cl_item["fromString"] if "fromString" in cl_item else cl_item.get("from")
-            to_val = cl_item["toString"] if "toString" in cl_item else cl_item.get("to")
-            change_obj = {
-                "field": str(field_name) if field_name is not None else "",
+            if not isinstance(field_name, str) or not field_name.strip():
+                malformed = True
+                continue
+            from_val = cl_item.get("fromString", cl_item.get("from"))
+            to_val = cl_item.get("toString", cl_item.get("to"))
+            change = {
+                "field": field_name,
                 "from": str(from_val) if from_val is not None else None,
                 "to": str(to_val) if to_val is not None else None,
                 "changed_at": changed_str,
             }
-            sort_key = (
-                0 if changed_dt is not None else 1,
-                changed_str or "",
-                int(numeric_id),
-                entry_idx,
-                item_idx,
-            )
-            parsed_changes.append((sort_key, change_obj, changed_dt))
+            for side, value in (("from", from_val), ("to", to_val)):
+                display_key = f"{side}String"
+                if (
+                    (display_key not in cl_item and side not in cl_item)
+                    or (value is not None and not isinstance(value, str))
+                    or (
+                        field_name.strip().lower() in {"priority", "status"}
+                        and display_key not in cl_item
+                        and isinstance(value, str)
+                        and value.strip().isdecimal()
+                    )
+                ):
+                    change[f"_unknown_{side}"] = True
+            parsed_changes.append((change, changed_dt))
 
-    if not any_invalid_change_ts:
-        parsed_changes.sort(key=lambda row: row[0])
-
-    changes_out = [row[1] for row in parsed_changes]
-    change_dts = [row[2] for row in parsed_changes]
-    history_complete = pagination_complete and not any_invalid_change_ts
+    # Python's stable sort preserves source order for equal instants.
+    parsed_changes.sort(key=lambda row: (row[1] is None, row[1]))
+    changes_out = [row[0] for row in parsed_changes]
+    change_dts = [row[1] for row in parsed_changes]
+    history_complete = pagination_complete and not malformed
     return history_complete, changes_out, change_dts
 
 
-def _replay_status_and_filter_changes(
+def _replay_fields_and_filter_changes(
     *,
-    current_status: str | None,
+    current_fields: dict[str, str | None],
     changes: list[dict[str, Any]],
     change_dts: list[datetime | None],
     history_complete: bool,
@@ -424,29 +435,56 @@ def _replay_status_and_filter_changes(
     updated_dt: datetime | None,
     updated_str: str | None,
     cutoff_dt: datetime,
-) -> tuple[str | None, list[dict[str, Any]], str | None]:
-    """Filter post-cutoff transitions, gate status replay on history completeness, and clamp updated_at."""
-    if not changes or any(dt is None for dt in change_dts):
-        return current_status, changes, updated_str
-
+    tz_info: ZoneInfo,
+) -> tuple[dict[str, str | None], list[dict[str, Any]], str | None]:
+    """Rewind rule inputs only where the available changelog supports their values."""
     paired = list(zip(changes, change_dts, strict=True))
     in_cutoff_pairs = [(chg, dt) for chg, dt in paired if dt is not None and dt <= cutoff_dt]
-    in_cutoff = [chg for chg, _ in in_cutoff_pairs]
-    after_cutoff = [chg for chg, dt in paired if dt is not None and dt > cutoff_dt]
+    in_cutoff = [
+        {key: change[key] for key in ("field", "from", "to", "changed_at")}
+        for change, dt in paired
+        if dt is None or dt <= cutoff_dt
+    ]
 
-    replayed_status = current_status
-    if history_complete:
-        for chg in reversed(after_cutoff):
-            if chg.get("field") != "status":
-                continue
-            if replayed_status is not None and chg.get("to") == replayed_status:
-                from_val = chg.get("from")
-                if isinstance(from_val, str) and from_val.strip():
-                    replayed_status = from_val.strip()
+    replayed = dict(current_fields)
+    uncertain: set[str] = set()
+    for change, changed_at in reversed(paired):
+        field = change["field"].strip().lower()
+        if field == "due date":
+            field = "duedate"
+        if field not in replayed or field in uncertain:
+            continue
+        if changed_at is not None and changed_at <= cutoff_dt:
+            continue
+        if field == "status" and not history_complete:
+            continue
+        before, after = change["from"], change["to"]
+        if field == "duedate":
+            before_dt, before = _parse_due_date_value(before, tz_info)
+            after_dt, after = _parse_due_date_value(after, tz_info)
+            valid = (before is None or before_dt is not None) and (after is None or after_dt is not None)
+        else:
+            before = before.strip() if before is not None else None
+            after = after.strip() if after is not None else None
+            valid = bool(before) and bool(after)
+        if (
+            not history_complete
+            or changed_at is None
+            or change.get("_unknown_from")
+            or change.get("_unknown_to")
+            or not valid
+            or after != replayed[field]
+        ):
+            replayed[field] = None
+            uncertain.add(field)
+        else:
+            replayed[field] = before
 
     effective_updated = updated_str
     if (
-        created_dt is not None
+        changes
+        and all(dt is not None for dt in change_dts)
+        and created_dt is not None
         and created_dt <= cutoff_dt
         and updated_dt is not None
         and updated_dt > cutoff_dt
@@ -456,7 +494,7 @@ def _replay_status_and_filter_changes(
         elif created_str is not None:
             effective_updated = created_str
 
-    return replayed_status, in_cutoff, effective_updated
+    return replayed, in_cutoff, effective_updated
 
 
 def _finalize_work_items_with_status_mapping(
@@ -518,6 +556,8 @@ def _assemble_fixture_document(
     mapping_result: StatusMappingResult,
     input_format: str,
     input_record_count: int,
+    source_total_count: int | None = None,
+    scope_complete: bool | None = None,
 ) -> JiraExportBundle:
     """Build the canonical ``shadow-jira-fixture-v1`` payload and export report."""
     fixture_id = (
@@ -567,9 +607,12 @@ def _assemble_fixture_document(
         "history_incomplete_item_count": history_incomplete_count,
     }
 
+    if source_total_count is not None:
+        reconciliation["source_total_count"] = source_total_count
+
     source_completeness: dict[str, Any] = {
         "input_format": input_format,
-        "scope_complete": config.scope_complete,
+        "scope_complete": config.scope_complete if scope_complete is None else scope_complete,
         "history_complete_by_default": history_complete_default,
         "status_mapping_provenance": dict(mapping_result.provenance),
         "unmapped_statuses": list(mapping_result.unmapped_statuses),
@@ -626,7 +669,9 @@ def export_jira_rest_with_report(
 ) -> JiraExportBundle:
     """Transform Jira Cloud REST issue JSON (bulkfetch/search shape) into a fixture."""
     period_utc, cutoff_dt, accepted_prefixes, tz_info = _validate_export_config(config)
-    raw_issues = _coerce_rest_issues(source)
+    raw_issues, metadata = _coerce_rest_issues(source)
+    total = metadata.get("total")
+    source_total = total if type(total) is int and total >= 0 else None
 
     status_category_by_name: dict[str, set[str]] = defaultdict(set)
     pending_items: list[dict[str, Any]] = []
@@ -669,8 +714,8 @@ def export_jira_rest_with_report(
         _, due_str = _parse_due_date_value(raw_due, tz_info)
 
         history_complete, parsed_changes, change_dts = _extract_rest_changelog(raw)
-        cutoff_status, cutoff_changes, effective_updated = _replay_status_and_filter_changes(
-            current_status=status_name,
+        cutoff_fields, cutoff_changes, effective_updated = _replay_fields_and_filter_changes(
+            current_fields={"status": status_name, "priority": priority, "duedate": due_str},
             changes=parsed_changes,
             change_dts=change_dts,
             history_complete=history_complete,
@@ -679,6 +724,7 @@ def export_jira_rest_with_report(
             updated_dt=updated_dt,
             updated_str=updated_str,
             cutoff_dt=cutoff_dt,
+            tz_info=tz_info,
         )
 
         work_item: dict[str, Any] = {
@@ -686,13 +732,13 @@ def export_jira_rest_with_report(
             "key": key,
             "title": summary,
             "item_type": item_type,
-            "priority": priority,
-            "status": cutoff_status,
+            "priority": cutoff_fields["priority"],
+            "status": cutoff_fields["status"],
             "assignee": assignee,
             "created_at": created_str,
             "updated_at": effective_updated,
             "resolved_at": resolved_str,
-            "due_at": due_str,
+            "due_at": cutoff_fields["duedate"],
             "planned_at_period_start": None,
             "history_complete": history_complete,
             "changes": cutoff_changes,
@@ -713,6 +759,8 @@ def export_jira_rest_with_report(
         mapping_result=mapping_result,
         input_format="jira_rest_json",
         input_record_count=len(raw_issues),
+        source_total_count=source_total,
+        scope_complete=config.scope_complete and _pagination_complete(metadata, len(raw_issues)),
     )
 
 

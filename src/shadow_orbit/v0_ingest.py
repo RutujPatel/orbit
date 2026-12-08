@@ -8,6 +8,7 @@ projection and Markdown outputs.
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 import re
 from typing import Any
@@ -35,7 +36,11 @@ from shadow_orbit.v0_review import (
     render_v0_review_markdown,
 )
 from shadow_orbit.v0_store import LocalOrbitStore, SnapshotNotFoundError
-from shadow_orbit.validation import _extract_accepted_key_prefixes, validate_fixture
+from shadow_orbit.validation import (
+    _extract_accepted_key_prefixes,
+    parse_aware_datetime,
+    validate_fixture,
+)
 
 
 _PROJECT_KEY_PREFIX_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -81,6 +86,11 @@ def _resolve_mention_policy(
         f"project_key {project_key!r} does not match ^[A-Z][A-Z0-9_]*$; "
         "provide explicit --mention-prefixes / mention_prefixes."
     )
+
+
+def _check_github_timestamp(value: datetime | None, field: str, cutoff: datetime) -> None:
+    if value is not None and value > cutoff:
+        raise ValueError(f"GitHub {field} is later than the Jira review cutoff {cutoff.isoformat()}.")
 
 
 def ingest_v0_snapshot(
@@ -145,8 +155,11 @@ def ingest_v0_snapshot(
     resolved_jira_status: SourceCoverageStatus = (
         jira_status
         if jira_status is not None
-        else ("OBSERVED" if len(in_window_normalized_jira.work_items) > 0 else "EMPTY")
+        else ("OBSERVED" if in_window_normalized_jira.work_items else "EMPTY")
     )
+
+    if raw_completeness.get("scope_complete") is False and resolved_jira_status == "OBSERVED":
+        resolved_jira_status = "PARTIAL"
 
     evidence_bundle: EvidenceBundle | None = None
     evidence_bundle_dict: dict[str, Any] | None = None
@@ -160,6 +173,26 @@ def ingest_v0_snapshot(
         gh_doc = load_fixture(github_fixture_path)
         val_gh = validate_github_fixture(gh_doc)
         norm_gh = normalize_github_fixture(val_gh)
+        review_cutoff = normalized_jira.review_period.review_cutoff_at
+        github_cutoff = gh_doc["observation_context"].get("source_cutoff_at")
+        if github_cutoff is not None:
+            _check_github_timestamp(
+                parse_aware_datetime(github_cutoff, "GitHub source_cutoff_at"),
+                "source_cutoff_at",
+                review_cutoff,
+            )
+        for obs in norm_gh.observations:
+            for field in ("created_at", "merged_at", "committed_at", "submitted_at"):
+                _check_github_timestamp(getattr(obs.observed_state, field, None), field, review_cutoff)
+        # The normalized PR state does not carry closed_at.
+        for repo in val_gh.accepted_repositories:
+            for pr in repo.get("pull_requests", []):
+                if pr.get("closed_at") is not None:
+                    _check_github_timestamp(
+                        parse_aware_datetime(pr["closed_at"], "GitHub closed_at"),
+                        "closed_at",
+                        review_cutoff,
+                    )
 
         jira_instance = SourceInstance("jira", site_id)
         j_ctx, j_obs, j_qi = adapt_jira_evidence(
@@ -215,6 +248,21 @@ def ingest_v0_snapshot(
     if prior_jira_fixture_path is not None:
         prior_jira_doc = load_fixture(prior_jira_fixture_path)
         prior_normalized_jira = normalize_fixture(validate_fixture(prior_jira_doc))
+        prior_period = prior_normalized_jira.review_period
+        if (
+            prior_jira_doc["organization"]["external_key"] != org_key
+            or prior_jira_doc["project"]["project_key"] != project_key
+        ):
+            raise ValueError("The prior Jira fixture must belong to the current organization and project.")
+        if (
+            prior_period.review_cutoff_at >= normalized_jira.review_period.review_cutoff_at
+            or prior_period.source_cutoff_at >= source_cutoff
+        ):
+            raise ValueError("The prior Jira cutoffs must precede the current cutoffs.")
+        if prior_period.label == review_label:
+            raise ValueError("The prior Jira label must differ from the current label.")
+        if prior_review_label is not None and prior_period.label != prior_review_label:
+            raise ValueError("The prior Jira fixture label must match prior_review_label.")
 
     effective_prior_label = prior_review_label or (
         prior_normalized_jira.review_period.label
@@ -225,6 +273,23 @@ def ingest_v0_snapshot(
     prior_human_state = None
     prior_prepared_commitment_keys: frozenset[str] = frozenset()
     if effective_prior_label is not None:
+        try:
+            prior_snap = store.load_review_snapshot(org_key, project_key, effective_prior_label)
+        except SnapshotNotFoundError as exc:
+            if prior_review_label is not None and prior_normalized_jira is not None:
+                raise ValueError("The prior_review_label must identify a stored snapshot.") from exc
+        else:
+            stored_review = prior_snap["projection"]["review"]
+            for field in ("review_cutoff_at", "source_cutoff_at"):
+                stored_cutoff = parse_aware_datetime(stored_review.get(field), f"prior snapshot {field}")
+                if stored_cutoff >= getattr(normalized_jira.review_period, field):
+                    raise ValueError(f"The prior snapshot {field} must precede the current cutoff.")
+                if prior_normalized_jira is not None and stored_cutoff != getattr(prior_period, field):
+                    raise ValueError(f"The prior Jira fixture {field} disagrees with the stored snapshot.")
+            prior_prepared_commitment_keys = frozenset(
+                c["external_key"]
+                for c in prior_snap["projection"].get("commitments", {}).get("items", [])
+            )
         prior_human_state = store.export_prior_human_state(
             org_key,
             project_key,
@@ -232,20 +297,6 @@ def ingest_v0_snapshot(
             review_label,
             current_cutoff_at=normalized_jira.review_period.review_cutoff_at,
         )
-        try:
-            prior_snap = store.load_review_snapshot(
-                org_key,
-                project_key,
-                effective_prior_label,
-            )
-            prior_prepared_commitment_keys = frozenset(
-                c["external_key"]
-                for c in prior_snap.get("projection", {})
-                .get("commitments", {})
-                .get("items", [])
-            )
-        except SnapshotNotFoundError:
-            prior_prepared_commitment_keys = frozenset()
 
     source_coverage = SourceCoverage(
         jira_status=resolved_jira_status,
