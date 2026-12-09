@@ -170,6 +170,10 @@ PY
 orbit_ingest
 ```
 
+For a complete zero-PR export, `--github-status EMPTY` accepts the GitHub fixture
+with `"repositories": []` and records `EMPTY` coverage. The export's source
+cutoff must be present and at or before the Jira review cutoff.
+
 Use `ORBIT_PILOT_SCAN_PR_BODIES=1 orbit_ingest` to pass `--include-pr-body-mentions` when the team approves analysis of PR body text. For review two, set `ORBIT_PILOT_PRIOR_REVIEW` to the first review's label, advance the window and cutoff, export both sources again, and repeat `orbit_ingest`. A new period gets a new label. Existing labels preserve their original evidence.
 
 The commands below read the operator token directly into curl's header input. They keep credentials out of command arguments and terminal output.
