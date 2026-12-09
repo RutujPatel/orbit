@@ -8517,7 +8517,9 @@ The annotated local tag `orbit-plugin-v0-ed825ce` identifies the runtime checkpo
 
 The full suite at `ed825ce` recorded **1,212 passed, 0 failed, 0 skipped, and 2 external-network tests deselected**. The targeted Python 3.13 suite recorded 196 passes with networking disabled. A separate live Codex session exercised the authenticated MCP server with synthetic reviews and verified that an approved finding disposition could be retrieved in a fresh session.
 
-**Provider verification is pending.** The sync tests used synthetic provider responses. The remaining S-021/S-022 check requires an ORBIT-owned Jira Cloud sandbox and GitHub test repository. Run credential validation and one read-only sync there. Record the observed Jira search cursor, changelog page offsets, GitHub next-page links, and a source URL verified against its stored locator. Record single-page collections as such. The operator procedure is in `docs/operations/hosted-v0-pilot-runbook.md`.
+**Live provider verification, 2026-12-09.** The unmodified sync CLI passed credential validation and recorded both sources as `OBSERVED` using the ORX Jira sandbox and the public `RutujPatel/orbit-sandbox-test` repository. At the shared cutoff of 11:40:36 UTC, two issues and two PRs produced zero Track A findings and one supported `ORBIT-XB-02` finding. PR #1 was merged while ORX-1 was still To Do. The summary exposed source links for both issues and both PRs. All three evidence locators for the finding resolved to the expected Jira issue or GitHub PR.
+
+A separate live probe requested one row per page. Jira search returned two populated pages with continuation tokens, followed by an empty final page with `isLast: true`. Each issue’s changelog yielded two distinct histories at offsets 0 and 1. The probe lowered the outgoing changelog page size from 100 to 1 and used the production stitching logic. GitHub returned PR #2, then PR #1 via its next-page link. The client reported complete coverage. The verification used the operator's existing GitHub CLI login. Validation under the dedicated repository-scoped, read-only fine-grained token remains pending.
 
 ---
 
