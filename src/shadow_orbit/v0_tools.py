@@ -178,6 +178,12 @@ def _bound_str(value: Any, max_len: int) -> Any:
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "get_review_summary",
+        "title": "Get Review Summary",
+        "annotations": {
+            "title": "Get Review Summary",
+            "readOnlyHint": True,
+            "openWorldHint": False,
+        },
         "description": (
             "Return compact, progressive-retrieval review metadata, source coverage, "
             "supporting facts, linkage overview, finding summaries, commitment counts, and limitation counts. "
@@ -201,6 +207,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "get_finding_evidence",
+        "title": "Get Finding Evidence",
+        "annotations": {
+            "title": "Get Finding Evidence",
+            "readOnlyHint": True,
+            "openWorldHint": False,
+        },
         "description": (
             "Return full deterministic explanation, calculations, observed values, "
             "provenance_refs, and live in-memory dereference status for a Track A or Track B finding."
@@ -223,6 +235,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "compare_review_periods",
+        "title": "Compare Review Periods",
+        "annotations": {
+            "title": "Compare Review Periods",
+            "readOnlyHint": True,
+            "openWorldHint": False,
+        },
         "description": (
             "Compare two persisted review snapshots for work-item deltas, finding changes, and commitment progression. "
             "Discloses findings that could not be reassessed and projects missing from either period. "
@@ -249,6 +267,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "investigate_delivery_question",
+        "title": "Investigate Delivery Question",
+        "annotations": {
+            "title": "Investigate Delivery Question",
+            "readOnlyHint": True,
+            "openWorldHint": False,
+        },
         "description": (
             "Bounded deterministic retrieval across snapshot work items, compact code_entities "
             "(pull requests, commits, branches, reviews), findings, cross-system relationships (omitting "
@@ -316,6 +340,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "record_review_decision",
+        "title": "Record Review Decision",
+        "annotations": {
+            "title": "Record Review Decision",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "description": (
             "Persist an immutable human review decision to the tenant-scoped ledger. "
             "Requires confirmed_by_human=true (S-005) and an idempotency_key (S-026)."
@@ -347,6 +379,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "create_commitment",
+        "title": "Create Commitment",
+        "annotations": {
+            "title": "Create Commitment",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "description": (
             "Persist a human-confirmed commitment with a supplied or derived idempotency key (S-026). "
             "Requires confirmed_by_human=true (S-005), non-empty owner/summary, and aware ISO due_at."
@@ -380,6 +420,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "update_commitment_status",
+        "title": "Update Commitment Status",
+        "annotations": {
+            "title": "Update Commitment Status",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "description": (
             "Transition an open commitment to COMPLETED, CANCELLED, or SUPERSEDED via "
             "append-only ledger entry. Requires confirmed_by_human=true (S-005)."
@@ -412,6 +460,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "record_finding_disposition",
+        "title": "Record Finding Disposition",
+        "annotations": {
+            "title": "Record Finding Disposition",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "description": (
             "Record an append-only human disposition (ACKNOWLEDGED, DISCUSSED, DEFERRED, or RESOLVED) "
             "for a Track A or Track B finding in a persisted review snapshot. "
@@ -3398,9 +3454,10 @@ class OrbitV0Toolkit:
                 return self._map_store_error(exc)
             for finding in (*part["track_a_findings"], *part["track_b_findings"]):
                 disposition = dispositions.get(finding["finding_id"])
-                if disposition is not None and disposition.approved_by is not None:
+                if disposition is not None:
                     finding["review_disposition"] = disposition.disposition
-                    finding["approved_by"] = disposition.approved_by
+                    if disposition.approved_by is not None:
+                        finding["approved_by"] = disposition.approved_by
             compact_track_a_all.extend(part["track_a_findings"])
             compact_track_b_all.extend(part["track_b_findings"])
             compact_sup_b_all.extend(part["suppressed_track_b_evaluations"])

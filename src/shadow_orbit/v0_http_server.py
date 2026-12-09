@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,7 @@ import secrets
 import signal
 import sys
 from threading import Lock
+import time
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -114,6 +116,8 @@ class HttpServerConfig:
     # None enables the port-independent loopback policy. An explicit empty set accepts no Origin.
     allowed_origins: frozenset[str] | None = None
     max_body_bytes: int = 262_144
+    max_sessions: int = 256
+    session_ttl_seconds: float = 86_400.0
 
     def __post_init__(self) -> None:
         principals = tuple(self.principals)
@@ -129,6 +133,11 @@ class HttpServerConfig:
             object.__setattr__(self, "allowed_origins", origins)
         if type(self.max_body_bytes) is not int or self.max_body_bytes < 1:
             raise ValueError("max_body_bytes must be a positive integer.")
+        if type(self.max_sessions) is not int or self.max_sessions < 1:
+            raise ValueError("max_sessions must be a positive integer.")
+        ttl = self.session_ttl_seconds
+        if type(ttl) not in {int, float} or not 0 < ttl < math.inf:
+            raise ValueError("session_ttl_seconds must be a finite positive number.")
 
     @classmethod
     def from_env(
@@ -188,10 +197,11 @@ class _PrincipalStore(LocalOrbitStore):
         ]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Session:
     principal_identity: tuple[str, str]
     protocol_version: str
+    last_accessed: float
 
 
 class _OrbitHTTPServer(ThreadingHTTPServer):
@@ -202,15 +212,35 @@ class _OrbitHTTPServer(ThreadingHTTPServer):
         address: tuple[str, int],
         store: LocalOrbitStore,
         config: HttpServerConfig,
+        clock: Callable[[], float],
     ) -> None:
         self.config = config
+        self.clock = clock
         self.credentials = tuple((principal.token.encode("ascii"), principal)
                                  for principal in config.principals)
         self.scoped_stores = {id(principal): _PrincipalStore(store, principal)
                               for principal in config.principals}
-        self.sessions: dict[str, _Session] = {}
+        self.sessions: OrderedDict[str, _Session] = OrderedDict()
         self.session_lock = Lock()
         super().__init__(address, _OrbitHandler)
+
+    def _purge_expired_sessions(self, now: float) -> None:
+        # Caller holds session_lock. Least recently used sessions are first.
+        while self.sessions:
+            oldest = next(iter(self.sessions.values()))
+            if now - oldest.last_accessed < self.config.session_ttl_seconds:
+                break
+            self.sessions.popitem(last=False)
+
+    def create_session(self, principal: HttpAuthPrincipal, protocol: str) -> str:
+        with self.session_lock:
+            now = self.clock()
+            self._purge_expired_sessions(now)
+            if len(self.sessions) >= self.config.max_sessions:
+                self.sessions.popitem(last=False)
+            session_id = secrets.token_hex(16)
+            self.sessions[session_id] = _Session(principal.identity, protocol, now)
+            return session_id
 
     def authenticate(self, authorization: list[str]) -> HttpAuthPrincipal | None:
         scheme, _, supplied = (authorization[0] if len(authorization) == 1 else "").partition(" ")
@@ -308,10 +338,15 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             return True, None
         session_id = ids[0] if len(ids) == 1 else ""
         with self.server.session_lock:
+            now = self.server.clock()
+            self.server._purge_expired_sessions(now)
             session = self.server.sessions.get(session_id)
             if session is not None and session.principal_identity == principal.identity:
                 if revoke:
                     del self.server.sessions[session_id]
+                else:
+                    session.last_accessed = now
+                    self.server.sessions.move_to_end(session_id)
                 return True, session
         if session is None:
             self._error(HTTPStatus.NOT_FOUND, "SESSION_NOT_FOUND", "MCP session not found.")
@@ -376,9 +411,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
 
         if isinstance(message, dict) and message.get("method") == "initialize" and "result" in response:
             protocol = response["result"]["protocolVersion"]
-            session_id = secrets.token_hex(16)
-            with self.server.session_lock:
-                self.server.sessions[session_id] = _Session(principal.identity, protocol)
+            session_id = self.server.create_session(principal, protocol)
             headers.update({"MCP-Protocol-Version": protocol, "Mcp-Session-Id": session_id})
         self._send(HTTPStatus.OK, response, headers=headers)
 
@@ -487,8 +520,9 @@ def create_server(
     *,
     host: str = "127.0.0.1",
     port: int = 8080,
+    clock: Callable[[], float] = time.monotonic,
 ) -> ThreadingHTTPServer:
-    return _OrbitHTTPServer((host, port), store, config)
+    return _OrbitHTTPServer((host, port), store, config, clock)
 
 
 def main(argv: list[str] | None = None) -> int:

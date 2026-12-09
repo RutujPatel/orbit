@@ -17,6 +17,7 @@ from shadow_orbit.cross_system_fusion import correlate_cross_system_evidence
 from shadow_orbit.evidence_assembly import assemble_evidence_bundle
 from shadow_orbit.evidence_types import (
     EvidenceBundle,
+    ObservationContext,
     SourceInstance,
     serialize_evidence_bundle,
 )
@@ -24,7 +25,11 @@ from shadow_orbit.fixture_io import load_fixture
 from shadow_orbit.github_mentions import MentionLexicalPolicy
 from shadow_orbit.github_normalization import normalize_github_fixture
 from shadow_orbit.github_relationships import resolve_github_relationships
-from shadow_orbit.github_validation import validate_github_fixture
+from shadow_orbit.github_validation import (
+    ValidatedGitHubFixture,
+    _validate_document_structure,
+    validate_github_fixture,
+)
 from shadow_orbit.jira_evidence_adapter import adapt_jira_evidence
 from shadow_orbit.normalization import normalize_fixture
 from shadow_orbit.types import NormalizedFixture, WorkItem
@@ -91,6 +96,41 @@ def _resolve_mention_policy(
 def _check_github_timestamp(value: datetime | None, field: str, cutoff: datetime) -> None:
     if value is not None and value > cutoff:
         raise ValueError(f"GitHub {field} is later than the Jira review cutoff {cutoff.isoformat()}.")
+
+
+def _validate_empty_github_export(
+    document: dict[str, Any], review_cutoff: datetime,
+) -> ValidatedGitHubFixture:
+    """Keep the declared observation context for a complete zero-PR export."""
+    _validate_document_structure(document)
+    context = document["observation_context"]
+    cutoff = parse_aware_datetime(context.get("source_cutoff_at"), "GitHub source_cutoff_at")
+    _check_github_timestamp(cutoff, "source_cutoff_at", review_cutoff)
+    start = context.get("observed_interval_starts_at")
+    end = context.get("observed_interval_ends_at_exclusive")
+    observed_start = parse_aware_datetime(start, "GitHub observed_interval_starts_at") if start is not None else None
+    observed_end = parse_aware_datetime(end, "GitHub observed_interval_ends_at_exclusive") if end is not None else None
+    if observed_start is not None and observed_end is not None and observed_start >= observed_end:
+        raise ValueError("GitHub observation start must precede its exclusive end.")
+    note = context.get("coverage_note")
+    if note is not None and not isinstance(note, str):
+        raise ValueError("GitHub coverage_note must be a string.")
+    source = SourceInstance("github", document["source_instance"]["instance_id"])
+    return ValidatedGitHubFixture(
+        raw_document=document,
+        source_instance=source,
+        observation_context=ObservationContext(
+            observation_id=context["observation_id"],
+            source_instance=source,
+            observed_interval_starts_at=observed_start,
+            observed_interval_ends_at_exclusive=observed_end,
+            source_cutoff_at=cutoff,
+            coverage_note=note,
+        ),
+        accepted_repositories=(),
+        quarantined_records=(),
+        quality_issues=(),
+    )
 
 
 def ingest_v0_snapshot(
@@ -171,16 +211,19 @@ def ingest_v0_snapshot(
         resolved_github_status: SourceCoverageStatus = github_status or "NOT_REQUESTED"
     else:
         gh_doc = load_fixture(github_fixture_path)
-        val_gh = validate_github_fixture(gh_doc)
-        norm_gh = normalize_github_fixture(val_gh)
         review_cutoff = normalized_jira.review_period.review_cutoff_at
-        github_cutoff = gh_doc["observation_context"].get("source_cutoff_at")
-        if github_cutoff is not None:
-            _check_github_timestamp(
-                parse_aware_datetime(github_cutoff, "GitHub source_cutoff_at"),
-                "source_cutoff_at",
-                review_cutoff,
-            )
+        if gh_doc.get("repositories") == [] and github_status in (None, "EMPTY"):
+            val_gh = _validate_empty_github_export(gh_doc, review_cutoff)
+        else:
+            val_gh = validate_github_fixture(gh_doc)
+            github_cutoff = gh_doc["observation_context"].get("source_cutoff_at")
+            if github_cutoff is not None:
+                _check_github_timestamp(
+                    parse_aware_datetime(github_cutoff, "GitHub source_cutoff_at"),
+                    "source_cutoff_at",
+                    review_cutoff,
+                )
+        norm_gh = normalize_github_fixture(val_gh)
         for obs in norm_gh.observations:
             for field in ("created_at", "merged_at", "committed_at", "submitted_at"):
                 _check_github_timestamp(getattr(obs.observed_state, field, None), field, review_cutoff)
