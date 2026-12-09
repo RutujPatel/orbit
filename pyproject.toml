@@ -13,10 +13,6 @@ dependencies = []
 test = [
     "pytest>=8.3,<9"
 ]
-qualification = [
-    "jsonschema>=4.20",
-    "pymongo>=4.6"
-]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -27,13 +23,8 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-markers = [
-    "external_network: tests that perform live network calls to external services",
-]
 addopts = [
     "-ra",
     "--strict-config",
-    "--strict-markers",
-    "-m",
-    "not external_network"
+    "--strict-markers"
 ]

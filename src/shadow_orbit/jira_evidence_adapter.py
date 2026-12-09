@@ -34,7 +34,6 @@ from shadow_orbit.evidence_types import (
     QualityIssue,
     SourceInstance,
 )
-from shadow_orbit.normalization import canonicalize_status_category
 from shadow_orbit.types import (
     DataQualityCondition,
     NormalizedFixture,
@@ -45,7 +44,6 @@ from shadow_orbit.types import (
 
 _QUALITY_CODE_MAP: dict[str, str] = {
     "UNKNOWN_STATUS": "unsupported_value",
-    "UNSUPPORTED_STATUS_CATEGORY": "unsupported_value",
     "UNKNOWN_PRIORITY": "unsupported_value",
     "PARTIAL_HISTORY": "incomplete",
     "INVALID_OPTIONAL_TIMESTAMP": "invalid",
@@ -255,12 +253,6 @@ def adapt_jira_evidence(
     raw_items: list[dict[str, Any]] = normalized.raw_document[
         "work_items"
     ]
-    raw_indices_by_key: dict[str, list[int]] = {}
-    for idx, item in enumerate(raw_items):
-        if isinstance(item, dict):
-            item_key = item.get("key")
-            if isinstance(item_key, str):
-                raw_indices_by_key.setdefault(item_key, []).append(idx)
 
     entity_refs_by_key: dict[str, EntityRef] = {}
     provenance_by_key: dict[str, ProvenanceRef] = {}
@@ -275,12 +267,7 @@ def adapt_jira_evidence(
         )
         entity_refs_by_key[key] = entity_ref
 
-        matches = raw_indices_by_key.get(key, [])
-        if len(matches) == 0:
-            raise ValueError(f"No raw record found for WorkItem key {key!r}")
-        if len(matches) > 1:
-            raise ValueError(f"Multiple raw records found for WorkItem key {key!r}")
-        raw_index = matches[0]
+        raw_index = _resolve_raw_index(key, raw_items)
         provenance_by_key[key] = ProvenanceRef(
             source_instance=source_instance,
             observation_id=observation_id,
@@ -309,12 +296,11 @@ def adapt_jira_evidence(
     for work_item in normalized.work_items:
         key = work_item.key
 
-        canon_status_cat, _ = canonicalize_status_category(work_item.status_category)
         state = JiraIssueState(
             key=key,
             source_status=work_item.source_status,
             source_priority=work_item.source_priority,
-            status_category=canon_status_cat,
+            status_category=work_item.status_category,
             priority_band=work_item.priority_band,
             assignee=work_item.assignee,
             created_at=work_item.created_at,

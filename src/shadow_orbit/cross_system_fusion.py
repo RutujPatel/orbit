@@ -45,8 +45,6 @@ from shadow_orbit.github_mentions import (
     resolve_github_jira_mentions,
 )
 from shadow_orbit.github_normalization import NormalizedGitHubFixture
-from shadow_orbit.normalization import canonicalize_status_category
-from shadow_orbit.types import DataQualityCondition
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,21 +56,14 @@ class CrossSystemFusionResult:
     unresolved_references: tuple[UnresolvedReference, ...] = ()
     state_alignments: tuple[CrossSystemStateAlignment, ...] = ()
     quality_issues: tuple[QualityIssue, ...] = ()
-    data_quality_conditions: tuple[DataQualityCondition, ...] = ()
 
 
 def _sort_alignment_key(
     a: CrossSystemStateAlignment,
-) -> tuple[str, str, str, str, str, str, str, str, str, str, str, str]:
+) -> tuple[str, str, str, str, str, str]:
     """Deterministic canonical sort key for CrossSystemStateAlignment."""
     return (
-        a.subject_ref.source_instance.source_kind,
-        a.subject_ref.source_instance.instance_id,
-        a.subject_ref.entity_kind,
         a.subject_ref.entity_id,
-        a.corroborating_ref.source_instance.source_kind,
-        a.corroborating_ref.source_instance.instance_id,
-        a.corroborating_ref.entity_kind,
         a.corroborating_ref.entity_id,
         a.relationship_kind,
         a.state_comparison,
@@ -109,16 +100,7 @@ def correlate_cross_system_evidence(
     # ── 1. Resolve Jira Source Instance ──────────────────────────────
     if jira_source_instance is None:
         if jira_observations:
-            distinct_instances = {
-                obs.entity_ref.source_instance
-                for obs in jira_observations
-            }
-            if len(distinct_instances) > 1:
-                raise ValueError(
-                    "Multiple distinct SourceInstance values present in jira_observations; "
-                    "explicit jira_source_instance must be provided."
-                )
-            jira_source_instance = next(iter(distinct_instances))
+            jira_source_instance = jira_observations[0].entity_ref.source_instance
         else:
             jira_source_instance = SourceInstance(source_kind="jira", instance_id="default")
 
@@ -134,12 +116,13 @@ def correlate_cross_system_evidence(
                 jira_obs_by_id[key] = []
             jira_obs_by_id[key].append(obs)
 
-    # ── 3. Index GitHub observations by canonical EntityRef ──────────
-    gh_obs_by_key: dict[EntityRef, list[EvidenceObservation]] = {}
+    # ── 3. Index GitHub observations by (entity_kind, entity_id) ─────
+    gh_obs_by_key: dict[tuple[str, str], list[EvidenceObservation]] = {}
     for obs in github_fixture.observations:
-        if obs.entity_ref not in gh_obs_by_key:
-            gh_obs_by_key[obs.entity_ref] = []
-        gh_obs_by_key[obs.entity_ref].append(obs)
+        k = (obs.entity_ref.entity_kind, obs.entity_ref.entity_id)
+        if k not in gh_obs_by_key:
+            gh_obs_by_key[k] = []
+        gh_obs_by_key[k].append(obs)
 
     # ── 4. Resolve Declared Mentions (DECLARED_MENTION) ───────────────
     # Uses existing resolve_github_jira_mentions for exact lexical matching & provenance
@@ -158,34 +141,12 @@ def correlate_cross_system_evidence(
 
     # ── 6. Evaluate Cross-System State & Temporal Alignments ─────────
     state_alignments: list[CrossSystemStateAlignment] = []
-    stale_res_conditions: dict[str, DataQualityCondition] = {}
-
-    def _record_stale_resolution(j_state: JiraIssueState, norm_cat: str) -> None:
-        if j_state.resolved_at is not None and norm_cat in {"todo", "in_progress", "blocked"}:
-            stale_res_conditions.setdefault(
-                j_state.key,
-                DataQualityCondition(
-                    code="STALE_RESOLUTION",
-                    subject_key=j_state.key,
-                    message=(
-                        f"{j_state.key} has resolved_at set while current status "
-                        f"category is {norm_cat!r} ({j_state.source_status!r}); "
-                        "resolved_at is ignored for cross-system resolution comparisons."
-                    ),
-                ),
-            )
-
-    for obs_list in jira_obs_by_id.values():
-        for j_obs in obs_list:
-            if isinstance(j_obs.observed_state, JiraIssueState):
-                j_cat, _ = canonicalize_status_category(j_obs.observed_state.status_category)
-                _record_stale_resolution(j_obs.observed_state, j_cat)
 
     for rel in declared_mentions:
         gh_ref = rel.subject_ref
         jira_ref = rel.object_ref
 
-        matching_gh = gh_obs_by_key.get(gh_ref, [])
+        matching_gh = gh_obs_by_key.get((gh_ref.entity_kind, gh_ref.entity_id), [])
         matching_jira = jira_obs_by_id.get(jira_ref.entity_id, [])
 
         if len(matching_jira) != 1 or len(matching_gh) != 1:
@@ -204,17 +165,15 @@ def correlate_cross_system_evidence(
         state_comp: CrossSystemStateComparison = "INSUFFICIENT_EVIDENCE"
         temporal_comp: CrossSystemTemporalComparison = "INDETERMINATE"
         rationale: str = ""
-        jira_cat, _ = canonicalize_status_category(jira_state.status_category)
-        _record_stale_resolution(jira_state, jira_cat)
-        effective_jira_resolved = jira_state.resolved_at if jira_cat == "done" else None
 
         # Case A: GitHub Pull Request
         if isinstance(gh_state, GitHubPullRequestState):
             pr_state = gh_state.state
             pr_created = gh_state.created_at
             pr_merged = gh_state.merged_at
-            jira_resolved = effective_jira_resolved
+            jira_resolved = jira_state.resolved_at
             jira_created = jira_state.created_at
+            jira_cat = jira_state.status_category
 
             if pr_state == "merged" or pr_merged is not None:
                 if pr_merged is not None and jira_resolved is not None:
@@ -245,20 +204,13 @@ def correlate_cross_system_evidence(
                     temporal_comp = "INDETERMINATE"
                     state_comp = "INSUFFICIENT_EVIDENCE"
                     rationale = "Jira issue marked done while referenced GitHub PR remains open (workflow discrepancy; non-conflicting)."
-                elif jira_cat in {"todo", "in_progress", "blocked"}:
+                else:
                     if pr_created is not None and jira_created is not None and pr_created >= jira_created:
                         temporal_comp = "COHERENT"
                     else:
                         temporal_comp = "INDETERMINATE"
                     state_comp = "CONSISTENT"
                     rationale = "Referenced GitHub PR and Jira issue both actively in progress."
-                else:
-                    temporal_comp = "INDETERMINATE"
-                    state_comp = "INSUFFICIENT_EVIDENCE"
-                    rationale = (
-                        f"GitHub PR is open while Jira issue {jira_state.key} status category "
-                        f"'{jira_cat}' is indeterminate or unmapped."
-                    )
 
             elif pr_state == "closed":
                 temporal_comp = "INDETERMINATE"
@@ -274,7 +226,7 @@ def correlate_cross_system_evidence(
         elif isinstance(gh_state, GitHubCommitState):
             commit_time = gh_state.committed_at
             jira_created = jira_state.created_at
-            jira_resolved = effective_jira_resolved
+            jira_resolved = jira_state.resolved_at
 
             if commit_time is not None:
                 if jira_resolved is not None:
@@ -287,11 +239,7 @@ def correlate_cross_system_evidence(
                         state_comp = "INSUFFICIENT_EVIDENCE"
                         rationale = "GitHub commit postdates Jira issue resolution (potential post-resolution activity; non-conflicting)."
                 else:
-                    if jira_created is None:
-                        temporal_comp = "INDETERMINATE"
-                        state_comp = "INSUFFICIENT_EVIDENCE"
-                        rationale = "Jira issue creation timestamp missing; temporal comparison indeterminate."
-                    elif commit_time >= jira_created:
+                    if jira_created is not None and commit_time >= jira_created:
                         temporal_comp = "COHERENT"
                         state_comp = "CONSISTENT"
                         rationale = "GitHub commit committed during active Jira issue lifecycle."
@@ -330,12 +278,6 @@ def correlate_cross_system_evidence(
 
     # ── 7. Sort Output Canonically (Permutation Invariance) ───────────
     sorted_alignments = tuple(sorted(state_alignments, key=_sort_alignment_key))
-    sorted_conditions = tuple(
-        sorted(
-            stale_res_conditions.values(),
-            key=lambda c: (c.code, c.subject_key or "", c.message),
-        )
-    )
 
     return CrossSystemFusionResult(
         declared_mentions=declared_mentions,
@@ -343,5 +285,4 @@ def correlate_cross_system_evidence(
         unresolved_references=unresolved_references,
         state_alignments=sorted_alignments,
         quality_issues=(),
-        data_quality_conditions=sorted_conditions,
     )

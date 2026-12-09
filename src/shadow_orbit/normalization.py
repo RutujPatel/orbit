@@ -12,25 +12,6 @@ from shadow_orbit.types import (
 from shadow_orbit.validation import parse_aware_datetime
 
 
-_CANONICAL_STATUS_CATEGORIES: frozenset[str] = frozenset(
-    {"todo", "in_progress", "blocked", "done", "unknown"}
-)
-_STATUS_CATEGORY_ALIASES: dict[str, str] = {
-    "to_do": "todo",
-}
-
-
-def canonicalize_status_category(value: Any) -> tuple[str, bool]:
-    """Normalize known status_category aliases ('to_do' -> 'todo') and flag non-canonical values."""
-    if not isinstance(value, str) or not value.strip():
-        return "unknown", False
-    norm = value.strip().lower()
-    norm = _STATUS_CATEGORY_ALIASES.get(norm, norm)
-    if norm in _CANONICAL_STATUS_CATEGORIES:
-        return norm, True
-    return "unknown", False
-
-
 def normalize_fixture(validated) -> NormalizedFixture:
     document = validated.raw_document
     period_data = document["review_period"]
@@ -55,14 +36,7 @@ def normalize_fixture(validated) -> NormalizedFixture:
         ),
     )
 
-    raw_status_mapping = configuration["status_mapping"]
-    status_mapping: dict[str, str] = {}
-    non_canonical_status_sources: dict[str, Any] = {}
-    for src_st, raw_cat in raw_status_mapping.items():
-        canon_cat, is_valid = canonicalize_status_category(raw_cat)
-        status_mapping[src_st] = canon_cat
-        if not is_valid:
-            non_canonical_status_sources[src_st] = raw_cat
+    status_mapping = configuration["status_mapping"]
     priority_mapping = configuration["priority_mapping"]
 
     conditions = list(validated.validation_conditions)
@@ -73,23 +47,10 @@ def normalize_fixture(validated) -> NormalizedFixture:
         source_status = item["status"]
         source_priority = item["priority"]
 
-        if source_status in non_canonical_status_sources:
-            conditions.append(
-                DataQualityCondition(
-                    code="UNSUPPORTED_STATUS_CATEGORY",
-                    subject_key=key,
-                    message=(
-                        f"{key} maps status {source_status!r} to non-canonical "
-                        f"category {non_canonical_status_sources[source_status]!r}; "
-                        "treated as 'unknown'."
-                    ),
-                )
-            )
-
         status_category = status_mapping.get(source_status, "unknown")
         priority_band = priority_mapping.get(source_priority, "unknown")
 
-        if status_category == "unknown" and source_status not in non_canonical_status_sources:
+        if status_category == "unknown":
             conditions.append(
                 DataQualityCondition(
                     code="UNKNOWN_STATUS",
@@ -187,16 +148,8 @@ def normalize_fixture(validated) -> NormalizedFixture:
             )
         )
 
-    norm_document = {
-        **document,
-        "configuration": {
-            **configuration,
-            "status_mapping": status_mapping,
-        },
-    }
-
     return NormalizedFixture(
-        raw_document=norm_document,
+        raw_document=document,
         review_period=period,
         work_items=tuple(
             sorted(normalized_items, key=lambda value: value.key)

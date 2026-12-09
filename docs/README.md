@@ -97,9 +97,6 @@ Master canonical context documents capturing historical project state, decision 
 | [Project_ORBIT_Canonical_Context_v38.md](context/Project_ORBIT_Canonical_Context_v38.md) | Project ORBIT Canonical Context v38 | Authoritative context checkpoint including Phase 4A governance audit and full historical invariant catalog. |
 | [Project_ORBIT_Canonical_Context_v39.md](context/Project_ORBIT_Canonical_Context_v39.md) | Project ORBIT Canonical Context v39 | Authoritative context checkpoint covering Phase 4D reconciliation, Phase 4E-B production integration/hardening, and Phase 4E-C specification. |
 | [Project_ORBIT_Canonical_Context_v40.md](context/Project_ORBIT_Canonical_Context_v40.md) | Project ORBIT Canonical Context v40 | Authoritative context checkpoint covering Phase 4E-C and Phase 4E-D closure, 24 formal invariants, and transition to Phase 4F. |
-| [Project_ORBIT_Canonical_Context_v42.md](context/Project_ORBIT_Canonical_Context_v42.md) | Project ORBIT Canonical Context v42 | Additive update capturing Phase 4F v41 A/B benchmark controls, Mahout forensic reconciliation, and `SPEC-CONNECTOR-PROVING-01`. |
-| [Project_ORBIT_Canonical_Context_v43.md](context/Project_ORBIT_Canonical_Context_v43.md) | Project ORBIT Canonical Context v43 | Additive strategic update covering Organisational Context & Workflow Coordination thesis, two proving tracks, and V0 Product-Wedge Decision direction. |
-| [Project_ORBIT_Canonical_Context_v44.md](context/Project_ORBIT_Canonical_Context_v44.md) | Project ORBIT Canonical Context v44 | Latest authoritative context checkpoint through tested V0 runtime, real-data hardening, multi-corpus benchmarks, Gate 1 authorization, audit remediation, and Hosted Pilot V0 (`b82a9e0`). |
 
 ---
 

@@ -71,11 +71,11 @@ Following the forensic review in `AUDIT-SPEC-4F-01`, this v2 specification resol
 - `[CANONICAL FACT]` Organizations suffer from fragmented tools, duplicated context, disconnected workflows, and coordination overhead (`S-001`).
 - `[SUPPORTED HYPOTHESIS]` In growth-stage engineering organizations (20–150 employees, `S-002`), Engineering Managers and Delivery Managers spend substantial manual effort preparing for recurring weekly engineering reviews.
 - `[CUSTOMER-VALIDATED EVIDENCE]` This preparation involves manually collating Jira sprint boards, inspecting GitHub pull request activity, querying developers on Slack, and reconciling discrepancies between nominal ticket status and physical code changes.
-- `[SUPPORTED HYPOTHESIS / CANDIDATE RESEARCH SIGNAL]` Despite this manual effort, reviews remain vulnerable to high-consequence blind spots:
-  1. Work items marked `Done` in Jira whose corresponding GitHub PRs were never merged or closed without shipping (`ORBIT-XB-01`, candidate research signal).
-  2. Code merged into production branches without an associated or resolved Jira ticket, creating untracked scope creep and unreviewed delivery commitments (`ORBIT-XB-02`, candidate research signal).
-  3. Work items closed weeks before code changes merge, representing observational lag, unverified handoffs, or premature administrative sign-offs (`ORBIT-XB-03`, candidate research signal).
-  4. Chronic, recurring problems in business-critical operational domains (e.g., billing, service contracts) that are repeatedly handled as isolated tickets rather than recognized as organizational patterns (`[CUSTOMER-VALIDATED EVIDENCE]`).
+- `[CUSTOMER-VALIDATED EVIDENCE]` Despite this manual effort, reviews remain vulnerable to high-consequence blind spots:
+  1. Work items marked `Done` in Jira whose corresponding GitHub PRs were never merged or closed without shipping (`ORBIT-XB-01`).
+  2. Code merged into production branches without an associated or resolved Jira ticket, creating untracked scope creep and unreviewed delivery commitments (`ORBIT-XB-02`).
+  3. Work items closed weeks before code changes merge, representing observational lag, unverified handoffs, or premature administrative sign-offs (`ORBIT-XB-03`).
+  4. Chronic, recurring problems in business-critical operational domains (e.g., billing, service contracts) that are repeatedly handled as isolated tickets rather than recognized as organizational patterns.
 - `[UNVALIDATED HYPOTHESIS]` An automated, evidence-backed review preparation engine will reduce weekly preparation time, eliminate cross-system delivery blind spots, and improve the consistency and follow-through of managerial commitments.
 
 ---
@@ -258,21 +258,6 @@ $$\Delta T^{(i)} = \frac{T_{\text{baseline}}^{(i)} - T_{\text{orbit\_total}}^{(i
 - **Level 1: Operational State Confirmed:** Verified known status with zero cognitive friction; zero change to decisions.
 - **Level 0: No Impact / Ignored:** Finding dismissed as irrelevant, pedantic, or unhelpful noise.
 
-### 11.3 Zero-Finding / Clean-Review Protocol
-`[PROPOSED METHODOLOGY]` To maintain methodological consistency across diverse review cycles, a review with zero surfaced exceptions must not force artificial findings or fail qualification:
-
-1. **Valid Research Evidence:** A genuine zero-finding session is valid empirical research evidence, reflecting healthy sprints or effective upstream CI/CD processes.
-2. **Not Automatic Failure:** A clean review is not automatically a Phase 4F defect or evidence of pipeline inadequacy.
-3. **No Forced Saliency Classification:** Do not force Category E, F, or B classification onto a review when no finding exists.
-4. **No Manufactured Action:** Do not invent a managerial action when none was warranted by delivery reality.
-5. **No Artificial Action Escalation:** Do not artificially convert a legitimate "no action required" state into a Level 3–5 action.
-6. **Separate Reporting:** Clean/no-action sessions are recorded, analyzed, and reported separately from finding-producing sessions.
-7. **Evaluate State Establishment:** The evaluation assesses whether the artifact helped the manager establish and verify the clean operational state efficiently and confidently.
-8. **Provenance Verification Preserved:** Trust and provenance verification can still be evaluated on clean-state source records and absence proofs.
-9. **Preparation Efficiency Preserved:** Preparation efficiency ($\Delta T$) is measured identically against baseline.
-10. **Not Automatic Success:** A clean review must not be treated as proof of ORBIT utility merely because it surfaced nothing.
-11. **Not Automatic Rejection:** Conversely, a clean review must not be treated as proof of failure merely because it surfaced nothing.
-
 ---
 
 ## 12. Behavioral Evidence Ladder (Product-Wedge Validation)
@@ -347,15 +332,9 @@ Level 1: Aesthetic Approval
 - `[PROPOSED METHODOLOGY]` **Hypothesis:** ORBIT's cross-system findings identify genuine delivery discrepancies without generating unacceptable noise.
 - **Measurement Method:** Saliency & Awareness Matrix classification across 3–5 independent participant sessions.
 - **Acceptance Criteria (PASS):**
-  - **Finding-Producing Sessions:**
-    - Pre-registered target: Precision $P \ge 70\%$.
-    - Mandatory minimum: Surfaced at least **one Category E or Category F item**, or at least **two Category B items** per participant in finding-producing review cycles.
-  - **Zero-Finding Sessions (Clean-Review Path):**
-    - Reported and analyzed separately from finding-producing sessions.
-    - Evaluated on whether the absence of findings was supported by underlying source data (verified absence of unmerged PRs on Done items, unlinked merges, and observational lag).
-    - Evaluated on participant agreement and confidence in the clean/no-action conclusion.
-    - Absent findings are not classified as Category E/F/B; clean-review metrics are exploratory/descriptive.
-- **Fail-Closed Boundary:** Irrelevant noise exceeds $50\%$ in finding-producing sessions (more than half of findings dismissed as useless).
+  - Pre-registered target: Precision $P \ge 70\%$.
+  - Mandatory minimum: Surfaced at least **one Category E or Category F item**, or at least **two Category B items** per participant.
+- **Fail-Closed Boundary:** Irrelevant noise exceeds $50\%$ (more than half of findings dismissed as useless).
 
 ### Gate 4F-03 — Evidence Trust & Verification Speed (Track B)
 - `[PROPOSED METHODOLOGY]` **Hypothesis:** EMs can independently verify and defend ORBIT findings using direct source links.
@@ -382,14 +361,9 @@ Level 1: Aesthetic Approval
 - **Hypothesis:** Review findings directly drive consequential managerial actions, follow-ups, or risk decisions.
 - **Measurement Method:** Classification of meeting outcomes against the Managerial Action Impact Hierarchy (Levels 0 through 5).
 - **Acceptance Criteria (PASS):**
-  - **Finding-Producing Sessions:**
-    - Pre-Registered Performance Target: At least **one Level 4 (New Action Created)** or **Level 5 (Course Correction)** impact, or at least **two Level 3 (Decision Accelerated)** impacts logged per review session.
-  - **Zero-Finding Sessions (Clean-Review Path):**
-    - No artificial Level 3/4/5 requirement is imposed for genuine clean reviews.
-    - Evaluated on whether the manager reached a supported, confident "no action required" conclusion.
-    - Zero findings does not automatically pass or fail Sub-Gate 4F-04B; outcomes are logged as verified clean operational states.
+  - **Pre-Registered Performance Target:** At least **one Level 4 (New Action Created)** or **Level 5 (Course Correction)** impact, or at least **two Level 3 (Decision Accelerated)** impacts logged per review session.
   - **Independence from Efficiency:** Evaluated independently of preparation time. A session with $\Delta T \le 0\%$ that exposes a Level 5 critical blind spot is recognized as high-value diagnostic intervention, not an efficiency failure. Conversely, high time savings ($\Delta T > 50\%$) resulting in 100% Level 0/1 impact is classified as administrative automation without managerial utility.
-- **Fail-Closed Boundary:** 100% of surfaced findings result in Level 0 (no impact, ignored, or dismissed as noise across all participants with findings).
+- **Fail-Closed Boundary:** 100% of surfaced findings result in Level 0 (no impact, ignored, or dismissed as noise across all participants).
 
 ### Gate 4F-05 — Product-Wedge Viability & Falsification (Synthesis)
 - `[PROPOSED METHODOLOGY]` **Hypothesis:** The Engineering Weekly Review provides sufficient recurring value to serve as ORBIT's commercial wedge.
@@ -440,12 +414,8 @@ Level 1: Aesthetic Approval
 
 `[PROPOSED METHODOLOGY]`
 - **Cohort Size:** 3 to 5 practicing Engineering Managers / Delivery Managers.
-- **Small-Cohort & Statistical Boundary:** 3 to 5 participants constitute a small qualification cohort. Results provide case-based, exploratory qualification evidence for this cohort and must **not** be described as statistically representative of the broader population of engineering managers. Pre-registered thresholds are internal methodology targets, not population estimates.
-- **Cohort Screening Boundary:**
-  - **Core Phase 4F Qualification Cohort:** Practicing EM/DM with direct delivery accountability ($\ge 4$ engineers), running recurring weekly reviews, actively using native Jira Cloud + GitHub (`S-034`). Used strictly for formal Phase 4F qualification gates.
-  - **Broader Product Discovery (Out-of-Scope for Gate):** Exploratory discussions with EMs/DMs using other tools (Linear, GitLab), different cadences, or alternative review types may occur for product discovery (e.g., testing whether EWR is the right wedge), but are strictly excluded from Phase 4F qualification gate scoring.
 - **Organizational Stratification:**
-  - *Internal Commercial SaaS:* 1–2 EMs from internal enterprise SaaS development (e.g., internal WMS project team).
+  - *Internal Commercial SaaS:* 1–2 EMs from internal enterprise development (e.g., GoGreen WMS team at Tecblic).
   - *External Growth-Stage SaaS:* 2–3 EMs from independent growth-stage organizations (20–150 employees, matching `S-002`).
 - **Prerequisites:** Must lead $\ge 4$ engineers, run recurring weekly operating reviews, and actively use Jira + GitHub.
 - **Strict Prohibition:** Zero synthetic agents, zero simulated personas, zero LLM roleplay.
@@ -509,15 +479,6 @@ qualification/phase4f/
 THIS SPECIFICATION (V2) IS A RECONCILED GOVERNANCE AND METHODOLOGY CONTRACT.
 NO IMPLEMENTATION IS CURRENTLY AUTHORIZED.
 
-STAGED LEADERSHIP AUTHORIZATION MODEL:
-Project leadership may authorize Phase 4F activities in decoupled stages:
-- Authorization A: Step-1 discovery conversations only (zero data access).
-- Authorization B: Participant-facing sample review (using public data).
-- Authorization C: Participant data / export / live review trial.
-Step-1-only authorization is possible without authorizing live data access.
-
-CURRENT STATUS: NO STAGE IS CURRENTLY AUTHORIZED.
-
 PROHIBITED ACTIONS:
 - NO production code modifications in src/shadow_orbit/
 - NO qualification harness creation in qualification/phase4f/
@@ -525,7 +486,7 @@ PROHIBITED ACTIONS:
 - NO live participant testing initiated under false authority
 
 NEXT REQUIRED ACTION:
-Present Specification v2, Research Addendum, and Participant Invitation for
-stakeholder review and formal implementation authorization.
+Present Specification v2 and Audit Review AUDIT-SPEC-4F-01 for stakeholder
+review and formal implementation authorization.
 ══════════════════════════════════════════════════════════════════════════════
 ```

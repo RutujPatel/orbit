@@ -18,9 +18,7 @@ def _iso(value: datetime) -> str:
     return value.isoformat().replace("+00:00", "Z")
 
 
-def _display_date(value: datetime, *, reference: datetime | None = None) -> str:
-    if reference is not None and value.year != reference.year:
-        return f"{value.day} {value.strftime('%B')} {value.year}"
+def _display_date(value: datetime) -> str:
     return f"{value.day} {value.strftime('%B')}"
 
 
@@ -126,7 +124,7 @@ def evaluate_work_item_deltas(
                         "subject_key": key,
                         "deterministic_explanation": (
                             f"{key} was created on "
-                            f"{_display_date(current_item.created_at, reference=current.review_period.review_cutoff_at)} "
+                            f"{_display_date(current_item.created_at)} "
                             "during this review period."
                         ),
                         "previous_values": None,
@@ -164,7 +162,7 @@ def evaluate_work_item_deltas(
                         "subject_key": key,
                         "deterministic_explanation": (
                             f"{key} became blocked on "
-                            f"{_display_date(blocked_change.changed_at, reference=current.review_period.review_cutoff_at)} "
+                            f"{_display_date(blocked_change.changed_at)} "
                             "and remained blocked in the current "
                             "source snapshot."
                         ),
@@ -211,7 +209,7 @@ def evaluate_work_item_deltas(
                     "deterministic_explanation": (
                         f"{key} moved from "
                         f"{prior_item.source_status} to Done on "
-                        f"{_display_date(completed_at, reference=current.review_period.review_cutoff_at)} and became "
+                        f"{_display_date(completed_at)} and became "
                         "completed during this review period."
                     ),
                     "previous_values": {
@@ -259,7 +257,7 @@ def evaluate_work_item_deltas(
                     "deterministic_explanation": (
                         f"{key} changed from Blocked to "
                         f"{current_item.source_status} on "
-                        f"{_display_date(unblocked_change.changed_at, reference=current.review_period.review_cutoff_at)} "
+                        f"{_display_date(unblocked_change.changed_at)} "
                         "and was no longer blocked in the current "
                         "source snapshot."
                     ),

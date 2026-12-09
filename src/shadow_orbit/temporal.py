@@ -124,8 +124,6 @@ def status_at_period_end(
     ):
         if current_source_status == change.to_value:
             current_source_status = change.from_value
-        else:
-            return "unknown"
 
     return status_mapping.get(current_source_status, "unknown")
 
@@ -145,35 +143,13 @@ def blocked_since(
     item: WorkItem,
     status_mapping: dict[str, str] | None = None,
 ) -> datetime | None:
-    def _is_blocked(status: Any) -> bool:
-        if not isinstance(status, str):
-            return False
-        if status_mapping is not None:
-            return status_mapping.get(status) == "blocked"
-        return status == "Blocked"
-
-    current_is_blocked = _is_blocked(item.source_status) or (
-        status_mapping is None and item.status_category == "blocked"
-    )
-    if not current_is_blocked:
-        return None
-
-    status_changes = sorted(
-        [change for change in item.changes if change.field == "status"],
-        key=lambda change: change.changed_at,
-    )
-    if not status_changes:
-        return None
-
-    terminal_blocked_changes: list[Change] = []
-    for change in reversed(status_changes):
-        if _is_blocked(change.to_value):
-            terminal_blocked_changes.append(change)
-            if not _is_blocked(change.from_value):
-                break
-        else:
-            break
-
-    if terminal_blocked_changes:
-        return terminal_blocked_changes[-1].changed_at
-    return None
+    transitions = [
+        change.changed_at
+        for change in item.changes
+        if change.field == "status"
+        and (
+            (status_mapping is not None and status_mapping.get(change.to_value) == "blocked")
+            or (status_mapping is None and change.to_value == "Blocked")
+        )
+    ]
+    return max(transitions) if transitions else None

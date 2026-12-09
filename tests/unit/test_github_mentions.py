@@ -155,15 +155,9 @@ class TestMentionLexicalPolicy:
         with pytest.raises(ValueError, match="violates V0 contract grammar"):
             MentionLexicalPolicy(frozenset({"Plat"}))
 
-    def test_digits_and_underscores_in_prefix_accepted(self):
-        policy = MentionLexicalPolicy(frozenset({"PLAT2", "K8S", "SEC_1"}))
-        assert policy.project_key_prefixes == frozenset({"PLAT2", "K8S", "SEC_1"})
-
-    def test_leading_digit_or_underscore_prefix_rejected(self):
+    def test_digits_in_prefix_rejected(self):
         with pytest.raises(ValueError, match="violates V0 contract grammar"):
-            MentionLexicalPolicy(frozenset({"2PLAT"}))
-        with pytest.raises(ValueError, match="violates V0 contract grammar"):
-            MentionLexicalPolicy(frozenset({"_SEC"}))
+            MentionLexicalPolicy(frozenset({"PLAT2"}))
 
     def test_special_characters_in_prefix_rejected(self):
         with pytest.raises(ValueError, match="violates V0 contract grammar"):

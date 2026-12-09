@@ -384,7 +384,7 @@ class TestEntityIdentityVerification:
         assert res.is_resolved
 
     def test_github_review_identity_match(self):
-        entity_ref = EntityRef(source_instance=GITHUB_SOURCE, entity_kind="github_review", entity_id="repo-1/42/r1")
+        entity_ref = EntityRef(source_instance=GITHUB_SOURCE, entity_kind="github_review", entity_id="r1")
         res = dereference_locator("repositories[0].pull_requests[0].reviews[0]", MINIMAL_GITHUB_FIXTURE, expected_entity_ref=entity_ref)
         assert res.is_resolved
 

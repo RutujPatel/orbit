@@ -332,7 +332,7 @@ git diff --check
 
 ## 8. Decision Governance & Phase Roadmap
 
-ORBIT enforces strict decision discipline through its authoritative context file: [`Project_ORBIT_Canonical_Context_v44.md`](docs/context/Project_ORBIT_Canonical_Context_v44.md). Decisions are numbered, immutable once locked, and never silently rewritten.
+ORBIT enforces strict decision discipline through its authoritative context file: [`Project_ORBIT_Canonical_Context_v40.md`](docs/context/Project_ORBIT_Canonical_Context_v40.md). Decisions are numbered, immutable once locked, and never silently rewritten.
 
 ### Key Architectural Decisions
 - **S-001..S-006:** Problem definition, target customer, and the v0 Engineering Weekly Review product wedge.
@@ -362,7 +362,7 @@ ORBIT enforces strict decision discipline through its authoritative context file
 
 For detailed architectural records, specifications, and audit reports, refer to:
 - [Master Documentation Index](docs/README.md)
-- [Canonical Context Checkpoint v44](docs/context/Project_ORBIT_Canonical_Context_v44.md) (prior checkpoints: [v43](docs/context/Project_ORBIT_Canonical_Context_v43.md), [v42](docs/context/Project_ORBIT_Canonical_Context_v42.md), [v40](docs/context/Project_ORBIT_Canonical_Context_v40.md), [v39](docs/context/Project_ORBIT_Canonical_Context_v39.md))
+- [Canonical Context Checkpoint v40](docs/context/Project_ORBIT_Canonical_Context_v40.md) (and [v39](docs/context/Project_ORBIT_Canonical_Context_v39.md))
 - [Phase 4E-D Closure Report](docs/pass5/phase4e_d_closure_report.md)
 - [Phase 4E-D Qualification Report](docs/pass5/phase4e_d_report.md)
 - [Phase 4E Implementation & Hardening Report](docs/pass5/phase4e_implementation_report.md)

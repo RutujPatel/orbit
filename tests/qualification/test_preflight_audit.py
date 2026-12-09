@@ -11,7 +11,6 @@ Verifies:
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import pytest
 
@@ -23,12 +22,9 @@ from qualification.mahout.compatibility import (
 from qualification.mahout.description_projection import project_source_description_to_adf
 
 
-_PRIVATE_MAHOUT_DIR = Path(
-    os.environ.get("ORBIT_PRIVATE_DIR", "/home/tecblic/orbit-private")
-) / "mahout"
-SUBTASK_AUDIT_JSON = _PRIVATE_MAHOUT_DIR / "mahout_subtask_parent_audit.json"
-DUE_DATE_AUDIT_JSON = _PRIVATE_MAHOUT_DIR / "mahout_due_date_audit.json"
-CONFIG_JSON = _PRIVATE_MAHOUT_DIR / "orbitlab_required_configuration.json"
+SUBTASK_AUDIT_JSON = Path("/home/tecblic/orbit-private/mahout/mahout_subtask_parent_audit.json")
+DUE_DATE_AUDIT_JSON = Path("/home/tecblic/orbit-private/mahout/mahout_due_date_audit.json")
+CONFIG_JSON = Path("/home/tecblic/orbit-private/mahout/orbitlab_required_configuration.json")
 
 
 def test_no_source_provenance_injected_into_description() -> None:
@@ -60,8 +56,7 @@ def test_no_source_provenance_injected_into_description() -> None:
 
 def test_all_selected_subtasks_have_explicitly_classified_parent_situation() -> None:
     """Verifies that all 31 selected Sub-tasks in the 400 seed have an explicit parent classification."""
-    if not SUBTASK_AUDIT_JSON.exists():
-        pytest.skip(f"Private workspace audit file absent: {SUBTASK_AUDIT_JSON}")
+    assert SUBTASK_AUDIT_JSON.exists(), f"Audit file {SUBTASK_AUDIT_JSON} must exist"
     data = json.loads(SUBTASK_AUDIT_JSON.read_text(encoding="utf-8"))
 
     acc = data["accounting"]
@@ -84,8 +79,7 @@ def test_all_selected_subtasks_have_explicitly_classified_parent_situation() -> 
 
 def test_due_date_support_computed_by_selected_issue_type() -> None:
     """Verifies that due dates in the seed are audited by type and subtask due-date limitations cause zero loss."""
-    if not DUE_DATE_AUDIT_JSON.exists():
-        pytest.skip(f"Private workspace audit file absent: {DUE_DATE_AUDIT_JSON}")
+    assert DUE_DATE_AUDIT_JSON.exists(), f"Audit file {DUE_DATE_AUDIT_JSON} must exist"
     data = json.loads(DUE_DATE_AUDIT_JSON.read_text(encoding="utf-8"))
 
     assert data["total_selected_issues"] == 400
@@ -133,8 +127,7 @@ def test_approximate_priority_mappings_remain_non_exact() -> None:
 
 def test_workflow_readiness_cannot_be_marked_exact_from_status_existence_alone() -> None:
     """Verifies that workflow transition readiness is governed by empirical verification requirements."""
-    if not CONFIG_JSON.exists():
-        pytest.skip(f"Private workspace configuration file absent: {CONFIG_JSON}")
+    assert CONFIG_JSON.exists(), f"Configuration file {CONFIG_JSON} must exist"
     cfg = json.loads(CONFIG_JSON.read_text(encoding="utf-8"))
 
     proto = cfg["empirical_workflow_verification_protocol"]
