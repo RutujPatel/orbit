@@ -34,6 +34,7 @@ from qualification.mahout.inspect_orbitlab import execute_orbitlab_inspection
 from qualification.policy import compute_sha256_file
 
 
+@pytest.mark.external_network
 def test_orbitlab_live_probe_telemetry(tmp_path: Path) -> None:
     """Live unauthenticated probe records genuine Atlassian Edge network telemetry."""
     ev_path = tmp_path / "evidence.json"
@@ -67,6 +68,7 @@ def test_orbitlab_live_probe_telemetry(tmp_path: Path) -> None:
     assert th["x_a_request_id"]
 
 
+@pytest.mark.external_network
 def test_no_credential_persistence_in_artifacts(tmp_path: Path) -> None:
     """Verifies that sensitive credentials, tokens, and authorization headers are never persisted."""
     ev_path = tmp_path / "evidence.json"

@@ -39,7 +39,9 @@ def _iso(value: datetime) -> str:
     return value.isoformat().replace("+00:00", "Z")
 
 
-def _display_date(value: datetime) -> str:
+def _display_date(value: datetime, *, reference: datetime | None = None) -> str:
+    if reference is not None and value.year != reference.year:
+        return f"{value.day} {value.strftime('%B')} {value.year}"
     return f"{value.day} {value.strftime('%B')}"
 
 
@@ -88,16 +90,19 @@ def calculate_supporting_facts(
         for item in fixture.work_items
     }
 
+    items_by_key = _work_item_by_key(fixture)
     indeterminate = sorted(
         key
         for key, status in period_end_states.items()
         if status == "unknown"
+        and items_by_key[key].created_at < period.ends_at_exclusive
     )
 
     known_incomplete = sorted(
         key
         for key, status in period_end_states.items()
         if status in {"todo", "in_progress", "blocked"}
+        and items_by_key[key].created_at < period.ends_at_exclusive
     )
 
     blocked = sorted(
@@ -156,9 +161,8 @@ def evaluate_blocked_high_priority(
         "status_mapping"
     ]
     began_at = blocked_since(item, status_mapping=status_mapping)
-    review_date = _display_date(
-        fixture.review_period.review_cutoff_at
-    )
+    cutoff = fixture.review_period.review_cutoff_at
+    review_date = _display_date(cutoff, reference=began_at)
 
     if began_at is None:
         explanation = (
@@ -169,7 +173,7 @@ def evaluate_blocked_high_priority(
     else:
         explanation = (
             f"{item.key} has been blocked since "
-            f"{_display_date(began_at)} and remained blocked in the "
+            f"{_display_date(began_at, reference=cutoff)} and remained blocked in the "
             f"source state used for the {review_date} review."
         )
 
@@ -258,11 +262,12 @@ def evaluate_overdue_high_priority(
     ):
         return None
 
+    cutoff = fixture.review_period.review_cutoff_at
     explanation = (
-        f"{item.key} was due on {_display_date(item.due_at)} and "
+        f"{item.key} was due on {_display_date(item.due_at, reference=cutoff)} and "
         f"remained {item.source_status.lower()} in the source state "
         f"used for the "
-        f"{_display_date(fixture.review_period.review_cutoff_at)} "
+        f"{_display_date(cutoff, reference=item.due_at)} "
         "review."
     )
 
@@ -335,6 +340,15 @@ def evaluate_stalled_work(
             ),
         )
 
+    if last_change > fixture.review_period.review_cutoff_at:
+        return SuppressedEvaluation(
+            subject_key=item.key,
+            rule_key="STALLED_WORK",
+            reason=(
+                "Last meaningful status transition postdates the review cutoff."
+            ),
+        )
+
     threshold = fixture.raw_document["configuration"][
         "stalled_threshold_complete_days"
     ]
@@ -346,12 +360,13 @@ def evaluate_stalled_work(
     if complete_days <= threshold:
         return None
 
+    cutoff = fixture.review_period.review_cutoff_at
     explanation = (
         f"{item.key} remained in progress in the source state used "
         "for the review. Its last known relevant status change was "
-        f"on {_display_date(last_change)}, more than "
+        f"on {_display_date(last_change, reference=cutoff)}, more than "
         f"{_number_word(threshold)} complete days before the "
-        f"{_display_date(fixture.review_period.review_cutoff_at)} "
+        f"{_display_date(cutoff, reference=last_change)} "
         "review cutoff."
     )
 

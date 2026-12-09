@@ -125,6 +125,28 @@ def resolve_github_relationships(
                 q.reason_code
             )
 
+    # ── Index known repository IDs (longest prefix match first) ─────
+    known_repo_ids = sorted(
+        {
+            eid
+            for (ekind, eid) in obs_by_kind_and_id
+            if ekind == "github_repository"
+        }
+        | {
+            eid
+            for (ekind, eid) in quarantined_by_kind_and_id
+            if ekind == "github_repository"
+        },
+        key=len,
+        reverse=True,
+    )
+
+    def _extract_repo_id(entity_id: str) -> str:
+        for rid in known_repo_ids:
+            if entity_id.startswith(f"{rid}/"):
+                return rid
+        return entity_id.rsplit("/", 1)[0] if "/" in entity_id else entity_id
+
     relationships: list[EvidenceRelationship] = []
     unresolved_list: list[UnresolvedReference] = []
 
@@ -151,7 +173,6 @@ def resolve_github_relationships(
         subject_obs_id: str,
         object_obs_id: str,
         prov_refs: tuple[ProvenanceRef, ...],
-        quality_issues: tuple[QualityIssue, ...] = (),
     ) -> None:
         key = (
             subject_ref,
@@ -205,8 +226,8 @@ def resolve_github_relationships(
 
         # ── 1. belongs_to_repository ─────────────────────────────────
         if kind in ("github_branch", "github_commit", "github_pull_request"):
-            # Entity IDs are scoped as: f"{repo_id}/{child_id}"
-            repo_id = eid.split("/")[0]
+            # Entity IDs are scoped as: f"{repo_id}/{child_id}" (where repo_id may contain '/')
+            repo_id = _extract_repo_id(eid)
             repo_key = ("github_repository", repo_id)
             repo_obs = obs_by_kind_and_id.get(repo_key)
 
@@ -242,9 +263,8 @@ def resolve_github_relationships(
         # ── 2. review_of ─────────────────────────────────────────────
         elif kind == "github_review":
             # Review IDs are scoped as: f"{repo_id}/{pr_number}/{review_id}"
-            parts = eid.split("/")
-            if len(parts) >= 3:
-                pr_entity_id = f"{parts[0]}/{parts[1]}"
+            if eid.count("/") >= 2:
+                pr_entity_id = eid.rsplit("/", 1)[0]
                 pr_key = ("github_pull_request", pr_entity_id)
                 pr_obs = obs_by_kind_and_id.get(pr_key)
 
@@ -282,7 +302,7 @@ def resolve_github_relationships(
             obs.observed_state, GitHubPullRequestState
         ):
             pr_state = obs.observed_state
-            repo_id = eid.split("/")[0]
+            repo_id = _extract_repo_id(eid)
 
             # ── 3. has_base_branch ───────────────────────────────────
             if pr_state.target_branch is not None:
@@ -439,10 +459,6 @@ def resolve_github_relationships(
 
             # ── 6. has_head_commit ───────────────────────────────────
             if pr_state.head_commit_sha is not None:
-                head_repo_id = pr_state.head_repository_id or repo_id
-                head_commit_id = f"{head_repo_id}/{pr_state.head_commit_sha}"
-                head_commit_key = ("github_commit", head_commit_id)
-                head_commit_obs = obs_by_kind_and_id.get(head_commit_key)
                 field_prov = ProvenanceRef(
                     source_instance=source_instance,
                     observation_id=obs_id,
@@ -451,34 +467,54 @@ def resolve_github_relationships(
                     source_field_path="head_commit_sha",
                 )
 
-                if head_commit_obs is not None:
-                    _record_relationship(
-                        subject_ref=ref,
-                        object_ref=head_commit_obs.entity_ref,
-                        kind="has_head_commit",
-                        subject_obs_id=obs_id,
-                        object_obs_id=head_commit_obs.observation_context.observation_id,
-                        prov_refs=(field_prov,),
-                    )
-                else:
-                    q_reason = quarantined_by_kind_and_id.get(head_commit_key)
-                    if q_reason:
-                        reason = (
-                            f"Head commit '{head_commit_id}' was quarantined ({q_reason})."
-                        )
-                    else:
-                        reason = (
-                            f"Head commit '{head_commit_id}' was not observed."
-                        )
+                # Fork check: if explicitly marked as fork with no head_repository_id
+                if pr_state.is_fork is True and pr_state.head_repository_id is None:
                     _record_unresolved(
                         source_ref=ref,
                         source_obs_id=obs_id,
                         target_entity_kind="github_commit",
-                        target_identifier=head_commit_id,
+                        target_identifier=pr_state.head_commit_sha,
                         kind="has_head_commit",
-                        reason=reason,
+                        reason=(
+                            f"PR #{pr_state.number} originates from a fork but has "
+                            "no explicit head_repository_id scope."
+                        ),
                         prov_refs=(field_prov,),
                     )
+                else:
+                    head_repo_id = pr_state.head_repository_id or repo_id
+                    head_commit_id = f"{head_repo_id}/{pr_state.head_commit_sha}"
+                    head_commit_key = ("github_commit", head_commit_id)
+                    head_commit_obs = obs_by_kind_and_id.get(head_commit_key)
+
+                    if head_commit_obs is not None:
+                        _record_relationship(
+                            subject_ref=ref,
+                            object_ref=head_commit_obs.entity_ref,
+                            kind="has_head_commit",
+                            subject_obs_id=obs_id,
+                            object_obs_id=head_commit_obs.observation_context.observation_id,
+                            prov_refs=(field_prov,),
+                        )
+                    else:
+                        q_reason = quarantined_by_kind_and_id.get(head_commit_key)
+                        if q_reason:
+                            reason = (
+                                f"Head commit '{head_commit_id}' was quarantined ({q_reason})."
+                            )
+                        else:
+                            reason = (
+                                f"Head commit '{head_commit_id}' was not observed."
+                            )
+                        _record_unresolved(
+                            source_ref=ref,
+                            source_obs_id=obs_id,
+                            target_entity_kind="github_commit",
+                            target_identifier=head_commit_id,
+                            kind="has_head_commit",
+                            reason=reason,
+                            prov_refs=(field_prov,),
+                        )
 
             # ── 7. has_base_commit ───────────────────────────────────
             if pr_state.base_commit_sha is not None:
