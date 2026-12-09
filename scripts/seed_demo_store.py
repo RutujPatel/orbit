@@ -173,6 +173,9 @@ def seed_demo_store(root: Path, *, force_fresh: bool = False) -> dict[str, Any]:
             f"Show the evidence for finding {mismatch['finding_id']} in {prior[0]} for acme-org CORE.",
             f"Compare CORE {prior[0]} and {current[0]} for acme-org. What resolved and what carried forward?",
             f"Investigate CORE-1 in the {current[0]} CORE review for acme-org. What changed?",
+            f"For acme-org CORE {prior[0]}, propose marking finding {mismatch['finding_id']} as DEFERRED "
+            "with the rationale 'Wait for the staging retry validation.' Ask me to confirm before recording it. "
+            "After approval, use a fresh session to check the disposition and who approved it (approved_by).",
         ],
     }
 

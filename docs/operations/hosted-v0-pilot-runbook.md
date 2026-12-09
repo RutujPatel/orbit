@@ -1,6 +1,6 @@
 # Hosted ORBIT V0 pilot
 
-Use one approved team, one project scope, and two review periods. An operator supplies saved Jira and GitHub REST exports. The container serves prepared reviews over MCP and Markdown on a single persistent local volume. Use a fresh store with the current SHA-256 ledger format.
+Use one approved team, one project scope, and two review periods. An operator can run a live read-only sync or supply saved Jira and GitHub REST exports. The container serves prepared reviews over MCP and Markdown on a single persistent local volume. Use a fresh store with the current SHA-256 ledger format.
 
 ## 1. Prepare the operator directory and credentials
 
@@ -111,6 +111,27 @@ python3 -m shadow_orbit.github_export \
 
 Use `--exported-at` when the actual capture time is known. Review both reports before loading. The GitHub exporter uses dated merge and closure events to reconstruct state and withholds mutable PR fields when those fields were observed after the cutoff. Saved REST responses can leave historical edits, reopen cycles, and review dismissals unverified. Treat these as evidence gaps.
 
+### Live read-only sync
+
+Supply `ORBIT_JIRA_EMAIL`, `ORBIT_JIRA_API_TOKEN`, and, when using GitHub, `ORBIT_GITHUB_TOKEN` through the operator process environment. Set `ORBIT_PILOT_SITE` to the Jira Cloud subdomain. Validate access before collecting a review.
+
+```bash
+python3 scripts/sync_v0_review.py --validate-only \
+  --site-key "$ORBIT_PILOT_SITE" --repository "$ORBIT_PILOT_REPO"
+
+python3 scripts/sync_v0_review.py \
+  --site-key "$ORBIT_PILOT_SITE" --repository "$ORBIT_PILOT_REPO" \
+  --store-dir "$ORBIT_STORE_DIR" --organization-key "$ORBIT_PILOT_ORG" \
+  --project-key "$ORBIT_PILOT_PROJECT" --review-label "$ORBIT_PILOT_REVIEW" \
+  --starts-at "$ORBIT_PILOT_START" --ends-at-exclusive "$ORBIT_PILOT_END" \
+  --status-map "$ORBIT_PILOT_DIR/jira.status-map.json" \
+  --priority-map "$ORBIT_PILOT_DIR/jira.priority-map.json"
+```
+
+Run the sync where it can write to the same store the MCP server reads. For the container deployment, the store is `/var/lib/orbit` on the pilot volume. Give the sync process access to the mapping files. Omit `--repository` for Jira-only collection. For the second review, pass `--prior-review-label` with the first review label. Use `--save-fixtures-dir` to retain the generated fixtures in a restricted directory.
+
+The live sync freezes a shared UTC cutoff after credential validation and writes the review directly to the store. The coverage status reports whether collection was partial. After a successful live sync, continue with the endpoint verification in Section 5.
+
 ## 4. Run the container behind HTTPS
 
 Set the example Caddy hostname to the approved hostname, attach the template to the host's Caddy configuration, and validate and reload Caddy using the host's deployment workflow. The container publishes only to the host loopback address. Caddy terminates HTTPS and proxies the same endpoints. Keep one container replica and the named data volume across restarts. [Caddy reverse proxy reference](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
@@ -215,6 +236,23 @@ orbit_curl "$ORBIT_PILOT_URL/brief/$ORBIT_PILOT_PROJECT/$ORBIT_PILOT_REVIEW"
 Expect eight tools and a Markdown brief with the intended project and cutoff. Keep credentials and session headers out of terminal recordings.
 
 ## 6. Connect the reviewer and close the loop
+
+For Codex, provide `ORBIT_REVIEWER_TOKEN` in the environment that launches the client, then register ORBIT.
+
+```bash
+codex mcp add orbit --url "$ORBIT_PILOT_URL/mcp" --bearer-token-env-var ORBIT_REVIEWER_TOKEN
+```
+
+Set `default_tools_approval_mode = "writes"` in the existing Codex server block. This lets the read tools run without prompts and asks for approval before invoking a write.
+
+```toml
+[mcp_servers.orbit]
+url = "https://orbit.example.com/mcp"
+bearer_token_env_var = "ORBIT_REVIEWER_TOKEN"
+default_tools_approval_mode = "writes"
+```
+
+The demo seeder prints a write prompt for an exact finding. After approving it, ask for the review in a fresh session to verify the disposition and `approved_by`.
 
 For an approved VS Code Copilot client, use its personal MCP configuration and supply `ORBIT_REVIEWER_TOKEN` through the environment of the process that runs Copilot. Restart the client after updating its environment. The native Copilot user configuration supports an HTTP server and environment references in headers. [VS Code MCP configuration](https://code.visualstudio.com/docs/agents/reference/mcp-configuration#environment-variable-references)
 

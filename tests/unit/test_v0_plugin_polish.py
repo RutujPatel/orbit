@@ -287,3 +287,52 @@ def test_demo_seed_refuses_existing_org_data(tmp_path, flags):
     assert completed.returncode != 0 and "already" in completed.stderr
     assert existing.read_text(encoding="utf-8") == "existing synthetic data"
     assert list(existing.parent.iterdir()) == [existing]
+
+
+def test_history_tool_descriptions_suggest_the_short_path():
+    descriptions = {tool["name"]: tool["description"].lower() for tool in TOOL_SCHEMAS}
+    summary = descriptions["get_review_summary"]
+    assert "start" in summary and "since preparation" in summary
+    assert all(name in summary for name in ("decisions", "commitments", "dispositions"))
+    assert "unable to reassess" in descriptions["compare_review_periods"]
+    assert "source links" in descriptions["get_finding_evidence"]
+    assert "get_review_summary" in descriptions["investigate_delivery_question"]
+
+
+def test_demo_prints_write_and_approval_prompt(tmp_path):
+    completed = _seed(tmp_path)
+    assert completed.returncode == 0, completed.stderr
+    prompts = json.loads(completed.stdout)["client_test_prompts"]
+    assert len(prompts) == 5
+    assert "DEFERRED" in prompts[-1] and "approved_by" in prompts[-1]
+    assert "finding_" in prompts[-1] and "confirm" in prompts[-1].lower()
+
+
+@pytest.mark.parametrize("html_url", [
+    None, "http://github.com/acme/app/pull/1", "https://github.com.example.invalid/acme/app/pull/1",
+    "https://github.com@host.invalid/acme/app/pull/1", "javascript:alert(1)",
+    "https://github.com/acme/other/pull/1", "https://github.com/acme/app/pull/2",
+    "https://github.com/acme/app/pull/1?redirect=elsewhere",
+    "https://github.com/acme/app/pull/1",
+])
+def test_offline_source_urls_require_grounded_metadata(tmp_path, html_url):
+    from shadow_orbit.jira_export import export_jira_rest_with_report
+    from test_github_export import _bundle, _export, _pr
+    from test_phase3_jira_export import _make_config, _rest_issue
+
+    jira = export_jira_rest_with_report(
+        {"issues": [_rest_issue(issue_id="1", key="CORE-1", status_name="Open", status_cat_key="new")],
+         "isLast": True},
+        _make_config(review_label=PRIOR),
+    ).fixture
+    raw_pr = _pr(html_url=html_url, state="closed", merged_at="2026-03-05T10:00:00Z")
+    github, _ = _export(_bundle([raw_pr], commits_by_pr={"1": []}, reviews_by_pr={"1": []}))
+    store = LocalOrbitStore(tmp_path / "store")
+    _ingest(store, jira, github)
+    summary = OrbitV0Toolkit(store).get_review_summary(**SCOPE, review_label=PRIOR)["data"]
+    assert "source_url" not in summary["work_item_digest"][0]
+    pr = summary["pull_request_summaries"][0]
+    if html_url == "https://github.com/acme/app/pull/1":
+        assert pr["source_url"] == html_url
+    else:
+        assert "source_url" not in pr

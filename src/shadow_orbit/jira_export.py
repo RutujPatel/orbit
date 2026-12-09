@@ -35,6 +35,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shadow_orbit.status_mapping import StatusMappingResult, build_status_mapping
 from shadow_orbit.validation import CONTRACT_VERSION
+from shadow_orbit.v0_source_links import jira_browse_url
 
 
 STANDARD_JIRA_PRIORITY_MAPPING: dict[str, str] = {
@@ -90,6 +91,7 @@ class JiraExportConfig:
     accepted_key_prefixes: Sequence[str] | None = None
     planning_basis: Mapping[str, Any] | str | None = None
     scope_complete: bool = True
+    jira_cloud: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +198,8 @@ def _validate_export_config(
         raise ValueError("derive_indeterminate must be a boolean.")
     if not isinstance(config.scope_complete, bool):
         raise ValueError("scope_complete must be a boolean.")
+    if not isinstance(config.jira_cloud, bool):
+        raise ValueError("jira_cloud must be a boolean.")
 
     starts_dt, starts_utc = _parse_aware_timestamp(config.starts_at)
     ends_dt, ends_utc = _parse_aware_timestamp(config.ends_at_exclusive)
@@ -743,6 +747,17 @@ def export_jira_rest_with_report(
             "history_complete": history_complete,
             "changes": cutoff_changes,
         }
+        browse_url = jira_browse_url(config.site_key, key)
+        if browse_url is not None:
+            origin = browse_url.partition("/browse/")[0]
+            self_urls = {browse_url}
+            for path_version in (2, 3):
+                self_urls.add(f"{origin}/rest/api/{path_version}/issue/{key}")
+                if issue_id and issue_id.isascii() and issue_id.isdecimal():
+                    self_urls.add(f"{origin}/rest/api/{path_version}/issue/{issue_id}")
+            issue_self = raw.get("self")
+            if config.jira_cloud or isinstance(issue_self, str) and issue_self in self_urls:
+                work_item["source_url"] = browse_url
         pending_items.append({"work_item": work_item, "resolved_dt": resolved_dt})
 
     final_items, mapping_result = _finalize_work_items_with_status_mapping(

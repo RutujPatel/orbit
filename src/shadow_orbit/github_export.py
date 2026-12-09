@@ -16,6 +16,7 @@ from typing import Any
 
 from shadow_orbit.github_validation import CONTRACT_VERSION
 from shadow_orbit.validation import parse_aware_datetime
+from shadow_orbit.v0_source_links import github_source_url
 from shadow_orbit.v0_store import validate_tenant_identifier
 
 
@@ -224,7 +225,7 @@ def _child_rows(
     return [], False
 
 
-def _commit(raw: Mapping[str, Any]) -> tuple[datetime, dict[str, Any]]:
+def _commit(raw: Mapping[str, Any], repo: str) -> tuple[datetime, dict[str, Any]]:
     details = _object(raw.get("commit"))
     sha = _text(raw.get("sha"))
     message = details.get("message")
@@ -232,12 +233,14 @@ def _commit(raw: Mapping[str, Any]) -> tuple[datetime, dict[str, Any]]:
         raise ValueError("Invalid commit identity or message.")
     at = _instant(_object(details.get("committer")).get("date"), "commit.committed_at")
     row: dict[str, Any] = {"sha": sha, "message": message, "committed_at": _iso(at)}
+    if source_url := github_source_url(raw.get("html_url"), repo, "github_commit", sha):
+        row["source_url"] = source_url
     if (author := _text(_object(raw.get("author")).get("login"))) is not None:
         row["author_login"] = author
     return at, row
 
 
-def _review(raw: Mapping[str, Any]) -> tuple[datetime, dict[str, Any]]:
+def _review(raw: Mapping[str, Any], repo: str, number: int) -> tuple[datetime, dict[str, Any]]:
     identity = raw.get("id")
     state = raw.get("state")
     if not (type(identity) is int and identity > 0 or _text(identity)):
@@ -246,6 +249,8 @@ def _review(raw: Mapping[str, Any]) -> tuple[datetime, dict[str, Any]]:
         raise ValueError("Invalid review state.")
     at = _instant(raw.get("submitted_at"), "review.submitted_at")
     row: dict[str, Any] = {"review_id": str(identity), "state": state.upper(), "submitted_at": _iso(at)}
+    if source_url := github_source_url(raw.get("html_url"), repo, "github_review", str(identity), pr_number=number):
+        row["source_url"] = source_url
     if (login := _text(_object(raw.get("user")).get("login"))) is not None:
         row["reviewer_login"] = login
     return at, row
@@ -344,6 +349,8 @@ def export_github_rest_with_report(
             continue
 
         pr, rewound, metadata_known = _project_pr(raw, number, cutoff, created)
+        if source_url := github_source_url(raw.get("html_url"), repo, "github_pull_request", number):
+            pr["source_url"] = source_url
         reconstructed += int(rewound)
         late_metadata += int(not metadata_known)
         uncertain_projection |= pr["state"] == "unknown" or not metadata_known
@@ -351,7 +358,7 @@ def export_github_rest_with_report(
             bots.append(pr_id)
 
         rows, complete = _child_rows(raw, metadata, repo, number, "commits", len(repo_keys) == 1)
-        commits, complete, excluded = _dated_children(rows, complete, _commit, "sha", cutoff)
+        commits, complete, excluded = _dated_children(rows, complete, lambda row: _commit(row, repo), "sha", cutoff)
         commits_complete &= complete
         excluded_commits += len(excluded)
         future_shas.update(excluded)
@@ -364,7 +371,7 @@ def export_github_rest_with_report(
 
         rows, complete = _child_rows(raw, metadata, repo, number, "reviews", len(repo_keys) == 1)
         reviews, complete, excluded = _dated_children(
-            rows, complete, _review, "review_id", cutoff,
+            rows, complete, lambda row: _review(row, repo, number), "review_id", cutoff,
             late_review_capture=config.exported_at != config.source_cutoff_at,
             earliest=created,
         )

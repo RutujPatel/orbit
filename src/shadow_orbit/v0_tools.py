@@ -22,6 +22,7 @@ from shadow_orbit.v0_review import (
     build_truncation_summary,
     truncate_list,
 )
+from shadow_orbit.v0_source_links import github_source_url, jira_browse_url
 from shadow_orbit.v0_store import (
     CommitmentNotFoundError,
     IdempotencyConflictError,
@@ -135,6 +136,76 @@ def _entity_identity_tuple(ref_dict: dict[str, Any]) -> tuple[str, str, str, str
     )
 
 
+def _record_source_url(
+    document: dict[str, Any], record: Any, ref: EntityRef | None = None,
+) -> str | None:
+    if not isinstance(record, dict) or not isinstance(record.get("source_url"), str):
+        return None
+    url = record["source_url"]
+    if document.get("contract_version") == "shadow-jira-fixture-v1":
+        project = document.get("project") or {}
+        return url if url == jira_browse_url(project.get("site_key"), record.get("key")) else None
+    if ref is None or ref.source_instance.source_kind != "github":
+        return None
+    repo = "/".join(ref.entity_id.split("/")[:2])
+    pr_number = None
+    if ref.entity_kind == "github_pull_request":
+        identity = record.get("number")
+    elif ref.entity_kind == "github_commit":
+        identity = record.get("sha")
+    elif ref.entity_kind == "github_review":
+        identity = record.get("review_id")
+        parts = ref.entity_id.split("/")
+        if len(parts) == 4 and parts[2].isascii() and parts[2].isdecimal():
+            pr_number = int(parts[2])
+    else:
+        return None
+    return github_source_url(url, repo, ref.entity_kind, identity, pr_number=pr_number)
+
+
+def _snapshot_source_urls(
+    fixtures: dict[str, Any], jira_fixture_id: str | None,
+) -> tuple[dict[str, str], dict[tuple[str, str, str, str], str]]:
+    def rows(container: dict[str, Any], field: str):
+        values = container.get(field)
+        return (row for row in values if isinstance(row, dict)) if isinstance(values, list) else ()
+
+    jira_urls: dict[str, str] = {}
+    jira = fixtures.get(jira_fixture_id)
+    if isinstance(jira, dict):
+        for item in rows(jira, "work_items"):
+            if url := _record_source_url(jira, item):
+                jira_urls[item["key"]] = url
+
+    github_urls: dict[tuple[str, str, str, str], str] = {}
+    for document in fixtures.values():
+        if not isinstance(document, dict) or document.get("contract_version") != "shadow-github-fixture-v1":
+            continue
+        source = document.get("source_instance")
+        if not isinstance(source, dict) or source.get("source_kind") != "github":
+            continue
+        instance_id = source.get("instance_id")
+        if not isinstance(instance_id, str):
+            continue
+        for repo in rows(document, "repositories"):
+            repo_id = repo.get("repo_id")
+            for pr in rows(repo, "pull_requests"):
+                number = pr.get("number")
+                if url := github_source_url(pr.get("source_url"), repo_id, "github_pull_request", number):
+                    github_urls["github", instance_id, "github_pull_request", f"{repo_id}/{number}"] = url
+                for review in rows(pr, "reviews"):
+                    review_id = review.get("review_id")
+                    url = github_source_url(review.get("source_url"), repo_id, "github_review",
+                                            review_id, pr_number=number)
+                    if url:
+                        github_urls["github", instance_id, "github_review", f"{repo_id}/{number}/{review_id}"] = url
+            for commit in rows(repo, "commits"):
+                sha = commit.get("sha")
+                if url := github_source_url(commit.get("source_url"), repo_id, "github_commit", sha):
+                    github_urls["github", instance_id, "github_commit", f"{repo_id}/{sha}"] = url
+    return jira_urls, github_urls
+
+
 def _track_b_logical_key(
     finding: dict[str, Any],
 ) -> tuple[
@@ -185,8 +256,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "openWorldHint": False,
         },
         "description": (
-            "Return compact, progressive-retrieval review metadata, source coverage, "
-            "supporting facts, linkage overview, finding summaries, commitment counts, and limitation counts. "
+            "Start here for a review's prepared findings, source coverage, and decisions and commitments "
+            "at or recorded since preparation. Includes the latest finding dispositions, compact review metadata "
+            "and supporting facts. Use compare_review_periods to explain what changed across reviews. "
             "Defaults to project_key='ALL' (single-tenant portfolio across organization_key); pass a specific project_key to scope to one project."
         ),
         "inputSchema": {
@@ -214,8 +286,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "openWorldHint": False,
         },
         "description": (
-            "Return full deterministic explanation, calculations, observed values, "
-            "provenance_refs, and live in-memory dereference status for a Track A or Track B finding."
+            "Drill down on a specific finding_id when you need its raw provenance records, source links, "
+            "and verification status. Returns the deterministic explanation, calculations, and observed values "
+            "for a Track A or Track B finding."
         ),
         "inputSchema": {
             "type": "object",
@@ -242,8 +315,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "openWorldHint": False,
         },
         "description": (
-            "Compare two persisted review snapshots for work-item deltas, finding changes, and commitment progression. "
-            "Discloses findings that could not be reassessed and projects missing from either period. "
+            "Use this to answer what changed between two reviews. Reports work-item deltas, newly appeared, "
+            "resolved, persisting, and unable to reassess findings, commitment progression, and missing projects. "
             "Defaults to project_key='ALL' for single-tenant portfolio comparison."
         ),
         "inputSchema": {
@@ -274,7 +347,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "openWorldHint": False,
         },
         "description": (
-            "Bounded deterministic retrieval across snapshot work items, compact code_entities "
+            "Investigate a targeted delivery question in a review. Start with get_review_summary for "
+            "review history or compare_review_periods for what changed across periods. "
+            "Retrieves snapshot work items, compact code_entities "
             "(pull requests, commits, branches, reviews), findings, cross-system relationships (omitting "
             "intra-system structural edges by default unless include_structural_links=true), "
             "unresolved references, and explicit evidence coverage boundaries. Supports project_key='*'/'ALL' "
@@ -1174,6 +1249,7 @@ class OrbitV0Toolkit:
 
         bundle_dict = snap.get("evidence_bundle")
         fixtures_by_id = snap.get("fixtures_by_id") if isinstance(snap.get("fixtures_by_id"), dict) else None
+        jira_urls, github_urls = _snapshot_source_urls(fixtures_by_id or {}, proj.get("fixture_id"))
         pr_to_work, _ = _extract_pr_to_work_maps(proj, bundle_dict if isinstance(bundle_dict, dict) else {})
         code_entity_counts: dict[str, int] | None = None
         unresolved_reference_summary_all: list[dict[str, Any]] = []
@@ -1213,6 +1289,8 @@ class OrbitV0Toolkit:
                         "state": state.get("state"),
                         "title": _bound_str(state.get("title"), 140),
                     }
+                    if url := github_urls.get(_entity_identity_tuple(ref)):
+                        pr_row["source_url"] = url
                     if state.get("source_branch") is not None:
                         pr_row["source_branch"] = state.get("source_branch")
                     if state.get("target_branch") is not None:
@@ -1354,6 +1432,8 @@ class OrbitV0Toolkit:
                 "priority": row.get("source_priority"),
                 "status": row.get("source_status"),
             }
+            if url := jira_urls.get(wk):
+                digest_entry["source_url"] = url
             if row.get("due_at") is not None:
                 digest_entry["due_at"] = row["due_at"]
             if row.get("resolved_at") is not None:
@@ -1806,15 +1886,16 @@ class OrbitV0Toolkit:
                         jira_doc,
                         source_cutoff_at=cutoff,
                     )
-                    live_deref.append(
-                        {
-                            "fixture_id": jira_fixture_id,
-                            "record_locator": f"work_items[{f['subject_key']}]",
-                            "status": dres.status,
-                            "error_message": dres.error_message,
-                            "record": dres.record,
-                        }
-                    )
+                    deref = {
+                        "fixture_id": jira_fixture_id,
+                        "record_locator": f"work_items[{f['subject_key']}]",
+                        "status": dres.status,
+                        "error_message": dres.error_message,
+                        "record": dres.record,
+                    }
+                    if dres.status == "RESOLVED" and (url := _record_source_url(jira_doc, dres.record)):
+                        deref["source_url"] = url
+                    live_deref.append(deref)
                 return _ok(
                     {
                         "track": "A",
@@ -1868,17 +1949,18 @@ class OrbitV0Toolkit:
                         expected_entity_ref=expected_ref,
                         source_cutoff_at=cutoff,
                     )
-                    live_deref.append(
-                        {
-                            "fixture_id": fix_id,
-                            "record_locator": prov_dict.get("record_locator"),
-                            "source_field_path": prov_dict.get("source_field_path"),
-                            "status": dres.status,
-                            "error_message": dres.error_message,
-                            "record": dres.record,
-                            "field_value": dres.field_value,
-                        }
-                    )
+                    deref = {
+                        "fixture_id": fix_id,
+                        "record_locator": prov_dict.get("record_locator"),
+                        "source_field_path": prov_dict.get("source_field_path"),
+                        "status": dres.status,
+                        "error_message": dres.error_message,
+                        "record": dres.record,
+                        "field_value": dres.field_value,
+                    }
+                    if dres.status == "RESOLVED" and (url := _record_source_url(fix_doc, dres.record, expected_ref)):
+                        deref["source_url"] = url
+                    live_deref.append(deref)
 
                 return _ok(
                     {
@@ -2607,6 +2689,7 @@ class OrbitV0Toolkit:
         snap_project_key = str((proj.get("review") or {}).get("project_key") or snap.get("project_key") or "")
         bundle_dict = snap.get("evidence_bundle") or {}
         fixtures_by_id = snap.get("fixtures_by_id") or {}
+        jira_urls, github_urls = _snapshot_source_urls(fixtures_by_id, proj.get("fixture_id"))
         obs_lifecycle_meta, transitions_by_key = _extract_work_item_lifecycle_maps(
             bundle_dict,
             fixtures_by_id,
@@ -2796,6 +2879,8 @@ class OrbitV0Toolkit:
                 "source_kind": src_inst.get("source_kind"),
                 "instance_id": src_inst.get("instance_id"),
             }
+            if url := github_urls.get(_entity_identity_tuple(ref)):
+                entry["source_url"] = url
             if include_project_key_tag and snap_project_key:
                 entry["project_key"] = snap_project_key
             match_ids: set[str] = {entity_id}
@@ -3237,6 +3322,8 @@ class OrbitV0Toolkit:
                         row["cross_repo_or_alias_links"] = list(item["cross_repo_or_alias_links"])
             if include_project_key_tag and snap_project_key:
                 row["project_key"] = snap_project_key
+            if url := jira_urls.get(key):
+                row["source_url"] = url
             if (entity_filter or had_reopen_cycle is True) and transitions:
                 row["status_transitions"] = transitions[-10:]
                 if len(transitions) > 10:
