@@ -8413,12 +8413,12 @@ END OF CANONICAL PROJECT ORBIT CONTEXT (v43)
 
 ---
 
-## A. Verified Repository & Test State (`develop @ b82a9e0`)
+## A. Hosted Pilot Slice 2 repository and test state (`b82a9e0`)
 
 | Anchor | Reference / Value | Status |
 | :--- | :--- | :--- |
 | **Primary Repository** | `/home/tecblic/orbit` on branch `develop` | Clean tracked checkout (local; unpushed) |
-| **Current Execution HEAD** | `b82a9e0` | Hosted Pilot V0 Slice 2 merged `--no-ff` |
+| **Slice 2 execution HEAD** | `b82a9e0` | Hosted Pilot V0 Slice 2 merged `--no-ff` |
 | **Governing Track A Baseline** | `6d82d12` | Frozen semantic core untouched |
 | **Frozen Apache `v4` Tag** | `benchmark-v4-frozen` @ `07e3733` | Immutable confirmatory anchor |
 | **Isolated Worktrees** | `/home/tecblic/orbit-v41-ab-benchmark` (`07e3733`), `/home/tecblic/orbit-v5-hyperledger-test` (`c76ed8f`), `/home/tecblic/orbit-mahout-audit` (`1124c37`) | Isolated; untouched during V0/audit merges |
@@ -8501,13 +8501,23 @@ Three held-out public corpora (`v3` Apache, `v4` Apache, `v5` Hyperledger) were 
 
 ---
 
-## D. Current Bottleneck, Engineering Freeze & Next Gate
+## D. Engineering freeze and discovery gate at Hosted Pilot Slice 2
 
 - **Engineering freeze at `develop @ b82a9e0`:** Do **not** build Slice 3 OAuth 2.1 (ChatGPT/Claude Web), automated Jira OAuth / GitHub App connectors, batch sync runners, PostgreSQL migration, domain clustering, or standalone frontend UI until external manager conversations and a real pilot participant earn them.
 - **Active bottleneck is customer discovery, not engineering:**
   1. Send **8–10 external Track A Engineering Manager invitations** using `docs/pass5/phase4f_participant_invitation.md`.
   2. Conduct **`Cohort-EM-01` through `Cohort-EM-03`** strictly as Stage A unaided discovery (`RECORD-GATE-1-01`), evaluating the frozen qualifying threshold ($\ge 1$ hr manual reconciliation across $\ge 2$ tools) and quietly noting which AI assistants and security/IT boundaries exist at each company.
   3. Only after Gate 1 produces an `ADVANCE CANDIDATE` signal and a live pilot participant agrees to an authorized two-review trial should the hosted V0 container (`b82a9e0`) be deployed behind HTTPS per `docs/operations/hosted-v0-pilot-runbook.md`.
+
+---
+
+## E. Plugin-First V0 checkpoint (`ed825ce`, 2026-12-09)
+
+The annotated local tag `orbit-plugin-v0-ed825ce` identifies the runtime checkpoint on `develop`. Merge `e071046` added the eight MCP tool annotations, bounded HTTP sessions, and the two-week demo store. Merge `ed825ce` added the operator-run, read-only Jira Cloud and GitHub sync, a shared review cutoff, and verified source links alongside canonical locators.
+
+The full suite at `ed825ce` recorded **1,212 passed, 0 failed, 0 skipped, and 2 external-network tests deselected**. The targeted Python 3.13 suite recorded 196 passes with networking disabled. A separate live Codex session exercised the authenticated MCP server with synthetic reviews and verified that an approved finding disposition could be retrieved in a fresh session.
+
+**Provider verification is pending.** The sync tests used synthetic provider responses. The remaining S-021/S-022 check requires an ORBIT-owned Jira Cloud sandbox and GitHub test repository. Run credential validation and one read-only sync there. Record the observed Jira search cursor, changelog page offsets, GitHub next-page links, and a source URL verified against its stored locator. Record single-page collections as such. The operator procedure is in `docs/operations/hosted-v0-pilot-runbook.md`.
 
 ---
 
