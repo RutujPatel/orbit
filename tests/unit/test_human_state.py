@@ -301,12 +301,50 @@ def test_inconsistent_commitment_origin_review_fails(
     )
     document["commitments"][0][
         "origin_review_label"
-    ] = "2026-W05"
+    ] = document["current_review_label"]
 
     with pytest.raises(
         ValueError,
-        match="must match the prior review",
+        match="must not match the current review",
     ):
+        _validate(
+            document,
+            clean_week_one_normalized,
+            clean_week_two_normalized,
+            clean_week_one_prior_matches,
+        )
+
+
+def test_multi_week_carry_forward_and_superseded_status_allowed(
+    clean_week_one_human_document,
+    clean_week_one_normalized,
+    clean_week_two_normalized,
+    clean_week_one_prior_matches,
+):
+    document = deepcopy(clean_week_one_human_document)
+    document["commitments"][0]["origin_review_label"] = "2026-W05"
+    document["commitments"][0]["status_at_current_preparation"] = "superseded"
+
+    state = _validate(
+        document,
+        clean_week_one_normalized,
+        clean_week_two_normalized,
+        clean_week_one_prior_matches,
+    )
+    assert state.commitments[0].origin_review_label == "2026-W05"
+    assert state.commitments[0].status_at_current_preparation == "superseded"
+
+
+def test_whitespace_only_human_state_string_rejected(
+    clean_week_one_human_document,
+    clean_week_one_normalized,
+    clean_week_two_normalized,
+    clean_week_one_prior_matches,
+):
+    document = deepcopy(clean_week_one_human_document)
+    document["commitments"][0]["owner"] = "   "
+
+    with pytest.raises(ValueError, match="non-empty string"):
         _validate(
             document,
             clean_week_one_normalized,

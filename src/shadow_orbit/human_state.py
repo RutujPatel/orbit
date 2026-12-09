@@ -36,6 +36,7 @@ COMMITMENT_STATUSES = frozenset(
         "open",
         "completed",
         "cancelled",
+        "superseded",
     }
 )
 
@@ -85,7 +86,7 @@ def _require_non_empty_string(
     value: Any,
     field_path: str,
 ) -> str:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field_path} must be a non-empty string.")
     return value
 
@@ -358,10 +359,10 @@ def validate_human_state(
             entry["origin_review_label"],
             f"{path}.origin_review_label",
         )
-        if origin_review_label != prior_review_label:
+        if origin_review_label == current_review_label:
             raise ValueError(
-                f"{path}.origin_review_label must match "
-                "the prior review."
+                f"{path}.origin_review_label must not match "
+                "the current review (must originate from a prior review)."
             )
 
         origin_decision_key = entry["origin_decision_key"]

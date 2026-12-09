@@ -41,6 +41,7 @@ from shadow_orbit.evidence_types import (
     ObservationContext,
     ProvenanceRef,
     QualityIssue,
+    SourceInstance,
     UnresolvedReference,
     WorkItemState,
     _serialize_datetime,
@@ -50,8 +51,9 @@ from shadow_orbit.evidence_types import (
     serialize_provenance_ref,
     serialize_quality_issue,
 )
+from shadow_orbit.normalization import canonicalize_status_category
 from shadow_orbit.temporal import elapsed_complete_days
-from shadow_orbit.types import ReviewPeriod
+from shadow_orbit.types import DataQualityCondition, ReviewPeriod
 
 
 FindingSufficiency = Literal[
@@ -98,6 +100,7 @@ class EvidenceBundleEvaluationResult:
     findings: tuple[TrackBFinding, ...]
     suppressed_evaluations: tuple[TrackBFinding, ...]
     summary: dict[str, Any]
+    data_quality_conditions: tuple[DataQualityCondition, ...] = ()
 
 
 # ── Canonical Sorting & Deterministic Identity ───────────────────────────────
@@ -301,6 +304,17 @@ def evaluate_evidence_bundle(
             pair = (rel.subject_ref, rel.object_ref)
             rels_by_pair.setdefault(pair, []).append(rel)
 
+    commit_parent_prs: dict[EntityRef, set[str]] = {}
+    for rel in bundle.relationships:
+        if (
+            rel.kind == "contains_commit"
+            and rel.subject_ref.entity_kind == "github_pull_request"
+            and rel.object_ref.entity_kind == "github_commit"
+        ):
+            commit_parent_prs.setdefault(rel.object_ref, set()).add(
+                rel.subject_ref.entity_id
+            )
+
     # ── 3. Index Cross-System Alignments ─────────────────────────────
     # Map (subject_ref, corroborating_ref) -> list of CrossSystemStateAlignment
     alignments_by_pair: dict[
@@ -331,6 +345,29 @@ def evaluate_evidence_bundle(
 
     findings: list[TrackBFinding] = []
     suppressed_evaluations: list[TrackBFinding] = []
+    stale_res_conditions: dict[str, DataQualityCondition] = {}
+
+    def _record_stale_resolution(w_state: WorkItemState, w_cat: str) -> None:
+        if w_state.resolved_at is not None and w_cat in {"todo", "in_progress", "blocked"}:
+            stale_res_conditions.setdefault(
+                w_state.key,
+                DataQualityCondition(
+                    code="STALE_RESOLUTION",
+                    subject_key=w_state.key,
+                    message=(
+                        f"{w_state.key} has resolved_at set while current status "
+                        f"category is {w_cat!r} ({w_state.source_status!r}); "
+                        "resolved_at is ignored for resolution-dependent evaluation."
+                    ),
+                ),
+            )
+
+    for obs_list in obs_by_key.values():
+        for obs in obs_list:
+            w_state = as_work_item_state(obs.observed_state)
+            if w_state is not None:
+                w_cat, _ = canonicalize_status_category(w_state.status_category)
+                _record_stale_resolution(w_state, w_cat)
 
     # ── 5. Evaluate Established Pairs ────────────────────────────────
     for pair in sorted(candidate_pairs.values(), key=_sort_candidate_pair_key):
@@ -439,8 +476,13 @@ def evaluate_evidence_bundle(
 
         # Handle ambiguous observations (> 1 match)
         if len(subject_obs_list) > 1 or len(corr_obs_list) > 1:
+            ambig_rule_id = (
+                "ORBIT-XB-03"
+                if corr_ref.entity_kind in ("github_commit", "commit")
+                else "ORBIT-XB-01"
+            )
             fid = _generate_finding_id(
-                "ORBIT-XB-01", subject_ref, (corr_ref,), "INSUFFICIENT_EVIDENCE"
+                ambig_rule_id, subject_ref, (corr_ref,), "INSUFFICIENT_EVIDENCE"
             )
             combined_p = _merge_provenance(
                 tuple(rel_prov),
@@ -461,7 +503,7 @@ def evaluate_evidence_bundle(
             suppressed_evaluations.append(
                 TrackBFinding(
                     finding_id=fid,
-                    rule_id="ORBIT-XB-01",
+                    rule_id=ambig_rule_id,
                     rule_version="1.0.0",
                     subject_ref=subject_ref,
                     corroborating_refs=(corr_ref,),
@@ -491,13 +533,24 @@ def evaluate_evidence_bundle(
         )
 
         is_stale = any(
-            q.code in ("STALE", "stale")
-            or (q.code == "invalid" and q.subject_scope in ("provenance:temporal", "temporal:staleness"))
+            q.code == "invalid" and q.subject_scope in ("provenance:temporal", "temporal:staleness")
             for q in combined_qi
         )
 
         work_state = as_work_item_state(subject_obs.observed_state)
         code_state = as_code_change_state(corr_obs.observed_state)
+        work_cat = (
+            canonicalize_status_category(work_state.status_category)[0]
+            if work_state is not None
+            else "unknown"
+        )
+        if work_state is not None:
+            _record_stale_resolution(work_state, work_cat)
+        effective_resolved_at = (
+            work_state.resolved_at
+            if work_state is not None and work_cat == "done"
+            else None
+        )
         is_raw_jira = isinstance(subject_obs.observed_state, JiraIssueState)
         is_raw_gh_pr = isinstance(corr_obs.observed_state, GitHubPullRequestState)
 
@@ -557,13 +610,13 @@ def evaluate_evidence_bundle(
                         quality_issues=combined_qi,
                     )
                 )
-            elif work_state.status_category == "done" and code_state.state == "open":
-                fid = _generate_finding_id(
-                    "ORBIT-XB-01", subject_ref, (corr_ref,), "TRIGGERED"
-                )
+            elif work_cat == "done" and code_state.state == "open":
                 finding_sufficiency = "STALE" if is_stale else base_sufficiency
                 finding_disposition = (
                     "SUPPRESSED" if is_stale else "TRIGGERED"
+                )
+                fid = _generate_finding_id(
+                    "ORBIT-XB-01", subject_ref, (corr_ref,), finding_disposition
                 )
                 if is_raw_jira and is_raw_gh_pr:
                     explanation = (
@@ -626,8 +679,8 @@ def evaluate_evidence_bundle(
         # ── 5.2 Evaluate ORBIT-XB-02: MERGED_PR_ON_UNRESOLVED_ISSUE ──
         if is_pr_like:
             if work_state is not None and code_state is not None:
-                if code_state.state == "merged":
-                    if work_state.status_category in {
+                if code_state.state == "merged" or code_state.merged_at is not None:
+                    if work_cat in {
                         "todo",
                         "in_progress",
                         "blocked",
@@ -686,14 +739,14 @@ def evaluate_evidence_bundle(
                                 )
                             )
                         else:
-                            fid = _generate_finding_id(
-                                "ORBIT-XB-02", subject_ref, (corr_ref,), "TRIGGERED"
-                            )
                             finding_sufficiency = (
                                 "STALE" if is_stale else base_sufficiency
                             )
                             finding_disposition = (
                                 "SUPPRESSED" if is_stale else "TRIGGERED"
+                            )
+                            fid = _generate_finding_id(
+                                "ORBIT-XB-02", subject_ref, (corr_ref,), finding_disposition
                             )
                             if is_raw_jira and is_raw_gh_pr:
                                 explanation = (
@@ -757,7 +810,7 @@ def evaluate_evidence_bundle(
                                 suppressed_evaluations.append(finding)
                             else:
                                 findings.append(finding)
-                    elif work_state.status_category != "done":
+                    elif work_cat != "done":
                         # Unknown or unmapped Jira status category
                         fid = _generate_finding_id(
                             "ORBIT-XB-02",
@@ -819,7 +872,7 @@ def evaluate_evidence_bundle(
             raw_corr_state = corr_obs.observed_state
 
             if code_state is not None:
-                if code_state.change_type == "commit" or (code_state.committed_at is not None and code_state.merged_at is None):
+                if code_state.change_type == "commit":
                     activity_dt = code_state.committed_at
                     activity_kind = "commit"
                     activity_desc = f"commit {code_state.identifier[:8]}"
@@ -840,15 +893,12 @@ def evaluate_evidence_bundle(
                 activity_evaluated = True
 
             if activity_evaluated:
-                if work_state.resolved_at is not None:
+                if effective_resolved_at is not None:
                     if activity_dt is not None:
-                        if activity_dt > work_state.resolved_at:
+                        if activity_dt > effective_resolved_at:
                             # Observed temporal inversion -> TRIGGERED
                             days = elapsed_complete_days(
-                                work_state.resolved_at, activity_dt
-                            )
-                            fid = _generate_finding_id(
-                                "ORBIT-XB-03", subject_ref, (corr_ref,), "TRIGGERED"
+                                effective_resolved_at, activity_dt
                             )
                             finding_sufficiency = (
                                 "STALE" if is_stale else base_sufficiency
@@ -856,17 +906,20 @@ def evaluate_evidence_bundle(
                             finding_disposition = (
                                 "SUPPRESSED" if is_stale else "TRIGGERED"
                             )
+                            fid = _generate_finding_id(
+                                "ORBIT-XB-03", subject_ref, (corr_ref,), finding_disposition
+                            )
                             if is_raw_jira and (is_raw_gh_pr or isinstance(raw_corr_state, GitHubCommitState)):
                                 explanation = (
                                     f"GitHub {activity_kind} ({activity_desc}) occurred at "
                                     f"{_serialize_datetime(activity_dt)} after Jira issue {work_state.key} "
-                                    f"was recorded as resolved at {_serialize_datetime(work_state.resolved_at)} "
+                                    f"was recorded as resolved at {_serialize_datetime(effective_resolved_at)} "
                                     f"({days} complete days post-resolution). This is an observational temporal finding."
                                 )
                                 facts = {
                                     "jira_key": work_state.key,
                                     "jira_resolved_at": _serialize_datetime(
-                                        work_state.resolved_at
+                                        effective_resolved_at
                                     ),
                                     "github_entity_kind": corr_ref.entity_kind,
                                     "github_entity_id": corr_ref.entity_id,
@@ -883,13 +936,13 @@ def evaluate_evidence_bundle(
                                 explanation = (
                                     f"Corroborating {activity_kind} ({activity_desc}) occurred at "
                                     f"{_serialize_datetime(activity_dt)} after work item {work_state.key} "
-                                    f"was recorded as resolved at {_serialize_datetime(work_state.resolved_at)} "
+                                    f"was recorded as resolved at {_serialize_datetime(effective_resolved_at)} "
                                     f"({days} complete days post-resolution). This is an observational temporal finding."
                                 )
                                 facts = {
                                     "work_item_key": work_state.key,
                                     "work_item_resolved_at": _serialize_datetime(
-                                        work_state.resolved_at
+                                        effective_resolved_at
                                     ),
                                     "corroborating_entity_kind": corr_ref.entity_kind,
                                     "corroborating_entity_id": corr_ref.entity_id,
@@ -902,6 +955,10 @@ def evaluate_evidence_bundle(
                                     "relationship_kind": rel_kind,
                                     "relationship_basis": rel_basis,
                                 }
+                            if activity_kind == "commit":
+                                parent_pr_ids = sorted(commit_parent_prs.get(corr_ref, ()))
+                                if parent_pr_ids:
+                                    facts["parent_pull_request_ids"] = list(parent_pr_ids)
                             finding = TrackBFinding(
                                 finding_id=fid,
                                 rule_id="ORBIT-XB-03",
@@ -919,7 +976,7 @@ def evaluate_evidence_bundle(
                                 suppressed_evaluations.append(finding)
                             else:
                                 findings.append(finding)
-                        # else: activity_dt <= resolved_at is COHERENT (no inversion finding)
+                        # else: activity_dt <= effective_resolved_at is COHERENT (no inversion finding)
 
                     else:
                         # Required activity timestamp is missing
@@ -932,13 +989,13 @@ def evaluate_evidence_bundle(
                         if is_raw_jira and (is_raw_gh_pr or isinstance(raw_corr_state, GitHubCommitState)):
                             explanation = (
                                 f"Jira issue {work_state.key} was recorded as resolved at "
-                                f"{_serialize_datetime(work_state.resolved_at)}, but associated "
+                                f"{_serialize_datetime(effective_resolved_at)}, but associated "
                                 f"GitHub {activity_kind} activity timestamp is missing."
                             )
                             facts = {
                                 "jira_key": work_state.key,
                                 "jira_resolved_at": _serialize_datetime(
-                                    work_state.resolved_at
+                                    effective_resolved_at
                                 ),
                                 "github_entity_kind": corr_ref.entity_kind,
                                 "github_entity_id": corr_ref.entity_id,
@@ -948,19 +1005,23 @@ def evaluate_evidence_bundle(
                         else:
                             explanation = (
                                 f"Work item {work_state.key} was recorded as resolved at "
-                                f"{_serialize_datetime(work_state.resolved_at)}, but associated "
+                                f"{_serialize_datetime(effective_resolved_at)}, but associated "
                                 f"corroborating {activity_kind} activity timestamp is missing."
                             )
                             facts = {
                                 "work_item_key": work_state.key,
                                 "work_item_resolved_at": _serialize_datetime(
-                                    work_state.resolved_at
+                                    effective_resolved_at
                                 ),
                                 "corroborating_entity_kind": corr_ref.entity_kind,
                                 "corroborating_entity_id": corr_ref.entity_id,
                                 "corroborating_activity_kind": activity_kind,
                                 "corroborating_activity_at": None,
                             }
+                        if activity_kind == "commit":
+                            parent_pr_ids = sorted(commit_parent_prs.get(corr_ref, ()))
+                            if parent_pr_ids:
+                                facts["parent_pull_request_ids"] = list(parent_pr_ids)
                         suppressed_evaluations.append(
                             TrackBFinding(
                                 finding_id=fid,
@@ -977,8 +1038,8 @@ def evaluate_evidence_bundle(
                             )
                         )
                 else:
-                    # work_state resolved_at is None
-                    if work_state.status_category == "done":
+                    # work_state effective_resolved_at is None
+                    if work_cat == "done":
                         fid = _generate_finding_id(
                             "ORBIT-XB-03",
                             subject_ref,
@@ -1007,6 +1068,10 @@ def evaluate_evidence_bundle(
                                 "work_item_status_category": work_state.status_category,
                                 "work_item_resolved_at": None,
                             }
+                        if activity_kind == "commit":
+                            parent_pr_ids = sorted(commit_parent_prs.get(corr_ref, ()))
+                            if parent_pr_ids:
+                                facts["parent_pull_request_ids"] = list(parent_pr_ids)
                         suppressed_evaluations.append(
                             TrackBFinding(
                                 finding_id=fid,
@@ -1025,13 +1090,45 @@ def evaluate_evidence_bundle(
 
     # ── 6. Process Unresolved References ─────────────────────────────
     # Emits explicit INSUFFICIENT_EVIDENCE / UNRESOLVED suppressions for broken links
+    jira_ctx_instances = {
+        c.source_instance
+        for c in bundle.observation_contexts
+        if c.source_instance.source_kind == "jira"
+    }
+    work_item_obs_instances = {
+        o.entity_ref.source_instance
+        for o in bundle.observations
+        if o.entity_ref.entity_kind == "work_item"
+    }
+    non_gh_ctx_instances = {
+        c.source_instance
+        for c in bundle.observation_contexts
+        if c.source_instance.source_kind != "github"
+    }
+
     for u in bundle.unresolved_references:
         if (
             u.source_ref.entity_kind in ("github_pull_request", "code_change")
             and u.target_entity_kind in ("jira_issue", "work_item")
         ):
+            if u.target_entity_kind == "jira_issue":
+                if len(jira_ctx_instances) == 1:
+                    target_instance = next(iter(jira_ctx_instances))
+                else:
+                    target_instance = SourceInstance(
+                        source_kind="jira", instance_id="unresolved"
+                    )
+            else:
+                if len(work_item_obs_instances) == 1:
+                    target_instance = next(iter(work_item_obs_instances))
+                elif len(non_gh_ctx_instances) == 1:
+                    target_instance = next(iter(non_gh_ctx_instances))
+                else:
+                    target_instance = SourceInstance(
+                        source_kind="unknown", instance_id="unresolved"
+                    )
             target_ref = EntityRef(
-                source_instance=u.source_ref.source_instance,
+                source_instance=target_instance,
                 entity_kind=u.target_entity_kind,
                 entity_id=u.target_identifier,
             )
@@ -1143,6 +1240,13 @@ def evaluate_evidence_bundle(
         "dispositions": disposition_counts,
     }
 
+    sorted_conditions = tuple(
+        sorted(
+            stale_res_conditions.values(),
+            key=lambda c: (c.code, c.subject_key or "", c.message),
+        )
+    )
+
     return EvidenceBundleEvaluationResult(
         evaluation_id=evaluation_id,
         bundle_id=bundle.bundle_id,
@@ -1150,6 +1254,7 @@ def evaluate_evidence_bundle(
         findings=sorted_findings,
         suppressed_evaluations=sorted_suppressed,
         summary=summary,
+        data_quality_conditions=sorted_conditions,
     )
 
 
@@ -1185,7 +1290,7 @@ def serialize_evaluation_result(
     result: EvidenceBundleEvaluationResult,
 ) -> dict[str, Any]:
     """Serialize an EvidenceBundleEvaluationResult to a JSON-safe dict."""
-    return {
+    out: dict[str, Any] = {
         "evaluation_id": result.evaluation_id,
         "bundle_id": result.bundle_id,
         "evaluated_at": result.evaluated_at,
@@ -1195,3 +1300,13 @@ def serialize_evaluation_result(
         ],
         "summary": result.summary,
     }
+    if result.data_quality_conditions:
+        out["data_quality_conditions"] = [
+            {
+                "code": c.code,
+                "subject_key": c.subject_key,
+                "message": c.message,
+            }
+            for c in result.data_quality_conditions
+        ]
+    return out

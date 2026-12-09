@@ -175,7 +175,7 @@ def parse_locator(locator: str | None) -> tuple[tuple[LocatorSegment, ...], str 
     if not clean:
         return (), "Locator is empty"
 
-    parts = clean.split(".")
+    parts = re.split(r"\.(?![^\[]*\])", clean)
     segments: list[LocatorSegment] = []
 
     for part in parts:
@@ -327,6 +327,8 @@ def _verify_entity_identity(
     resolved_record: dict[str, Any],
     expected_ref: EntityRef,
     collection: str | None = None,
+    parent_repo_prefixes: tuple[str, ...] = (),
+    parent_pr_number: str | None = None,
 ) -> tuple[bool, str | None]:
     """Verify that resolved record identity matches the expected EntityRef."""
     kind = expected_ref.entity_kind
@@ -356,7 +358,14 @@ def _verify_entity_identity(
 
     if kind == "github_branch":
         name = str(resolved_record.get("name", ""))
-        if expected_id != name and not expected_id.endswith(f"/{name}"):
+        if parent_repo_prefixes:
+            valid_ids = {f"{prefix}/{name}" for prefix in parent_repo_prefixes}
+            if expected_id not in valid_ids:
+                return (
+                    False,
+                    f"Resolved GitHub branch '{name}' under repository {parent_repo_prefixes} does not match expected entity_id '{expected_id}'",
+                )
+        elif expected_id != name and not expected_id.endswith(f"/{name}"):
             return (
                 False,
                 f"Resolved GitHub branch '{name}' does not match expected entity_id '{expected_id}'",
@@ -365,7 +374,14 @@ def _verify_entity_identity(
 
     if kind == "github_commit":
         sha = str(resolved_record.get("sha", ""))
-        if expected_id != sha and not expected_id.endswith(f"/{sha}"):
+        if parent_repo_prefixes:
+            valid_ids = {f"{prefix}/{sha}" for prefix in parent_repo_prefixes}
+            if expected_id not in valid_ids:
+                return (
+                    False,
+                    f"Resolved GitHub commit sha '{sha}' under repository {parent_repo_prefixes} does not match expected entity_id '{expected_id}'",
+                )
+        elif expected_id != sha and not expected_id.endswith(f"/{sha}"):
             return (
                 False,
                 f"Resolved GitHub commit sha '{sha}' does not match expected entity_id '{expected_id}'",
@@ -375,7 +391,19 @@ def _verify_entity_identity(
     if kind in ("github_pull_request", "code_change"):
         num = str(resolved_record.get("number", ""))
         raw_id = str(resolved_record.get("id", ""))
-        if expected_id not in (num, raw_id) and not expected_id.endswith(f"/{num}"):
+        if parent_repo_prefixes:
+            valid_ids = set()
+            for prefix in parent_repo_prefixes:
+                if num:
+                    valid_ids.add(f"{prefix}/{num}")
+                if raw_id:
+                    valid_ids.add(f"{prefix}/{raw_id}")
+            if expected_id not in valid_ids:
+                return (
+                    False,
+                    f"Resolved record number '{num}' under repository {parent_repo_prefixes} does not match expected entity_id '{expected_id}'",
+                )
+        elif expected_id not in (num, raw_id) and not expected_id.endswith(f"/{num}"):
             return (
                 False,
                 f"Resolved record number '{num}' does not match expected entity_id '{expected_id}'",
@@ -384,7 +412,20 @@ def _verify_entity_identity(
 
     if kind == "github_review":
         rid = str(resolved_record.get("review_id", ""))
-        if expected_id != rid and not expected_id.endswith(f"/{rid}"):
+        if parent_repo_prefixes and parent_pr_number:
+            valid_ids = {f"{prefix}/{parent_pr_number}/{rid}" for prefix in parent_repo_prefixes}
+            if expected_id not in valid_ids:
+                return (
+                    False,
+                    f"Resolved GitHub review id '{rid}' under repository {parent_repo_prefixes} PR #{parent_pr_number} does not match expected entity_id '{expected_id}'",
+                )
+        elif parent_pr_number:
+            if expected_id != f"{parent_pr_number}/{rid}" and not expected_id.endswith(f"/{parent_pr_number}/{rid}"):
+                return (
+                    False,
+                    f"Resolved GitHub review id '{rid}' under PR #{parent_pr_number} does not match expected entity_id '{expected_id}'",
+                )
+        elif expected_id != rid and not expected_id.endswith(f"/{rid}"):
             return (
                 False,
                 f"Resolved GitHub review id '{rid}' does not match expected entity_id '{expected_id}'",
@@ -519,6 +560,8 @@ def dereference_locator(
 
     # Walk through segments
     curr_node: Any = container
+    parent_repo_prefixes: tuple[str, ...] = ()
+    parent_pr_number: str | None = None
 
     for i, seg in enumerate(segments):
         if not isinstance(curr_node, dict):
@@ -568,6 +611,23 @@ def dereference_locator(
                 ),
             )
 
+        if seg.collection == "repositories" and isinstance(resolved_item, dict):
+            prefixes: list[str] = []
+            rid = resolved_item.get("repo_id")
+            if rid is not None and str(rid) != "":
+                prefixes.append(str(rid))
+            owner = resolved_item.get("owner")
+            repo_name = resolved_item.get("name")
+            if owner and repo_name:
+                owner_name = f"{owner}/{repo_name}"
+                if owner_name not in prefixes:
+                    prefixes.append(owner_name)
+            parent_repo_prefixes = tuple(prefixes)
+        elif seg.collection == "pull_requests" and isinstance(resolved_item, dict):
+            pr_num_val = resolved_item.get("number")
+            if pr_num_val is not None and str(pr_num_val) != "":
+                parent_pr_number = str(pr_num_val)
+
         curr_node = resolved_item
 
     # Top-level resolved record
@@ -605,7 +665,11 @@ def dereference_locator(
     if expected_entity_ref is not None:
         last_collection = segments[-1].collection if segments else None
         identity_ok, id_err = _verify_entity_identity(
-            resolved_record, expected_entity_ref, collection=last_collection
+            resolved_record,
+            expected_entity_ref,
+            collection=last_collection,
+            parent_repo_prefixes=parent_repo_prefixes,
+            parent_pr_number=parent_pr_number,
         )
         if not identity_ok:
             return DereferenceResult(
@@ -642,11 +706,27 @@ def dereference_locator(
 
     # Check Stale Cutoff if provided
     if source_cutoff_at is not None:
-        rec_time_str = resolved_record.get("updated_at") or resolved_record.get("committed_at")
+        rec_time_str = (
+            resolved_record.get("updated_at")
+            or resolved_record.get("committed_at")
+            or resolved_record.get("merged_at")
+            or resolved_record.get("submitted_at")
+        )
+        if rec_time_str is None and isinstance(resolved_record.get("fields"), dict):
+            rec_time_str = resolved_record["fields"].get("updated")
         if isinstance(rec_time_str, str):
             try:
                 # Basic ISO parse for temporal bound check
                 dt = datetime.fromisoformat(rec_time_str.replace("Z", "+00:00"))
+                if (
+                    dt.tzinfo is None
+                    or dt.utcoffset() is None
+                    or source_cutoff_at.tzinfo is None
+                    or source_cutoff_at.utcoffset() is None
+                ):
+                    raise TypeError(
+                        "Cannot compare timezone-naive timestamp against source_cutoff_at"
+                    )
                 if dt > source_cutoff_at:
                     msg = f"Resolved record timestamp ({rec_time_str}) postdates source cutoff ({source_cutoff_at.isoformat()})"
                     return DereferenceResult(
@@ -661,8 +741,20 @@ def dereference_locator(
                             subject_scope="provenance:temporal",
                         ),
                     )
-            except (ValueError, TypeError):
-                pass
+            except (ValueError, TypeError) as exc:
+                msg = f"Invalid or timezone-naive record timestamp ({rec_time_str!r}) for staleness check: {exc}"
+                return DereferenceResult(
+                    status="INVALID",
+                    record=resolved_record,
+                    field_value=field_value,
+                    error_message=msg,
+                    quality_issue=QualityIssue(
+                        code="invalid",
+                        message=msg,
+                        subject_ref=expected_entity_ref,
+                        subject_scope="provenance:temporal",
+                    ),
+                )
 
     return DereferenceResult(
         status="RESOLVED",
