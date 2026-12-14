@@ -1,0 +1,24 @@
+# User crontab on the Docker host. This example assumes the host scheduler uses UTC.
+# WEEKLY: Friday at 16:05 UTC. Use exactly one of the cron or systemd schedules.
+5 16 * * 5 /usr/bin/docker exec --env-file /etc/orbit/sync.env orbit-v0-pilot python3 /app/scripts/run_scheduled_sync.py --config /etc/orbit/schedule.json --cadence weekly
+
+# DAILY alternative for dogfooding
+# 5 16 * * * /usr/bin/docker exec --env-file /etc/orbit/sync.env orbit-v0-pilot python3 /app/scripts/run_scheduled_sync.py --config /etc/orbit/schedule.json --cadence daily
+
+# Equivalent systemd units (place each section in its named file)
+# orbit-sync.service
+# [Unit]
+# Description=Prepare the ORBIT pilot review
+# After=docker.service
+# [Service]
+# Type=oneshot
+# ExecStart=/usr/bin/docker exec --env-file /etc/orbit/sync.env orbit-v0-pilot python3 /app/scripts/run_scheduled_sync.py --config /etc/orbit/schedule.json --cadence weekly
+#
+# orbit-sync.timer
+# [Unit]
+# Description=Schedule the ORBIT pilot review
+# [Timer]
+# OnCalendar=Fri *-*-* 16:05:00 UTC
+# Persistent=true
+# [Install]
+# WantedBy=timers.target

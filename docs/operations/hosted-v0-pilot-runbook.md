@@ -271,3 +271,85 @@ For an approved VS Code Copilot client, use its personal MCP configuration and s
 In a fresh chat, specify the authorized project key and ask for the prepared review, supporting evidence, and open commitments. Have the reviewer confirm each proposed write. Next week, use a fresh chat to retrieve the decisions and compare periods. Where MCP access is pending IT approval, retrieve the frozen `/brief/CORE/2026-W12` with authenticated curl and share it only through the approved channel.
 
 Keep exports, fixtures, credentials, and generated briefs out of Git. Back up the data volume according to the pilot retention policy and handle undigested legacy ledgers through an explicitly verified migration. Rotate credentials by replacing the principal configuration and restarting the container against the same volume. Keep Stage 3 OAuth 2.1 gated on demonstrated ChatGPT or Claude Web demand.
+
+## 7. Measure pilot usage
+
+To opt in, add `ORBIT_USAGE_LOG_PATH=/var/lib/orbit/usage.jsonl` to the container's
+`auth.env` before starting it in section 4. The HTTP server also accepts
+`--usage-log-path`. The parent directory must exist and be writable by the
+container user. Each HTTP response carries an `X-Request-Id` for correlation,
+including when logging is disabled.
+
+The Class C log records the route category, authenticated operational IDs,
+advertised method and tool, outcome and elapsed milliseconds. Sessions are
+represented by the first 12 hexadecimal digits of their SHA-256 hash. A tool
+failure such as `CONFIRMATION_REQUIRED` counts as an error even with HTTP 200.
+Public health checks count toward request totals. Only authenticated requests
+with recorded principal IDs count toward active days. Use short, non-secret
+operational identifiers for principals, tenants, projects and review labels.
+Restrict the log and its backups to pilot operators under the pilot retention policy.
+
+```bash
+docker exec orbit-v0-pilot python3 /app/scripts/orbit_usage_report.py
+docker exec orbit-v0-pilot python3 /app/scripts/orbit_usage_report.py --log-path /var/lib/orbit/usage.jsonl --format json
+```
+
+The report groups each principal's active UTC dates by organization. A repeat
+principal was active on at least two distinct days. The p50 and p95 are
+nearest-rank HTTP latencies through response preparation, including health
+checks. Sync outcomes, skips and dry runs have separate counts. A log write
+failure emits a redacted stderr warning and allows the operation to finish.
+
+## 8. Schedule the next review
+
+Save this non-secret configuration on the host as `/etc/orbit/schedule.json`.
+Add the following read-only bind mount to the section 4 container invocation:
+`--mount type=bind,source=/etc/orbit/schedule.json,target=/etc/orbit/schedule.json,readonly`.
+The image includes both scripts. The scheduled process uses the same persistent
+store as the server.
+
+```json
+{
+  "site_key": "acme",
+  "organization_key": "acme-org",
+  "project_key": "CORE",
+  "repository": "acme/app",
+  "store_dir": "/var/lib/orbit",
+  "state_dir": "/var/lib/orbit/scheduled",
+  "cadence": "weekly"
+}
+```
+
+For Jira-only runs omit `repository`. To use reviewed mapping rules, add
+`status_mapping` and `priority_mapping` as JSON objects with the same contents
+as the mapping files in section 2. Put `ORBIT_JIRA_EMAIL`, `ORBIT_JIRA_API_TOKEN`,
+and (for GitHub) `ORBIT_GITHUB_TOKEN` in a host-side, owner-readable
+`/etc/orbit/sync.env`. Docker passes these variables only to the sync process.
+The container's usage-log setting also applies to that process.
+
+```bash
+docker exec orbit-v0-pilot python3 /app/scripts/run_scheduled_sync.py --config /etc/orbit/schedule.json --dry-run
+docker exec --env-file /etc/orbit/sync.env orbit-v0-pilot python3 /app/scripts/run_scheduled_sync.py --config /etc/orbit/schedule.json
+```
+
+A dry run previews the label without opening the store or contacting a provider.
+Weekly windows start Monday at 00:00 UTC and use the ISO week-year. Daily windows
+start at 00:00 UTC and use the calendar date. Schedule collection at the desired
+review cutoff within the window. Override the config with `--cadence daily` or
+set an explicit `--review-label` for an additional review.
+
+Use one persistent state directory per schedule. The runner holds a nonblocking
+lock there, saves source fixtures under `fixtures/<organization>/<project>/`,
+and chains the latest dated snapshot. Before the next collection it verifies the
+saved Jira export against the prior snapshot, recovering a missing export from
+the snapshot. The ingestion engine uses those same verified prior Jira records
+for deltas and loads commitments from the ledger. Treat the fixtures as source
+data with the same access controls as the store.
+
+Each invocation prints one JSON result. `success`, `skipped_locked`,
+`skipped_existing` and `dry_run` exit 0. A failed run exits 1. Check source
+coverage on successful runs for `PARTIAL`. Normally a repeat invocation skips
+provider calls. `--force` attempts collection again subject to immutable
+snapshot and fixture checks. A changed capture requires a fresh label.
+
+Use the cron or systemd example on the Docker host. [Scheduler examples](../../deploy/orbit-sync.cron.example)

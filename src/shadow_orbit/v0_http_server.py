@@ -3,12 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from collections import OrderedDict
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 import hmac
 import json
 import math
@@ -16,8 +10,14 @@ import os
 import secrets
 import signal
 import sys
-from threading import Lock
 import time
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -35,8 +35,8 @@ from shadow_orbit.v0_store import (
     TenantIsolationError,
     validate_tenant_identifier,
 )
+from shadow_orbit.v0_telemetry import TelemetryLogger, hash_session_id
 from shadow_orbit.v0_tools import OrbitV0Toolkit, _is_portfolio_project_key
-
 
 _DEFAULT_HTTP_VERSION = "2025-03-26"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -118,6 +118,7 @@ class HttpServerConfig:
     max_body_bytes: int = 262_144
     max_sessions: int = 256
     session_ttl_seconds: float = 86_400.0
+    usage_log_path: Path | None = None
 
     def __post_init__(self) -> None:
         principals = tuple(self.principals)
@@ -166,6 +167,7 @@ class HttpServerConfig:
         origin_setting = allowed_origins if allowed_origins is not None else env.get("ORBIT_ALLOWED_ORIGINS")
         return cls(
             principals=principals,
+            usage_log_path=Path(env["ORBIT_USAGE_LOG_PATH"]) if env.get("ORBIT_USAGE_LOG_PATH") else None,
             allowed_origins=_comma_separated(origin_setting) if origin_setting is not None else None,
         )
 
@@ -213,7 +215,9 @@ class _OrbitHTTPServer(ThreadingHTTPServer):
         store: LocalOrbitStore,
         config: HttpServerConfig,
         clock: Callable[[], float],
+        usage_log_path: Path | None,
     ) -> None:
+        self.telemetry = TelemetryLogger(usage_log_path if usage_log_path is not None else config.usage_log_path)
         self.config = config
         self.clock = clock
         self.credentials = tuple((principal.token.encode("ascii"), principal)
@@ -273,6 +277,48 @@ class _OrbitHandler(BaseHTTPRequestHandler):
     server: _OrbitHTTPServer
     timeout = 10
 
+    def handle_one_request(self) -> None:
+        self.started = time.monotonic()
+        self.request_id = "req_" + secrets.token_hex(8)
+        self.usage = {"event_type": "http_request", "request_id": self.request_id}
+        super().handle_one_request()
+
+    def _usage_project(self, principal: HttpAuthPrincipal, project: Any) -> None:
+        if self.server.telemetry.path is None or not isinstance(project, str) or self._contains_credential(project):
+            return
+        try:
+            validate_tenant_identifier(project, "project_key")
+            known = principal.allowed_project_keys
+            if known is None:
+                known = self.server.scoped_stores[id(principal)].list_projects(principal.organization_key)
+            if project in known:
+                self.usage["project_key"] = project
+        except (ValueError, OSError):
+            pass
+
+    def _log_response(self, status: HTTPStatus, payload: Any) -> None:
+        if self.server.telemetry.path is None:
+            return
+        path = getattr(self, "path", "").partition("?")[0]
+        endpoint = "/brief" if path.startswith("/brief/") else path
+        if endpoint not in {"/healthz", "/mcp", "/brief"}:
+            endpoint = "/other"
+        error = None
+        if isinstance(payload, dict):
+            error = payload.get("error")
+            result = payload.get("result")
+            if isinstance(result, dict) and result.get("isError"):
+                error = result["structuredContent"]["error"]
+        code = error.get("code") if error else None
+        if isinstance(code, int):
+            code = {-32700: "PARSE_ERROR", -32600: "INVALID_REQUEST", -32601: "METHOD_NOT_FOUND",
+                    -32602: "INVALID_PARAMS", -32603: "INTERNAL_ERROR"}.get(code, "INTERNAL_ERROR")
+        self.server.telemetry.write({
+            **self.usage, "method": getattr(self, "command", None), "endpoint": endpoint,
+            "http_status": int(status), "error_code": code, "ok": status < 400 and error is None,
+            "latency_ms": round((time.monotonic() - self.started) * 1000),
+        })
+
     def version_string(self) -> str:
         return "orbit-v0-mcp"
 
@@ -301,7 +347,9 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         else:
             content = b""
         self.close_connection = True
+        self._log_response(status, payload)
         self.send_response(status)
+        self.send_header("X-Request-Id", self.request_id)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if content_type:
@@ -323,6 +371,10 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.UNAUTHORIZED, "UNAUTHORIZED", "Authentication required.",
                         **{"WWW-Authenticate": "Bearer"})
             return None
+        for key in ("principal_id", "organization_key"):
+            value = getattr(principal, key)
+            if not self._contains_credential(value):
+                self.usage[key] = value
         return principal if self._check_origin() else None
 
     def _check_origin(self) -> bool:
@@ -342,6 +394,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             self.server._purge_expired_sessions(now)
             session = self.server.sessions.get(session_id)
             if session is not None and session.principal_identity == principal.identity:
+                self.usage["session_id_hash"] = hash_session_id(session_id)
                 if revoke:
                     del self.server.sessions[session_id]
                 else:
@@ -412,10 +465,18 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         if isinstance(message, dict) and message.get("method") == "initialize" and "result" in response:
             protocol = response["result"]["protocolVersion"]
             session_id = self.server.create_session(principal, protocol)
+            self.usage["session_id_hash"] = hash_session_id(session_id)
             headers.update({"MCP-Protocol-Version": protocol, "Mcp-Session-Id": session_id})
         self._send(HTTPStatus.OK, response, headers=headers)
 
     def _dispatch(self, message: Any, principal: HttpAuthPrincipal) -> dict[str, Any] | None:
+        if isinstance(message, dict):
+            method = message.get("method")
+            self.usage["rpc_method"] = method
+            if method == "tools/call":
+                params = message.get("params")
+                name = params.get("name") if isinstance(params, dict) else None
+                self.usage["tool_name"] = name if isinstance(name, str) else "unknown"
         if isinstance(message, dict) and "id" in message:
             request_id = message["id"]
             if (
@@ -434,6 +495,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                         )
                     if not principal.can_access(args.get("project_key")):
                         return _tool_access_error(message["id"], "ACCESS_DENIED", "Project access denied.")
+                    self._usage_project(principal, args.get("project_key"))
                 elif args is None and not principal.can_access(None):
                     return _tool_access_error(message["id"], "ACCESS_DENIED", "Project access denied.")
         toolkit = OrbitV0Toolkit(
@@ -487,6 +549,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         if not principal.can_access(project):
             self._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Project access denied.")
             return
+        self._usage_project(principal, project)
         store = self.server.scoped_stores[id(principal)]
         org = principal.organization_key
         try:
@@ -521,8 +584,9 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8080,
     clock: Callable[[], float] = time.monotonic,
+    usage_log_path: Path | None = None,
 ) -> ThreadingHTTPServer:
-    return _OrbitHTTPServer((host, port), store, config, clock)
+    return _OrbitHTTPServer((host, port), store, config, clock, usage_log_path)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -531,12 +595,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8080, type=int)
     parser.add_argument("--allowed-origins")
+    parser.add_argument("--usage-log-path", type=Path)
     args = parser.parse_args(argv)
     if not args.store_dir:
         parser.error("--store-dir or ORBIT_STORE_DIR is required.")
     try:
         config = HttpServerConfig.from_env(allowed_origins=args.allowed_origins)
-        server = create_server(LocalOrbitStore(args.store_dir), config, host=args.host, port=args.port)
+        server = create_server(LocalOrbitStore(args.store_dir), config, host=args.host, port=args.port,
+                               usage_log_path=args.usage_log_path)
     except (OSError, ValueError, OverflowError):
         sys.stderr.write("Could not start ORBIT HTTP server. Check configuration and bind address.\n")
         return 2
