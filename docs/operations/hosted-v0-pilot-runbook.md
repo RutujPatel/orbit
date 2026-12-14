@@ -128,6 +128,23 @@ python3 scripts/sync_v0_review.py \
   --priority-map "$ORBIT_PILOT_DIR/jira.priority-map.json"
 ```
 
+For a project spanning repositories, repeat `--github-repo` with the same scope on
+validation and collection. For example, validate both repositories with:
+
+```bash
+python3 scripts/sync_v0_review.py --validate-only --site-key "$ORBIT_PILOT_SITE" \
+  --github-repo acme/frontend --github-repo acme/backend
+```
+
+Give the read-only credential access to each selected repository. ORBIT checks
+all repositories before collecting any PRs or Jira issues. PR and child records
+use repository-qualified identities, so PR #1 can occur in both repositories.
+The sync output lists every configured repository, including empty ones, with
+fetched PR, commit and review counts. Counts precede cutoff filtering.
+An incomplete repository or child collection makes overall coverage `PARTIAL`.
+With complete coverage, at least one accepted PR gives `OBSERVED`, and zero gives
+`EMPTY`.
+
 Run the sync where it can write to the same store the MCP server reads. For the container deployment, the store is `/var/lib/orbit` on the pilot volume. Give the sync process access to the mapping files. Omit `--repository` for Jira-only collection. For the second review, pass `--prior-review-label` with the first review label. Use `--save-fixtures-dir` to retain the generated fixtures in a restricted directory.
 
 The live sync freezes a shared UTC cutoff after credential validation and writes the review directly to the store. The coverage status reports whether collection was partial. After a successful live sync, continue with the endpoint verification in Section 5.
@@ -313,14 +330,17 @@ store as the server.
   "site_key": "acme",
   "organization_key": "acme-org",
   "project_key": "CORE",
-  "repository": "acme/app",
+  "github_repositories": ["acme/frontend", "acme/backend"],
   "store_dir": "/var/lib/orbit",
   "state_dir": "/var/lib/orbit/scheduled",
   "cadence": "weekly"
 }
 ```
 
-For Jira-only runs omit `repository`. To use reviewed mapping rules, add
+For a single repository, the existing `"repository": "acme/app"` setting and
+`"github_repository": "acme/app"` are supported. Use just one repository setting.
+Case variants and duplicates within the array count once. For Jira-only runs
+omit all repository settings. To use reviewed mapping rules, add
 `status_mapping` and `priority_mapping` as JSON objects with the same contents
 as the mapping files in section 2. Put `ORBIT_JIRA_EMAIL`, `ORBIT_JIRA_API_TOKEN`,
 and (for GitHub) `ORBIT_GITHUB_TOKEN` in a host-side, owner-readable

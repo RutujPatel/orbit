@@ -10,10 +10,12 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
 
-from shadow_orbit.github_export import GitHubExportConfig, _repository, export_github_rest_with_report
+from shadow_orbit.github_export import GitHubExportConfig, export_github_rest_with_report
 from shadow_orbit.jira_export import JiraExportConfig, _validate_export_config, export_jira_rest_with_report
 from shadow_orbit.validation import parse_aware_datetime
-from shadow_orbit.v0_github_client import GitHubApiConfig, GitHubRestClient
+from shadow_orbit.v0_github_client import (
+    GitHubApiConfig, GitHubRestClient, merge_repository_bundles, normalize_repositories,
+)
 from shadow_orbit.v0_ingest import ingest_v0_snapshot
 from shadow_orbit.v0_jira_client import JiraCloudClient, JiraCloudConfig
 from shadow_orbit.v0_review import SourceCoverageStatus
@@ -29,14 +31,28 @@ class SyncReviewConfig:
     prior_review_label: str | None = None
     include_pr_body_mentions: bool = False
     save_fixtures_dir: Path | None = None
+    github_repository: str | None = None
+    github_repositories: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.jira.site_key != self.jira_export.site_key:
             raise ValueError("The Jira client and export must use the same site.")
-        if (self.github is None) != (self.repository is None):
-            raise ValueError("Configure both GitHub credentials and a repository, or omit both.")
-        if self.repository is not None:
-            _repository(self.repository)
+        credentials = (self.jira.api_token, self.github.token if self.github else "")
+        repos = normalize_repositories(self.github_repositories, credentials=credentials)
+        for singular in (self.repository, self.github_repository):
+            if singular is not None:
+                single = normalize_repositories((singular,), credentials=credentials)
+                if repos and repos != single:
+                    raise ValueError("Conflicting GitHub repository settings.")
+                repos = single
+        if bool(repos) != (self.github is not None):
+            raise ValueError("Configure GitHub credentials and repositories together.")
+        object.__setattr__(self, "github_repositories", repos)
+        if len(repos) == 1:
+            if self.repository is None:
+                object.__setattr__(self, "repository", repos[0])
+            if self.github_repository is None:
+                object.__setattr__(self, "github_repository", repos[0])
         for field in ("organization_key", "project_key", "review_label"):
             validate_tenant_identifier(getattr(self.jira_export, field), field)
         if self.prior_review_label is not None:
@@ -85,8 +101,9 @@ def sync_v0_review(
         github = GitHubRestClient(config.github)
 
     jira.validate_credentials()
-    if github is not None and config.repository is not None:
-        github.validate_credentials(config.repository)
+    repos = config.github_repositories
+    if github is not None and len(repos) == 1:
+        github.validate_credentials(repos[0])
 
     cutoff = _timestamp(clock())
     settings = replace(config.jira_export, review_cutoff_at=cutoff, source_cutoff_at=cutoff, jira_cloud=True)
@@ -101,6 +118,11 @@ def sync_v0_review(
             raise ValueError("The prior review must precede the live cutoff.")
         prior_doc = (previous.get("fixtures_by_id") or {}).get(previous["projection"].get("fixture_id"))
 
+    repo_stats = {}
+    if github is not None and len(repos) > 1:
+        # This call validates every repo before the first PR or Jira issue collection.
+        payload, repo_stats = github.fetch_repositories_bundle(repos)
+
     jira_payload = jira.fetch_project_issues(settings.project_key)
     jira_doc = export_jira_rest_with_report(jira_payload, settings).fixture
     jira_status: SourceCoverageStatus | None = (
@@ -108,12 +130,14 @@ def sync_v0_review(
     )
     github_doc = None
     github_status: SourceCoverageStatus = "NOT_REQUESTED"
-    if github is not None and config.repository is not None:
-        payload = github.fetch_repository_bundle(config.repository)
+    if github is not None:
+        if len(repos) == 1:
+            # Preserve the single-repository client interface for injected pilot clients.
+            payload, repo_stats = merge_repository_bundles([(repos[0], github.fetch_repository_bundle(repos[0]))])
         captured_at = _timestamp(clock())
         github_doc, report = export_github_rest_with_report(
             payload,
-            GitHubExportConfig(source_instance_id="github.com", repository=config.repository,
+            GitHubExportConfig(source_instance_id="github.com", repository=repos[0],
                                organization_key=settings.organization_key, source_cutoff_at=cutoff,
                                exported_at=captured_at),
         )
@@ -153,4 +177,4 @@ def sync_v0_review(
 
     for source, dest in paths.items():
         _save_fixture(dest, fixtures[source])
-    return result
+    return {**result, "github_repositories": list(repos), "github_repository_stats": repo_stats}

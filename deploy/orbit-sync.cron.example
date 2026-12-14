@@ -1,4 +1,5 @@
 # User crontab on the Docker host. This example assumes the host scheduler uses UTC.
+# To collect PRs from both repos, set "github_repositories": ["acme/frontend", "acme/backend"] in schedule.json.
 # WEEKLY: Friday at 16:05 UTC. Use exactly one of the cron or systemd schedules.
 5 16 * * 5 /usr/bin/docker exec --env-file /etc/orbit/sync.env orbit-v0-pilot python3 /app/scripts/run_scheduled_sync.py --config /etc/orbit/schedule.json --cadence weekly
 
