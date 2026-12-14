@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 import re
@@ -10,7 +10,7 @@ import time
 from typing import Any
 from urllib.parse import urlencode
 
-from shadow_orbit.github_export import _repository
+from shadow_orbit.github_export import _child_rows, _complete, _repository
 from shadow_orbit.v0_source_http import (
     JsonSource, SourceRequestError, Transport, locked_url, positive_int, validate_header_value,
     validate_http_options,
@@ -36,6 +36,54 @@ class GitHubApiConfig:
         if self.api_version != "2022-11-28":
             raise ValueError("GitHub API version must be 2022-11-28.")
         validate_http_options(self.timeout_seconds, self.max_retries, self.base_backoff_seconds, self.max_response_bytes)
+
+
+def normalize_repositories(values: Sequence[str], *, credentials: tuple[str, ...] = ()) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise ValueError("Expected a sequence of GitHub repositories.")
+    repos = tuple(sorted({_repository(value) for value in values}))
+    if any(secret.lower() in repo for secret in credentials if secret for repo in repos):
+        raise ValueError("Invalid repository scope.")
+    return repos
+
+
+def merge_repository_bundles(
+    bundles: Iterable[tuple[str, dict[str, Any]]],
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Qualify child records with their collection endpoint before offline export."""
+    merged: dict[str, Any] = {"pull_requests": [], "commits_by_pr": {}, "reviews_by_pr": {},
+                              "has_next_page": False, "is_partial": False}
+    stats = {}
+    totals = []
+    for repo, bundle in bundles:
+        pulls = bundle["pull_requests"]
+        partial = not _complete(bundle, len(pulls))
+        counts = {"pull_request_count": len(pulls), "commit_count": 0, "review_count": 0}
+        for pr in pulls:
+            number = positive_int(pr.get("number"), "GitHub pull request number")
+            base = pr.get("base", {})
+            base_repo = base.get("repo", {}) if isinstance(base, dict) else None
+            if not isinstance(base_repo, dict) or _repository(base_repo.get("full_name", repo)) != repo:
+                raise ValueError("GitHub returned an invalid pull request base repository.")
+            key = f"{repo}/{number}"
+            if key in merged["commits_by_pr"]:
+                raise ValueError("GitHub returned a duplicate pull request.")
+            merged["pull_requests"].append({**pr, "base": {**base, "repo": {**base_repo, "full_name": repo}}})
+            for name, count in (("commits", "commit_count"), ("reviews", "review_count")):
+                rows, complete = _child_rows(pr, bundle, repo, number, name, single_repo=True)
+                merged[name + "_by_pr"][key] = rows if complete else {"items": rows, "has_next_page": True}
+                counts[count] += len(rows)
+                partial |= not complete
+        has_next = bundle.get("has_next_page", False) is not False
+        stats[repo] = {**counts, "has_next_page": has_next, "is_partial": partial}
+        merged["has_next_page"] |= has_next
+        merged["is_partial"] |= partial
+        total = bundle.get("total_count")
+        if type(total) is int and total >= 0:
+            totals.append(total)
+    if totals and len(totals) == len(stats):
+        merged["total_count"] = sum(totals)
+    return merged, stats
 
 
 def _next_link(header: str) -> str | None:
@@ -165,3 +213,18 @@ class GitHubRestClient:
             "pull_requests": pulls, "commits_by_pr": commits, "reviews_by_pr": reviews,
             "has_next_page": has_next_page, "is_partial": partial,
         }
+
+    def fetch_repositories_bundle(
+        self, repositories: Sequence[str], *, updated_since: str | None = None, per_page: int = 50,
+        max_pr_pages: int = 20, max_child_pages: int = 10,
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        repos = normalize_repositories(repositories)
+        if not repos:
+            raise ValueError("Expected at least one GitHub repository.")
+        for repo in repos:
+            self.validate_credentials(repo)
+        return merge_repository_bundles(
+            (repo, self.fetch_repository_bundle(repo, updated_since=updated_since, per_page=per_page,
+                                                max_pr_pages=max_pr_pages, max_child_pages=max_child_pages))
+            for repo in repos
+        )

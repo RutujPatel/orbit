@@ -14,7 +14,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from shadow_orbit.jira_export import JiraExportConfig
-from shadow_orbit.v0_github_client import GitHubApiConfig
+from shadow_orbit.v0_github_client import GitHubApiConfig, normalize_repositories
 from shadow_orbit.v0_jira_client import JiraCloudConfig
 from shadow_orbit.v0_store import LocalOrbitStore, validate_tenant_identifier
 from shadow_orbit.v0_sync import (
@@ -30,6 +30,8 @@ _OPTIONAL = {
     "cadence",
     "store_dir",
     "repository",
+    "github_repository",
+    "github_repositories",
     "organization_name",
     "project_name",
     "team_name",
@@ -92,14 +94,13 @@ def _run_locked(cfg, args, event, start, end, clock, state):
         explicit_status_mapping=cfg.get("status_mapping"),
         priority_mapping=cfg.get("priority_mapping", {}),
     )
-    repository = cfg.get("repository")
     config = SyncReviewConfig(
         jira=JiraCloudConfig(
             cfg["site_key"], os.environ["ORBIT_JIRA_EMAIL"], os.environ["ORBIT_JIRA_API_TOKEN"]
         ),
         jira_export=export,
-        repository=repository,
-        github=GitHubApiConfig(os.environ["ORBIT_GITHUB_TOKEN"]) if repository is not None else None,
+        github_repositories=cfg["github_repositories"],
+        github=GitHubApiConfig(os.environ["ORBIT_GITHUB_TOKEN"]) if cfg["github_repositories"] else None,
         prior_review_label=prior,
         save_fixtures_dir=directory,
         include_pr_body_mentions=cfg.get("include_pr_body_mentions", False),
@@ -114,6 +115,12 @@ def _run(args, event, clock):
     cfg = json.loads(args.config.read_text(encoding="utf-8"))
     if not isinstance(cfg, dict) or not _REQUIRED <= cfg.keys() or cfg.keys() - (_REQUIRED | _OPTIONAL):
         raise ValueError("Invalid schedule configuration.")
+    scope_keys = cfg.keys() & {"repository", "github_repository", "github_repositories"}
+    if len(scope_keys) > 1:
+        raise ValueError("Use one repository setting per schedule.")
+    repos = cfg.get("github_repositories", ())
+    single = cfg.get("github_repository", cfg.get("repository"))
+    cfg["github_repositories"] = normalize_repositories((single,) if single is not None else repos)
     label, start, end = _period(clock(), args.cadence or cfg.get("cadence", "weekly"))
     scope = {
         "organization_key": cfg["organization_key"],
