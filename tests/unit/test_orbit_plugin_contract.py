@@ -26,6 +26,7 @@ EXPECTED_BRIEF_URL = "https://35-209-139-82.sslip.io/brief/CORE/2026-W12"
 class _ShorthandSpec:
     tools: frozenset[str]
     guardrails: tuple[str, ...]
+    plain_english_terms: tuple[str, ...] = ()
 
 
 _SHARED_SHORTHAND_GUARDRAILS: tuple[str, ...] = (
@@ -41,6 +42,18 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
     "orbit-brief": _ShorthandSpec(
         tools=frozenset({"get_review_summary"}),
         guardrails=_SHARED_SHORTHAND_GUARDRAILS,
+        plain_english_terms=(
+            "Track A",
+            "PROVEN",
+            "OBSERVED",
+            "limitation_counts",
+            "Slack",
+            "email",
+            "no decisions recorded",
+            "no disposition or approver",
+            "UTC",
+            "available on request",
+        ),
     ),
     "orbit-diff": _ShorthandSpec(
         tools=frozenset({"get_review_summary", "compare_review_periods"}),
@@ -55,6 +68,16 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "omitted_projects",
             "source_coverage_unavailable",
         ),
+        plain_english_terms=(
+            "could not be re-checked",
+            "unable_to_reassess_findings",
+            "ORBIT-XB-03",
+            "observational",
+            "zero omitted projects",
+            "no truncation",
+            "UTC",
+            "available on request",
+        ),
     ),
     "orbit-promises": _ShorthandSpec(
         tools=frozenset({"get_review_summary"}),
@@ -63,6 +86,17 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "commitment_counts",
             "overdue",
             "recorded_since_preparation",
+        ),
+        plain_english_terms=(
+            "recorded since the cutoff",
+            "0 overdue",
+            "0 completed",
+            "0 cancelled",
+            "0 superseded",
+            "No open commitments.",
+            "approver",
+            "UTC",
+            "available on request",
         ),
     ),
     "orbit-check": _ShorthandSpec(
@@ -84,6 +118,16 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "include_provenance=false",
             "include_structural_links=false",
         ),
+        plain_english_terms=(
+            "Audit details",
+            "not enough evidence to confirm",
+            "ORBIT-XB-03",
+            "observational",
+            "OBSERVED",
+            "no truncation",
+            "UTC",
+            "available on request",
+        ),
     ),
     "orbit-projects": _ShorthandSpec(
         tools=frozenset({"list_accessible_projects"}),
@@ -95,6 +139,16 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "authorized, no reviews synced yet",
             "untrusted",
             "S-005",
+        ),
+        plain_english_terms=(
+            "ALL_IN_ORG",
+            "PROJECT_SCOPED",
+            "all projects in your organization",
+            "projects assigned to you",
+            "0 unreadable",
+            "no truncation",
+            "UTC",
+            "available on request",
         ),
     ),
 }
@@ -186,14 +240,18 @@ def _parse_frontmatter(markdown: str) -> tuple[dict[str, str], str]:
     return fields, body
 
 
-def _parse_tool_table_section(body: str, heading: str) -> set[str]:
+def _extract_markdown_section(body: str, heading: str) -> str:
     section_match = re.search(
         rf"^{re.escape(heading)}\s*\n(.*?)(?=^## |\Z)",
         body,
         flags=re.MULTILINE | re.DOTALL,
     )
     assert section_match is not None, f"SKILL.md must define a {heading!r} section"
-    section = section_match.group(1)
+    return section_match.group(1)
+
+
+def _parse_tool_table_section(body: str, heading: str) -> set[str]:
+    section = _extract_markdown_section(body, heading)
     tools: set[str] = set()
     for line in section.splitlines():
         row_match = re.match(r"^\|\s*`([a-z0-9_]+)`\s*\|", line.strip())
@@ -445,6 +503,83 @@ def test_shorthand_skills_are_user_only_read_only_and_guarded() -> None:
 
         for term in spec.guardrails:
             assert term in body, f"{name}/SKILL.md missing required guardrail term {term!r}"
+
+        if spec.plain_english_terms:
+            plain_section = _extract_markdown_section(body, "## Plain-English Output")
+            assert re.search(r"\b[Ss]ay\b", plain_section) and re.search(
+                r"\bnot\b", plain_section
+            ), f"{name}/SKILL.md must use crisp 'say X, not Y' wording in '## Plain-English Output'"
+            for term in spec.plain_english_terms:
+                assert term in plain_section, (
+                    f"{name}/SKILL.md missing plain-English rule {term!r}"
+                )
+            steps_section = _extract_markdown_section(body, "## Steps")
+            raw_report_match = re.search(
+                r"^\s*-\s*(?:Report|Show)\s+`[a-z_]+",
+                steps_section,
+                flags=re.MULTILINE,
+            )
+            assert raw_report_match is None, (
+                f"{name}/SKILL.md '## Steps' still commands raw field output: "
+                f"{raw_report_match.group(0)!r}"
+            )
+
+
+def test_orbit_review_plain_english_and_exception_only_rules() -> None:
+    _, body = _parse_frontmatter(SKILL_PATH.read_text(encoding="utf-8"))
+    plain_section = _extract_markdown_section(
+        body, "## Plain-English Output & Exception-Only Reporting"
+    )
+    for term in (
+        "Track A",
+        "Track B",
+        "PROVEN",
+        "SUPPORTED",
+        "INSUFFICIENT_EVIDENCE",
+        "STALLED_WORK",
+        "OVERDUE_HIGH_PRIORITY",
+        "BLOCKED_HIGH_PRIORITY",
+        "ORBIT-XB-01",
+        "ORBIT-XB-02",
+        "ORBIT-XB-03",
+        "OBSERVED",
+        "PROJECT_SCOPED",
+        "ALL_IN_ORG",
+        "unable_to_reassess_findings",
+        "limitation_counts",
+        "at_preparation",
+        "recorded_since_preparation",
+        "ADR-004",
+        "S-005",
+    ):
+        assert term in plain_section, (
+            f"orbit-review plain-English section missing translation for {term!r}"
+        )
+    for phrase in (
+        "Say",
+        "not ",
+        "not enough evidence to confirm",
+        "could not be re-checked",
+        "observational",
+        "available on request",
+        "no decisions recorded",
+        "no disposition or approver",
+        "UTC",
+    ):
+        assert phrase in plain_section, (
+            f"orbit-review plain-English section missing required phrase {phrase!r}"
+        )
+    assert "Slack" in plain_section and "email" in plain_section
+    assert "0 overdue" in plain_section and "0 completed" in plain_section
+    assert "never" in plain_section.lower() and "fixed" in plain_section.lower()
+
+
+def test_orbit_diff_reuses_step1_summary_for_enrichment() -> None:
+    _, body = _parse_frontmatter((SKILLS_ROOT / "orbit-diff" / "SKILL.md").read_text(encoding="utf-8"))
+    steps_section = _extract_markdown_section(body, "## Steps")
+    assert "reuse" in steps_section.lower()
+    assert "only" in steps_section.lower() and "both" in steps_section.lower()
+    assert "days stuck" in steps_section.lower()
 
 
 def test_starter_pack_covers_labs_codex_auth_and_curl_fallback() -> None:

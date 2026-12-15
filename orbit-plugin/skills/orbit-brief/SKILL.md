@@ -19,11 +19,19 @@ Produce a concise, read-only summary of a prepared ORBIT review using `get_revie
 1. Call `get_review_summary`:
    - Default `project_key="ALL"` and omit `review_label` so ORBIT returns the latest verified cutoff.
    - If the user supplied a `project_key` or `review_label`, pass those values directly.
-2. Summarize the returned snapshot:
-   - Report `review.label`, `source_coverage` (`OBSERVED`, `PARTIAL`, `EMPTY`, `UNAVAILABLE`, `NOT_REQUESTED`, `source_cutoff_at`, `out_of_band_note`), and `limitation_counts`; highlight any coverage status other than `OBSERVED` explicitly.
-   - Surface prepared Track A/B `finding_summaries` (including any latest `disposition` and `approved_by`), `decisions`, and `commitments` / `commitment_counts`.
-   - If scoped to a single project and `scope_warning` is present, include it verbatim or accurately paraphrased.
-   - Check `truncation.any_truncated` before claiming any list is exhaustive.
+2. Inspect the returned snapshot and translate or omit healthy/zero fields:
+   - Inspect `review.label`, `source_coverage` (`OBSERVED`, `PARTIAL`, `EMPTY`, `UNAVAILABLE`, `NOT_REQUESTED`, `source_cutoff_at`, `out_of_band_note`), and `limitation_counts`; explain any coverage status other than `OBSERVED` or any non-zero data gap in plain English.
+   - Inspect `finding_summaries` (including latest `disposition` and `approved_by`), `decisions`, and `commitments` / `commitment_counts`; surface active attention items with days stuck, owners, readable UTC dates, and verified links.
+   - If scoped to a single project and `scope_warning` is present, paraphrase it clearly in plain English.
+   - Check `truncation.any_truncated` before claiming any list is exhaustive; mention truncation only when true.
+
+## Plain-English Output
+
+- **Say plain English, not internal codes:** Say "schedule/status flags" and "Jira-vs-GitHub mismatches" (not `Track A` / `Track B`), "confirmed directly" / "not enough evidence to confirm" (not `PROVEN` / `INSUFFICIENT_EVIDENCE`), and keep `ORBIT-XB-03` observational ("code activity continued after the ticket was closed"—never an error).
+- **One freshness line when complete:** Say e.g. *"Data current as of 15 Mar 2026, 23:00 UTC (Jira and GitHub only; does not cover Slack, email, meetings, or CI/CD)."* — not `OBSERVED`, `source_coverage`, or "all limitation counts were zero."
+- **Omit zero counters and empty metadata:** Do not recite `0 overdue`, `0 completed`, `0 cancelled`, `0 superseded`, "no truncation", "no decisions recorded", or "no disposition or approver" unless asked; use one plain line if a list is empty.
+- **Keep human details, hide machine IDs:** Keep Jira keys, PR numbers, owners, review labels, days stuck, readable UTC dates (not ISO-8601), and links; hide internal IDs (`finding_...`, `dec_...`, `cmt_...`, `disp_...`) and `limitation_counts` / `S-005` unless requested (**technical IDs and codes remain available on request**).
+- **Exceptions only:** Always surface partial/missing/unavailable sources, non-zero data gaps, single-project scoping, and truncated lists in plain English.
 
 ## Guardrails
 

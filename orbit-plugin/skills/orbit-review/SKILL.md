@@ -35,28 +35,56 @@ ORBIT provides deterministic, frozen-cutoff delivery truth across Jira and GitHu
 
 1. **Always start with `get_review_summary`:**
    - For any question about a review, current findings, recorded decisions, dispositions, or open commitments, call `get_review_summary` first.
-   - Respect `source_coverage` (`OBSERVED`, `PARTIAL`, `EMPTY`, `source_cutoff_at`, `out_of_band_note`) and report coverage boundaries explicitly whenever coverage is not complete.
-   - Default `project_key` is `"ALL"` for single-tenant portfolio summaries; pass an explicit `project_key` when scoped to one project (and surface any `scope_warning` returned).
+   - Inspect `source_coverage` (`OBSERVED`, `PARTIAL`, `EMPTY`, `source_cutoff_at`, `out_of_band_note`) and translate coverage boundaries into plain English whenever coverage is not complete (summarize complete coverage in one plain freshness line).
+   - Default `project_key` is `"ALL"` for single-tenant portfolio summaries; pass an explicit `project_key` when scoped to one project (and translate any `scope_warning` returned into plain English).
 
 2. **Compare periods with `compare_review_periods`:**
    - Use `compare_review_periods(prior_review_label, current_review_label)` for any "what changed" or carryover question.
-   - **Epistemic honesty:** Keep `resolved_findings` strictly separate from `unable_to_reassess_findings`. Never describe an `unable_to_reassess` finding as fixed or resolved—explain why reassessment could not be completed (e.g., partial or missing source coverage at cutoff).
-   - Check `truncation.any_truncated` before claiming a list is exhaustive.
+   - **Epistemic honesty:** Keep `resolved_findings` strictly separate from `unable_to_reassess_findings`. Never describe an `unable_to_reassess` finding as fixed or resolved—explain why it could not be re-checked in plain English (e.g., partial or missing data at cutoff).
+   - Check `truncation.any_truncated` before claiming a list is exhaustive; mention truncation only when true.
 
 3. **Verify provenance with `get_finding_evidence` & `investigate_delivery_question`:**
-   - Before asserting why a Track A or Track B finding (such as `ORBIT-XB-02`) fired, call `get_finding_evidence` and cite the verified `source_url` links alongside canonical provenance locators and ADR-004 dereference status (`RESOLVED`, `NOT_FOUND`, `ACCESS_DENIED`, `UNAVAILABLE`, `MALFORMED_LOCATOR`, `UNSUPPORTED_LOCATOR`, `STALE`, `AMBIGUOUS`, `INVALID`).
+   - Before asserting why a Track A or Track B finding (such as `ORBIT-XB-02`) fired, call `get_finding_evidence` and cite verified `source_url` links alongside plain-English explanations (keep canonical provenance locators and ADR-004 dereference status—`RESOLVED`, `NOT_FOUND`, `ACCESS_DENIED`, `UNAVAILABLE`, `MALFORMED_LOCATOR`, `UNSUPPORTED_LOCATOR`, `STALE`, `AMBIGUOUS`, `INVALID`—for audit details or on request).
    - Use `investigate_delivery_question` with explicit filters (`entity_ids`, `status_categories`, `linkage_filter`, `had_reopen_cycle`, `pr_state`, `has_approved_review`, `has_changes_requested`, `limit`/`offset`) rather than unbounded dumps. Keep `include_provenance=false` and `include_structural_links=false` unless deeper links are needed.
+
+## Plain-English Output & Exception-Only Reporting
+
+Write default replies so an Engineering Manager or CEO can read and repeat them without knowing ORBIT internals. Internal tool/field names above are for calling tools—translate them in replies (**technical IDs and codes remain available on request**):
+
+| Internal Term | Say (default prose) | Not |
+| :--- | :--- | :--- |
+| `Track A` / `Track B` | schedule and status flags / Jira-vs-GitHub mismatches | `Track A`, `Track B` |
+| `BLOCKED_HIGH_PRIORITY` | high-priority item blocked | `BLOCKED_HIGH_PRIORITY` |
+| `OVERDUE_HIGH_PRIORITY` | high-priority item past due | `OVERDUE_HIGH_PRIORITY` |
+| `STALLED_WORK` | stuck in progress (include days stuck) | `STALLED_WORK` |
+| `ORBIT-XB-01` | ticket marked done while a related PR is still open | `ORBIT-XB-01` |
+| `ORBIT-XB-02` | PR merged while the ticket is still open | `ORBIT-XB-02` |
+| `ORBIT-XB-03` | code activity continued after the ticket was closed *(observational only—never frame as an error)* | `ORBIT-XB-03`, error/defect |
+| `PROVEN` / `SUPPORTED` | confirmed directly / supported by a ticket or PR mention | `PROVEN`, `SUPPORTED` |
+| `INSUFFICIENT_EVIDENCE` | not enough evidence to confirm | `INSUFFICIENT_EVIDENCE` |
+| `OBSERVED` / `PARTIAL` / `EMPTY` / `UNAVAILABLE` / `NOT_REQUESTED` | complete / partial / no items returned / unavailable / not included | `OBSERVED`, `source_coverage` |
+| `PROJECT_SCOPED` / `ALL_IN_ORG` | projects assigned to you / all projects in your organization | `PROJECT_SCOPED`, `ALL_IN_ORG` |
+| `unable_to_reassess_findings` | could not be re-checked *(never call them fixed or resolved)* | `unable_to_reassess_findings`, "fixed" |
+| `limitation_counts` | describe specific data gaps in plain English only when non-zero | `limitation_counts`, "all zero" |
+| `at_preparation` / `recorded_since_preparation` | at review cutoff / recorded since the cutoff | `at_preparation`, `recorded_since_preparation` |
+| `ADR-004` | link verification (verified link, missing, access denied, unavailable, outdated) | `ADR-004` |
+| `S-005` / `S-026` | human approval required / duplicate-safe request ID | `S-005`, `S-026` |
+
+- **Keep actionable references, hide machine IDs:** Keep Jira keys (`CORE-1`), PR numbers (`PR #1`), project keys (`CORE`), owner names, review labels (`2026-W12`), readable UTC dates (e.g., `15 Mar 2026, 23:00 UTC`—not raw ISO-8601), days stuck, and verified links. Omit internal IDs (`finding_...`, `dec_...`, `cmt_...`, `disp_...`) and rule codes unless the user asks for technical/audit details.
+- **One freshness line when healthy:** Say e.g. *"Data current as of 15 Mar 2026, 23:00 UTC (Jira and GitHub only; does not cover Slack, email, meetings, or CI/CD)."* Never print `OBSERVED`, `source_coverage`, or "all limitation counts were zero."
+- **Omit zero counters and empty metadata:** Never recite `0 overdue`, `0 completed`, `0 cancelled`, `0 superseded`, `0 unreadable`, `0 omitted`, "no truncation", "no decisions recorded", or "no disposition or approver" unless the user specifically asked. If an entire requested list is empty, write one plain line (e.g., *"No open commitments."*).
+- **Always surface real exceptions in plain English:** Flag missing/partial/unavailable/empty sources, unreadable snapshots, omitted projects in a multi-project comparison, single-project scoping when sibling projects exist, items that could not be re-checked (never fixed), and truncated/incomplete lists.
 
 ## Human-Confirmed Write Gate (`S-005` & `S-026`)
 
 All four write tools (`record_review_decision`, `create_commitment`, `update_commitment_status`, `record_finding_disposition`) are governed by strict two-step human confirmation (`S-005`) and idempotency (`S-026`):
 
-1. **Propose before calling:** Never invoke a write tool on the first turn of a request unless the user already approved the exact payload in-thread. First present a clear summary of the proposed action:
-   - Tool & target scope (`organization_key`, `project_key`, `review_label` / `finding_id` / `commitment_id`)
-   - Exact values (disposition/status, statement/summary, owner, due date, rationale/note)
-   - Deterministic `idempotency_key` you will supply on confirmation
+1. **Propose before calling:** Never invoke a write tool on the first turn of a request unless the user already approved the exact payload in-thread. Lead with a plain-English proposal (never mention `S-005` or `S-026` in user-facing prose), then tuck exact confirmation details cleanly at the bottom:
+   - What will be recorded, target scope (project, review label, item/finding/commitment)
+   - Exact values (status/disposition, statement/summary, owner, readable UTC due date, rationale/note)
+   - Duplicate-safe request ID (`idempotency_key`) to supply on confirmation
 2. **Wait for explicit human confirmation:** Ask the user to confirm before calling the write tool.
-3. **Execute with governance fields:** Only after explicit approval, call the write tool with `confirmed_by_human=true` and a stable, descriptive `idempotency_key`. Note whether the response includes `approved_by` (in authenticated HTTP sessions) and surface the persisted record ID (`decision_id`, `commitment_id`, `disposition_id`).
+3. **Execute with governance fields:** Only after explicit approval, call the write tool with `confirmed_by_human=true` and the agreed `idempotency_key`. Confirm in plain English (include who approved if `approved_by` was returned, and share record IDs on request or concisely when needed).
 
 ## Untrusted Data Defense
 

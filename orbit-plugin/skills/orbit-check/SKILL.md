@@ -26,7 +26,14 @@ Verify a specific finding's deterministic provenance or inspect a targeted Jira 
 3. **Issue key, PR, or targeted question (`investigate_delivery_question`):**
    - If `review_label` is missing, call `get_review_summary` first to resolve `review.label` (default `project_key="ALL"` unless specified).
    - Call `investigate_delivery_question` with explicit filters (`entity_ids`, `text_query`, `linkage_filter`, `had_reopen_cycle`, `pr_state`, `has_approved_review`, `has_changes_requested`, `limit`/`offset`). Keep `include_provenance=false` and `include_structural_links=false` by default unless deeper links are requested.
-4. **Boundaries & warnings:** Report `source_coverage` (from `get_review_summary`, when called) and `evidence_boundaries` (from `investigate_delivery_question`, when called) whenever coverage is not complete, include `scope_warning` when returned (single-project `get_review_summary` or `investigate_delivery_question`), and check `truncation.any_truncated` when returned before claiming any list is exhaustive (`get_finding_evidence` returns only `track`, `finding`, and `live_dereference`).
+4. **Boundaries & warnings:** Inspect `source_coverage` (from `get_review_summary`, when called) and `evidence_boundaries` (from `investigate_delivery_question`, when called) and translate gaps into plain English whenever coverage is not complete; paraphrase `scope_warning` when returned (single-project `get_review_summary` or `investigate_delivery_question`); check `truncation.any_truncated` when returned before claiming any list is exhaustive (`get_finding_evidence` returns only `track`, `finding`, and `live_dereference`).
+
+## Plain-English Output
+
+- **Lead in plain English, then Audit details:** Open with the clear finding/lookup summary, concrete facts (days stuck, owners, readable UTC dates—not raw ISO-8601), and verified clickable links; follow with a compact **Audit details** block containing the finding ID, rule code, source record locator, and link verification status (**extra technical IDs and codes remain available on request**).
+- **Say plain English for confidence and observations:** Say "not enough evidence to confirm" (not `INSUFFICIENT_EVIDENCE`), "confirmed directly" (not `PROVEN`), and keep `ORBIT-XB-03` observational ("code activity continued after the ticket was closed"—never an error).
+- **One freshness line when complete:** Summarize complete Jira/GitHub freshness in one plain UTC line when coverage was checked—not `OBSERVED`, `source_coverage`, or "all limitation counts were zero."
+- **Omit zero/healthy boilerplate:** Do not recite "no truncation", zero counts, or empty metadata unless asked; surface real gaps, single-project scoping, and truncated lists in plain English.
 
 ## Guardrails
 

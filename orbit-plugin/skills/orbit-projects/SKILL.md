@@ -17,13 +17,20 @@ List projects accessible to the caller within their tenant organization read-onl
 ## Steps
 
 1. Call `list_accessible_projects` (pass `organization_key` only if the user explicitly specified one).
-2. Report the returned scope and list:
-   - Show `organization_key`, `access_scope` (`ALL_IN_ORG` or `PROJECT_SCOPED`), and `project_count`.
-   - If `projects` is empty, state clearly that zero projects are currently accessible in this scope.
-   - For each entry, report `project_key`, `snapshot_count`, `latest_review_label`, and `latest_review_cutoff_at`.
+2. Inspect the returned scope and list (translate or omit healthy/zero fields):
+   - Inspect `organization_key`, `access_scope` (`ALL_IN_ORG` or `PROJECT_SCOPED`), and `project_count`.
+   - If `projects` is empty, state clearly in one plain line that zero projects are currently accessible in this scope.
+   - For each entry, inspect `project_key`, `snapshot_count`, `latest_review_label`, and `latest_review_cutoff_at` (format as a readable UTC date).
    - Distinguish `snapshot_count == 0` explicitly as **"authorized, no reviews synced yet"** (do not treat it as missing access).
-   - Disclose `unreadable_snapshot_count > 0` for any affected project (corrupt, mismatched, or symlinked snapshot metadata skipped).
-   - Check `truncation.any_truncated` before claiming the list is exhaustive.
+   - Inspect `unreadable_snapshot_count`; mention it in plain English only when greater than `0` (corrupt, mismatched, or symlinked snapshot metadata skipped).
+   - Check `truncation.any_truncated` before claiming the list is exhaustive; mention truncation only when true.
+
+## Plain-English Output
+
+- **Say plain scope wording, not internal enums:** Say "all projects in your organization" (not `ALL_IN_ORG`) and "projects assigned to you" (not `PROJECT_SCOPED`), with readable UTC cutoff dates (not raw ISO-8601) and no `S-005` jargon (**technical IDs and codes remain available on request**).
+- **Keep unseeded clarity:** Keep `snapshot_count == 0` clearly labeled **"authorized, no reviews synced yet"**.
+- **Omit zero counters:** Do not recite `0 unreadable`, "no truncation", or empty boilerplate unless asked.
+- **Exceptions only:** Surface unreadable snapshots and truncated lists in plain English only when present.
 
 ## Guardrails
 
