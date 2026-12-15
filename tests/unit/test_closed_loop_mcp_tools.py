@@ -739,7 +739,8 @@ def test_live_stdio_jsonrpc_lists_8_tools_and_executes_both_closed_loop_tools(tm
     assert len(responses) == 5
 
     listed_tools = [t["name"] for t in responses[1]["result"]["tools"]]
-    assert len(listed_tools) == 8
+    assert len(listed_tools) == 9
+    assert "list_accessible_projects" in listed_tools
     assert "update_commitment_status" in listed_tools
     assert "record_finding_disposition" in listed_tools
 

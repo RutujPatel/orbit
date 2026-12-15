@@ -1,4 +1,4 @@
-"""Governed 8-tool V0 assistant interface and JSON Schema catalog.
+"""Governed 9-tool V0 assistant interface and JSON Schema catalog.
 
 Exposes progressive, bounded, tenant-scoped read tools and human-confirmed
 idempotent write tools over `LocalOrbitStore`.
@@ -247,6 +247,28 @@ def _bound_str(value: Any, max_len: int) -> Any:
 
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "name": "list_accessible_projects",
+        "title": "List Accessible Projects",
+        "annotations": {
+            "title": "List Accessible Projects",
+            "readOnlyHint": True,
+            "openWorldHint": False,
+        },
+        "description": (
+            "List projects accessible to the caller within their tenant organization, including "
+            "snapshot count, latest dated review label/cutoff, and any unreadable snapshot count. "
+            "Lightweight metadata lookup (does not hash full snapshot monoliths)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "organization_key": dict(_ORG_KEY_PROPERTY),
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
     {
         "name": "get_review_summary",
         "title": "Get Review Summary",
@@ -874,7 +896,7 @@ def _extract_pr_to_work_maps(
 
 
 class OrbitV0Toolkit:
-    """Governed 8-tool V0 assistant interface backed by LocalOrbitStore."""
+    """Governed 9-tool V0 assistant interface backed by LocalOrbitStore."""
 
     def __init__(
         self,
@@ -1602,6 +1624,51 @@ class OrbitV0Toolkit:
                 sibling_projects,
             )
         return payload
+
+    def list_accessible_projects(
+        self,
+        organization_key: str | None = None,
+    ) -> dict[str, Any]:
+        resolved_org, org_err = self._resolve_organization_key(organization_key)
+        if org_err is not None:
+            return org_err
+        assert resolved_org is not None
+        organization_key = resolved_org
+        try:
+            allowlist_fn = getattr(self._store, "accessible_project_allowlist", None)
+            allowlist = allowlist_fn(organization_key) if callable(allowlist_fn) else None
+            disk_projects = set(self._store.list_projects(organization_key))
+            if allowlist is not None:
+                access_scope = "PROJECT_SCOPED"
+                project_keys = sorted(disk_projects | set(allowlist))
+            else:
+                access_scope = "ALL_IN_ORG"
+                project_keys = sorted(disk_projects)
+        except Exception as exc:
+            return self._map_store_error(exc, organization_key=organization_key)
+
+        rows: list[dict[str, Any]] = []
+        for pk in project_keys:
+            try:
+                meta = self._store.project_snapshot_metadata(organization_key, pk)
+            except Exception as exc:
+                return self._map_store_error(exc, organization_key=organization_key, project_key=pk)
+            rows.append({
+                "project_key": pk,
+                "snapshot_count": meta["snapshot_count"],
+                "latest_review_label": meta["latest_review_label"],
+                "latest_review_cutoff_at": meta["latest_review_cutoff_at"],
+                "unreadable_snapshot_count": meta["unreadable_snapshot_count"],
+            })
+
+        rows_out, rows_meta = truncate_list(rows, DEFAULT_BOUNDED_LIST_CAP)
+        return _ok({
+            "organization_key": organization_key,
+            "access_scope": access_scope,
+            "project_count": len(project_keys),
+            "projects": rows_out,
+            "truncation": build_truncation_summary({"projects": rows_meta}),
+        })
 
     def get_review_summary(
         self,

@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCOPE = {"organization_key": "acme-org", "project_key": "CORE"}
 PRIOR, CURRENT = "2026-W11", "2026-W12"
 READ_TOOLS = {
+    "list_accessible_projects",
     "get_review_summary", "get_finding_evidence", "compare_review_periods",
     "investigate_delivery_question",
 }
@@ -34,7 +35,7 @@ WRITE_TOOLS = {
 
 
 def _assert_annotations(tools):
-    assert len(tools) == 8
+    assert len(tools) == 9
     assert {tool["name"] for tool in tools} == READ_TOOLS | WRITE_TOOLS
     for tool in tools:
         title = tool["title"]
