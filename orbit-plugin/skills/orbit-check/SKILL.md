@@ -39,7 +39,7 @@ Verify a specific finding's deterministic provenance or inspect a targeted Jira 
 
 - **Header:** `` `## <Target> · <Review Label>` `` (or `` `## <Target>` `` when no review label is returned).
 - **1-line takeaway:** `**Bottom line:** <single clear finding or lookup answer>.`
-- **Status tags (zero emojis):** **Resolved**, **Mismatch**, **Note** *(observational `ORBIT-XB-03`)*, **Unverified**, and **Warning** *(real gaps, single-project scoping, truncation)*.
+- **Status tags (zero emojis):** **Resolved** *(verified link for `ADR-004` `RESOLVED`, or a resolved finding)*, **Mismatch**, **Note** *(observational `ORBIT-XB-03`)*, **Unverified**, and **Warning** *(real gaps, single-project scoping, truncation)*.
 - **Adaptive layout:** For multi-item lookups (`investigate_delivery_question`) with `>= 2` items → compact Markdown table (at most 4 columns, returned fields only; keep the project key inside those 4 columns when `> 1` project; omit any all-empty column instead of padding with `"—"`). `1` item → one tight bullet. `0` items → one plain empty-state line. Keep verified clickable links visible.
 - **Single footer separator:** Place the compact **Audit details** block and the italicized freshness/out-of-band line together below one `---` rule (no double rules).
 

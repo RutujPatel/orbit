@@ -32,84 +32,23 @@ EXECUTIVE_STATUS_TAGS: tuple[str, ...] = (
     "**Warning**",
     "**Open**",
 )
+_SCOPE_REVIEW_HEADER = "## <Scope> · <Review Label>"
+_SCOPE_DIFF_HEADER = "## <Scope> · <Prior> → <Current>"
+_ACCESSIBLE_PROJECTS_HEADER = "## Accessible Projects · <Org>"
+_SINGLE_PROJECT_HEADER_PROHIBITION = 'never write `"only project in the portfolio review"`'
 _SHARED_FORMAT_TERMS: tuple[str, ...] = (
     "**Bottom line:**",
     ">= 2",
     "4 columns",
+    "returned fields only",
     "omit",
+    "—",
+    "bullet",
     "---",
+    "no double rules",
     "italic",
     "zero emojis",
 )
-SHORTHAND_FORMAT_TERMS: dict[str, tuple[str, ...]] = {
-    "orbit-brief": (
-        *_SHARED_FORMAT_TERMS,
-        "## <Scope> · <Review Label>",
-        "only project in the portfolio review",
-        "project key",
-        "bullet",
-        "**Past due**",
-        "**Blocked**",
-        "**Stuck**",
-        "**Mismatch**",
-        "**Note**",
-        "**Open**",
-        "**Warning**",
-        "no double rules",
-    ),
-    "orbit-promises": (
-        *_SHARED_FORMAT_TERMS,
-        "## <Scope> · <Review Label>",
-        "only project in the portfolio review",
-        "project key",
-        "bullet",
-        "**Past due**",
-        "**Open**",
-        "**Warning**",
-        "No open commitments.",
-        "no double rules",
-    ),
-    "orbit-diff": (
-        *_SHARED_FORMAT_TERMS,
-        "## <Scope> · <Prior> → <Current>",
-        "only project in the portfolio review",
-        "project key",
-        "bullet",
-        "**Resolved**",
-        "**Unverified**",
-        "separate from resolved",
-        "**Stuck**",
-        "**Past due**",
-        "**Blocked**",
-        "**Mismatch**",
-        "**Note**",
-        "**Warning**",
-        "no double rules",
-    ),
-    "orbit-check": (
-        *_SHARED_FORMAT_TERMS,
-        "## <Target> · <Review Label>",
-        "## <Target>",
-        "project key",
-        "bullet",
-        "**Resolved**",
-        "**Mismatch**",
-        "**Note**",
-        "**Unverified**",
-        "**Warning**",
-        "Audit details",
-        "no double rules",
-    ),
-    "orbit-projects": (
-        *_SHARED_FORMAT_TERMS,
-        "## Accessible Projects · <Org>",
-        "bullet",
-        "**Open**",
-        "**Warning**",
-        "authorized, no reviews synced yet",
-        "no double rules",
-    ),
-}
 
 
 @dataclass(frozen=True)
@@ -117,6 +56,7 @@ class _ShorthandSpec:
     tools: frozenset[str]
     guardrails: tuple[str, ...]
     plain_english_terms: tuple[str, ...]
+    format_terms: tuple[str, ...]
 
 
 _SHARED_SHORTHAND_GUARDRAILS: tuple[str, ...] = (
@@ -149,6 +89,22 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "no decisions recorded",
             "no disposition or approver",
         ),
+        format_terms=(
+            *_SHARED_FORMAT_TERMS,
+            _SCOPE_REVIEW_HEADER,
+            "review.project_key",
+            _SINGLE_PROJECT_HEADER_PROHIBITION,
+            "project key",
+            "returned on each row",
+            "may omit `project_key`",
+            "**Past due**",
+            "**Blocked**",
+            "**Stuck**",
+            "**Mismatch**",
+            "**Note**",
+            "**Open**",
+            "**Warning**",
+        ),
     ),
     "orbit-diff": _ShorthandSpec(
         tools=frozenset({"get_review_summary", "compare_review_periods"}),
@@ -174,6 +130,23 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "zero omitted projects",
             "no truncation",
         ),
+        format_terms=(
+            *_SHARED_FORMAT_TERMS,
+            _SCOPE_DIFF_HEADER,
+            "project_key",
+            _SINGLE_PROJECT_HEADER_PROHIBITION,
+            "project key",
+            "returned on each row",
+            "**Resolved**",
+            "**Unverified**",
+            "separate from resolved",
+            "**Stuck**",
+            "**Past due**",
+            "**Blocked**",
+            "**Mismatch**",
+            "**Note**",
+            "**Warning**",
+        ),
     ),
     "orbit-promises": _ShorthandSpec(
         tools=frozenset({"get_review_summary"}),
@@ -192,6 +165,19 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "0 superseded",
             "No open commitments.",
             "approver",
+        ),
+        format_terms=(
+            *_SHARED_FORMAT_TERMS,
+            _SCOPE_REVIEW_HEADER,
+            "review.project_key",
+            _SINGLE_PROJECT_HEADER_PROHIBITION,
+            "project key",
+            "returned on each row",
+            "may omit `project_key`",
+            "**Past due**",
+            "**Open**",
+            "**Warning**",
+            "No open commitments.",
         ),
     ),
     "orbit-check": _ShorthandSpec(
@@ -226,6 +212,21 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "OBSERVED",
             "no truncation",
         ),
+        format_terms=(
+            *_SHARED_FORMAT_TERMS,
+            "## <Target> · <Review Label>",
+            "## <Target>",
+            "project key",
+            "**Resolved**",
+            "verified link",
+            "**Mismatch**",
+            "**Note**",
+            "**Unverified**",
+            "**Warning**",
+            "Audit details",
+            "out-of-band",
+            "together below one `---` rule",
+        ),
     ),
     "orbit-projects": _ShorthandSpec(
         tools=frozenset({"list_accessible_projects"}),
@@ -246,6 +247,16 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "projects assigned to you",
             "0 unreadable",
             "no truncation",
+        ),
+        format_terms=(
+            *_SHARED_FORMAT_TERMS,
+            _ACCESSIBLE_PROJECTS_HEADER,
+            "**Open**",
+            "distinct from on-track commitments",
+            "**Warning**",
+            'do not put **Warning** on healthy `snapshot_count == 0`',
+            "authorized, no reviews synced yet",
+            "all-empty column",
         ),
     ),
 }
@@ -699,25 +710,28 @@ def test_all_skills_are_emoji_free() -> None:
 def test_orbit_review_executive_one_pager_layout() -> None:
     _, body = _parse_frontmatter(SKILL_PATH.read_text(encoding="utf-8"))
     fmt = _extract_markdown_section(body, "## Executive One-Pager Format")
+    assert "Stage 2" not in fmt
+    assert "only project in the portfolio review" not in body.replace(
+        _SINGLE_PROJECT_HEADER_PROHIBITION, ""
+    )
     for expected in (
-        "## <Scope> · <Review Label>",
+        *_SHARED_FORMAT_TERMS,
+        _SCOPE_REVIEW_HEADER,
         "## All Projects · <Review Label>",
-        "## <Scope> · <Prior> → <Current>",
-        "## Accessible Projects · <Org>",
-        "only project in the portfolio review",
-        "**Bottom line:**",
+        _SCOPE_DIFF_HEADER,
+        _ACCESSIBLE_PROJECTS_HEADER,
+        "review.project_key",
+        "project_key",
+        _SINGLE_PROJECT_HEADER_PROHIBITION,
         "**Confirm to record:**",
         *EXECUTIVE_STATUS_TAGS,
-        ">= 2",
-        "4 columns",
         "multi-project",
         "project key",
+        "returned on each row",
+        "may omit `project_key`",
         "1",
-        "bullet",
-        "---",
-        "no double rules",
-        "italic",
-        "zero emojis",
+        "0",
+        "empty-state",
     ):
         assert expected in fmt, f"orbit-review format section missing {expected!r}"
     write_gate = _extract_markdown_section(body, "## Human-Confirmed Write Gate (`S-005` & `S-026`)")
@@ -727,11 +741,13 @@ def test_orbit_review_executive_one_pager_layout() -> None:
 
 
 def test_shorthand_executive_one_pager_layouts() -> None:
-    assert set(SHORTHAND_FORMAT_TERMS) == set(SHORTHAND_SPECS)
-    for name, expected_terms in SHORTHAND_FORMAT_TERMS.items():
+    for name, spec in SHORTHAND_SPECS.items():
         _, body = _parse_frontmatter((SKILLS_ROOT / name / "SKILL.md").read_text(encoding="utf-8"))
         fmt = _extract_markdown_section(body, "## Executive One-Pager Format")
-        for term in expected_terms:
+        assert "only project in the portfolio review" not in body.replace(
+            _SINGLE_PROJECT_HEADER_PROHIBITION, ""
+        )
+        for term in spec.format_terms:
             assert term in fmt, f"{name}/SKILL.md format section missing {term!r}"
 
 

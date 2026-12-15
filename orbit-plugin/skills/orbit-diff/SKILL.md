@@ -40,10 +40,10 @@ Compare two ORBIT review periods read-only using `compare_review_periods` (with 
 
 ## Executive One-Pager Format
 
-- **Header:** `` `## <Scope> · <Prior> → <Current>` `` — use the single project key when `projects_included` has 1 project (never write `"only project in the portfolio review"`), or `` `## All Projects · <Prior> → <Current>` `` for multiple projects.
+- **Header:** `` `## <Scope> · <Prior> → <Current>` `` — use the single project key when portfolio mode (`project_key="ALL"`) returns 1 item in `projects_included` or in single-project mode via `project_key` (never write `"only project in the portfolio review"`), or `` `## All Projects · <Prior> → <Current>` `` when `projects_included` has multiple projects.
 - **1-line takeaway:** `**Bottom line:** <single highest-signal change or steady-state summary>.`
 - **Status tags (zero emojis):** **Resolved**, **Unverified** *(kept separate from resolved—never fixed)*, **Stuck**, **Past due**, **Blocked**, **Mismatch**, **Note** *(observational `ORBIT-XB-03`)*, and **Warning** *(real gaps, omitted projects, single-project scoping, truncation)*.
-- **Adaptive layout:** `>= 2` items → compact Markdown table (at most 4 columns, returned fields only; keep the project key inside those 4 columns when `> 1` project; omit any all-empty column instead of padding with `"—"`). `1` item → one tight bullet. `0` items → one plain empty-state line.
+- **Adaptive layout:** `>= 2` items → compact Markdown table (at most 4 columns, returned fields only; keep the project key inside those 4 columns when `> 1` project and returned on each row; omit any all-empty column instead of padding with `"—"`). `1` item → one tight bullet. `0` items → one plain empty-state line.
 - **Footer:** End with one `---` rule and a compact italicized freshness/exception line (no double rules).
 
 ## Guardrails

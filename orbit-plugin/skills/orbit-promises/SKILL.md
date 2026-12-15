@@ -34,10 +34,10 @@ List open, overdue, and carried-forward commitments read-only via `get_review_su
 
 ## Executive One-Pager Format
 
-- **Header:** `` `## <Scope> · <Review Label>` `` — use the single project key when `projects_included` has 1 project (e.g., `` `## CORE · 2026-W12` ``; never write `"only project in the portfolio review"`), or `` `## All Projects · <Review Label>` `` for multiple projects.
+- **Header:** `` `## <Scope> · <Review Label>` `` — use the single project key when portfolio mode (`project_key="ALL"`) returns 1 item in `projects_included` or in single-project mode via `review.project_key` (e.g., `` `## CORE · 2026-W12` ``; never write `"only project in the portfolio review"`), or `` `## All Projects · <Review Label>` `` when `projects_included` has multiple projects.
 - **1-line takeaway:** `**Bottom line:** <single highest-signal commitment status or healthy confirmation>.`
 - **Status tags (zero emojis):** **Past due**, **Open** *(on-track commitments)*, and **Warning** *(real gaps, single-project scoping, truncation)*.
-- **Adaptive layout:** `>= 2` items → compact Markdown table (at most 4 columns, e.g., Commitment, Status, Owner, Due; keep the project key inside those 4 columns when `> 1` project; omit any all-empty column instead of padding with `"—"`). `1` item → one tight bullet. `0` open → `"No open commitments."` (keeping any non-zero changes or exceptions).
+- **Adaptive layout:** `>= 2` items → compact Markdown table (at most 4 columns, returned fields only, e.g., Commitment, Status, Owner, Due; keep the project key inside those 4 columns when `> 1` project and returned on each row—prepared commitments may omit `project_key`, so never guess it; omit any all-empty column instead of padding with `"—"`). `1` item → one tight bullet. `0` open → `"No open commitments."` (keeping any non-zero changes or exceptions).
 - **Footer:** End with one `---` rule and a compact italicized freshness/exception line (no double rules).
 
 ## Guardrails
