@@ -40,6 +40,8 @@ codex plugin add orbit@orbit
 codex mcp add orbit --url https://35-209-139-82.sslip.io/mcp --bearer-token-env-var ORBIT_REVIEWER_TOKEN
 ```
 
+*(Updating in-place on `0.1.0`? Codex caches plugins by version—run `codex plugin remove orbit@orbit && codex plugin add orbit@orbit` after refreshing the marketplace.)*
+
 Add `default_tools_approval_mode = "writes"` to the `[mcp_servers.orbit]` block in `~/.codex/config.toml` so read tools run without prompts while all 4 write tools still pause for approval:
 
 ```toml
@@ -63,6 +65,19 @@ curl --fail-with-body --silent --show-error \
 
 - **Self-hosted pilot:** Replace `https://35-209-139-82.sslip.io/mcp` with `https://<your-orbit-host>/mcp` in `mcp.json`/`.mcp.json` (or `codex mcp add orbit --url "$ORBIT_PILOT_URL/mcp" --bearer-token-env-var ORBIT_REVIEWER_TOKEN`).
 - **Local `stdio` mode (zero HTTP server):** Run `PYTHONPATH=src python3 -m shadow_orbit.v0_mcp_server --store-dir /tmp/orbit-demo-store` in any MCP client that supports `stdio` transports.
+
+---
+
+## Quick Shorthand Commands
+
+Run common read-only workflows with one command (freeform prompts and all `S-005` write actions stay handled by `orbit-review`):
+
+| Claude Code / Copilot CLI | Codex | Optional Arguments | Purpose |
+| :--- | :--- | :--- | :--- |
+| `/orbit-brief` (or `/orbit:orbit-brief`) | `$orbit-brief` | `[project] [review]` | Summarize the latest (or specified) prepared review via `get_review_summary`. |
+| `/orbit-diff` (or `/orbit:orbit-diff`) | `$orbit-diff` | `[prior] [current] [project]` | Compare review periods via `compare_review_periods` (auto-discovers `prior_review_label` via `get_review_summary` when omitted). |
+| `/orbit-promises` (or `/orbit:orbit-promises`) | `$orbit-promises` | `[project] [review]` | List open, overdue, and carried-forward commitments via `get_review_summary`. |
+| `/orbit-check` (or `/orbit:orbit-check`) | `$orbit-check` | `<finding_id \| issue \| PR> [project] [review]` | Verify finding provenance (`get_finding_evidence`) or run a bounded lookup (`investigate_delivery_question`). |
 
 ---
 

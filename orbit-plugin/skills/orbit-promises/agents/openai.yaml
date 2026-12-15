@@ -1,0 +1,5 @@
+interface:
+  display_name: "ORBIT Promises"
+  short_description: "List open and overdue commitments"
+policy:
+  allow_implicit_invocation: false

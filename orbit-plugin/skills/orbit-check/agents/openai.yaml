@@ -1,0 +1,5 @@
+interface:
+  display_name: "ORBIT Check"
+  short_description: "Verify finding provenance or look up an item"
+policy:
+  allow_implicit_invocation: false

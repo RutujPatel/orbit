@@ -10,6 +10,10 @@ Single-context layout using `docs/GLOSSARY.md` and `docs/adr/`. See `docs/agents
 - Provenance dereference statuses: treat `docs/adr/ADR-004_PROVENANCE_DEREFERENCING.md` (mirrored by `ProvenanceResolutionStatus` in `src/shadow_orbit/provenance_dereference.py`) as authoritative over older `README.md`/`docs/README.md` summaries.
 - V0 MCP surface & demo facts: treat `TOOL_SCHEMAS` in `src/shadow_orbit/v0_tools.py` and `scripts/seed_demo_store.py` as authoritative.
 
+### Feature workflow
+
+Every new feature in this repo follows the Matt Pocock skills pipeline: `/grill-me` -> `/to-spec` -> `/to-tickets` -> `/implement` -> `/code-review` -> `/retro`. Trivial typo or docs-only edits may skip the full pipeline.
+
 ### Local checks & CLI
 
 - Run `ruff check` and `pytest` before merging (`pytest` adds `src/` via `pyproject.toml`; prefix standalone `python3` commands with `PYTHONPATH=src`).

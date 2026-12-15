@@ -14,10 +14,77 @@ from shadow_orbit.v0_tools import TOOL_SCHEMAS
 
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_ROOT = ROOT / "orbit-plugin"
-SKILL_PATH = PLUGIN_ROOT / "skills" / "orbit-review" / "SKILL.md"
+SKILLS_ROOT = PLUGIN_ROOT / "skills"
+SKILL_PATH = SKILLS_ROOT / "orbit-review" / "SKILL.md"
 STARTER_PACK_PATH = PLUGIN_ROOT / "STARTER_PACK.md"
 EXPECTED_ENDPOINT = "https://35-209-139-82.sslip.io/mcp"
 EXPECTED_BRIEF_URL = "https://35-209-139-82.sslip.io/brief/CORE/2026-W12"
+
+SHORTHAND_SPECS: dict[str, dict[str, Any]] = {
+    "orbit-brief": {
+        "tools": {"get_review_summary"},
+        "guardrails": (
+            "get_review_summary",
+            "source_coverage",
+            "scope_warning",
+            "truncation.any_truncated",
+            "untrusted",
+            "S-005",
+        ),
+    },
+    "orbit-diff": {
+        "tools": {"get_review_summary", "compare_review_periods"},
+        "guardrails": (
+            "get_review_summary",
+            "compare_review_periods",
+            "prior_review_label",
+            "comparison_available",
+            "resolved_findings",
+            "unable_to_reassess_findings",
+            "omitted_projects",
+            "scope_warning",
+            "source_coverage",
+            "truncation.any_truncated",
+            "untrusted",
+            "S-005",
+        ),
+    },
+    "orbit-promises": {
+        "tools": {"get_review_summary"},
+        "guardrails": (
+            "get_review_summary",
+            "commitment_counts",
+            "overdue",
+            "recorded_since_preparation",
+            "source_coverage",
+            "scope_warning",
+            "truncation.any_truncated",
+            "untrusted",
+            "S-005",
+        ),
+    },
+    "orbit-check": {
+        "tools": {
+            "get_review_summary",
+            "get_finding_evidence",
+            "investigate_delivery_question",
+        },
+        "guardrails": (
+            "get_review_summary",
+            "get_finding_evidence",
+            "investigate_delivery_question",
+            "ADR-004",
+            "source_url",
+            "include_provenance=false",
+            "include_structural_links=false",
+            "source_coverage",
+            "scope_warning",
+            "truncation.any_truncated",
+            "untrusted",
+            "S-005",
+        ),
+    },
+}
 
 PLUGIN_MANIFESTS = (
     PLUGIN_ROOT / "plugin.json",
@@ -102,13 +169,13 @@ def _parse_frontmatter(markdown: str) -> tuple[dict[str, str], str]:
     return fields, body
 
 
-def _parse_available_tools_section(body: str) -> set[str]:
+def _parse_tool_table_section(body: str, heading: str) -> set[str]:
     section_match = re.search(
-        r"^## Available Tools\s*\n(.*?)(?=^## |\Z)",
+        rf"^{re.escape(heading)}\s*\n(.*?)(?=^## |\Z)",
         body,
         flags=re.MULTILINE | re.DOTALL,
     )
-    assert section_match is not None, "SKILL.md must define a '## Available Tools' section"
+    assert section_match is not None, f"SKILL.md must define a {heading!r} section"
     section = section_match.group(1)
     tools: set[str] = set()
     for line in section.splitlines():
@@ -116,6 +183,59 @@ def _parse_available_tools_section(body: str) -> set[str]:
         if row_match:
             tools.add(row_match.group(1))
     return tools
+
+
+def _parse_available_tools_section(body: str) -> set[str]:
+    return _parse_tool_table_section(body, "## Available Tools")
+
+
+def _parse_openai_yaml(text: str) -> dict[str, dict[str, str]]:
+    """Parse minimal two-level agents/openai.yaml mappings using stdlib only."""
+    sections: dict[str, dict[str, str]] = {}
+    current_section: str | None = None
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw_line.startswith((" ", "\t")) and stripped.endswith(":"):
+            current_section = stripped[:-1].strip()
+            sections.setdefault(current_section, {})
+        elif current_section is not None and ":" in stripped:
+            key, val = stripped.split(":", 1)
+            val = val.strip()
+            if (val.startswith('"') and val.endswith('"')) or (
+                val.startswith("'") and val.endswith("'")
+            ):
+                val = val[1:-1]
+            sections[current_section][key.strip()] = val
+    return sections
+
+
+def _skill_dirs() -> list[Path]:
+    assert SKILLS_ROOT.is_dir(), "Missing orbit-plugin/skills/"
+    dirs = sorted(p for p in SKILLS_ROOT.iterdir() if p.is_dir())
+    assert dirs, "Expected at least one skill directory under orbit-plugin/skills/"
+    return dirs
+
+
+def _partition_tool_schemas() -> tuple[set[str], set[str], set[str]]:
+    all_tools = {schema["name"] for schema in TOOL_SCHEMAS}
+    read_only = {
+        schema["name"]
+        for schema in TOOL_SCHEMAS
+        if schema.get("annotations", {}).get("readOnlyHint") is True
+    }
+    write_tools = {
+        schema["name"]
+        for schema in TOOL_SCHEMAS
+        if schema.get("annotations", {}).get("readOnlyHint") is False
+    }
+    assert len(all_tools) == 8
+    assert len(read_only) == 4
+    assert len(write_tools) == 4
+    assert read_only | write_tools == all_tools
+    assert read_only.isdisjoint(write_tools)
+    return all_tools, read_only, write_tools
 
 
 def _assert_relative_paths_exist(
@@ -183,6 +303,8 @@ def test_plugin_metadata_and_version_alignment() -> None:
 def test_agent_plugins_and_claude_mcp_manifests() -> None:
     plugin_json = _load_json(PLUGIN_ROOT / "plugin.json")
     assert plugin_json.get("$schema") == "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+    assert plugin_json.get("version") == "0.1.0"
+    assert "skills" not in plugin_json
 
     marketplace_json = _load_json(PLUGIN_ROOT / "marketplace.json")
     assert (
@@ -223,12 +345,14 @@ def test_skill_frontmatter_limit_and_exact_tool_parity() -> None:
     frontmatter, body = _parse_frontmatter(content)
 
     assert frontmatter.get("name") == "orbit-review"
+    assert frontmatter.get("disable-model-invocation", "").lower() != "true", (
+        "orbit-review must remain model-invoked for freeform prompts"
+    )
     description = frontmatter.get("description", "")
     assert 0 < len(description) <= 1024
 
     documented_tools = _parse_available_tools_section(body)
-    expected_tools = {schema["name"] for schema in TOOL_SCHEMAS}
-    assert len(expected_tools) == 8
+    expected_tools, _, _ = _partition_tool_schemas()
     assert documented_tools == expected_tools
 
     for required_term in (
@@ -242,6 +366,79 @@ def test_skill_frontmatter_limit_and_exact_tool_parity() -> None:
         "S-005",
     ):
         assert required_term in body, f"SKILL.md missing required guardrail term {required_term!r}"
+
+
+def test_all_skill_directories_pass_frontmatter_and_tool_allowlist() -> None:
+    all_tools, _, _ = _partition_tool_schemas()
+    skill_dirs = _skill_dirs()
+    assert set(SHORTHAND_SPECS) == {
+        "orbit-brief",
+        "orbit-diff",
+        "orbit-promises",
+        "orbit-check",
+    }
+    assert {d.name for d in skill_dirs} == {"orbit-review", *SHORTHAND_SPECS}
+
+    for skill_dir in skill_dirs:
+        skill_file = skill_dir / "SKILL.md"
+        assert skill_file.is_file(), f"Missing SKILL.md in {skill_dir.relative_to(ROOT)}"
+        frontmatter, body = _parse_frontmatter(skill_file.read_text(encoding="utf-8"))
+        assert frontmatter.get("name") == skill_dir.name
+        description = frontmatter.get("description", "")
+        assert 0 < len(description) <= 1024
+
+        heading = "## Available Tools" if skill_dir.name == "orbit-review" else "## Tools Used"
+        declared_tools = _parse_tool_table_section(body, heading)
+        assert declared_tools, f"{skill_file.relative_to(ROOT)} must declare at least one tool"
+        assert declared_tools <= all_tools, (
+            f"{skill_file.relative_to(ROOT)} references unknown tool(s): "
+            f"{sorted(declared_tools - all_tools)}"
+        )
+
+
+def test_shorthand_skills_are_user_only_read_only_and_guarded() -> None:
+    _, read_only_tools, write_tools = _partition_tool_schemas()
+    for name, spec in SHORTHAND_SPECS.items():
+        skill_dir = SKILLS_ROOT / name
+        skill_file = skill_dir / "SKILL.md"
+        assert skill_file.is_file(), f"Missing {skill_file.relative_to(ROOT)}"
+        frontmatter, body = _parse_frontmatter(skill_file.read_text(encoding="utf-8"))
+
+        assert frontmatter.get("name") == name
+        description = frontmatter.get("description", "")
+        assert 0 < len(description) <= 1024
+        assert frontmatter.get("disable-model-invocation", "").lower() == "true", (
+            f"{name} must set disable-model-invocation: true"
+        )
+
+        openai_yaml = skill_dir / "agents" / "openai.yaml"
+        assert openai_yaml.is_file(), f"Missing {openai_yaml.relative_to(ROOT)}"
+        metadata = _parse_openai_yaml(openai_yaml.read_text(encoding="utf-8"))
+        assert metadata.get("policy", {}).get("allow_implicit_invocation", "").lower() == "false", (
+            f"{openai_yaml.relative_to(ROOT)} must set policy.allow_implicit_invocation: false"
+        )
+        interface = metadata.get("interface", {})
+        assert interface.get("display_name"), (
+            f"{openai_yaml.relative_to(ROOT)} missing interface.display_name"
+        )
+        assert interface.get("short_description"), (
+            f"{openai_yaml.relative_to(ROOT)} missing interface.short_description"
+        )
+
+        tools_used = _parse_tool_table_section(body, "## Tools Used")
+        assert tools_used, f"{name} must list at least one tool in '## Tools Used'"
+        assert tools_used <= read_only_tools, (
+            f"{name} must contain ONLY readOnlyHint==True tools, got {sorted(tools_used)}"
+        )
+        assert tools_used.isdisjoint(write_tools), (
+            f"{name} must not include write tools: {sorted(tools_used & write_tools)}"
+        )
+        assert tools_used == spec["tools"], (
+            f"{name} tool list mismatch: expected {sorted(spec['tools'])}, got {sorted(tools_used)}"
+        )
+
+        for term in spec["guardrails"]:
+            assert term in body, f"{name}/SKILL.md missing required guardrail term {term!r}"
 
 
 def test_starter_pack_covers_labs_codex_auth_and_curl_fallback() -> None:
@@ -266,8 +463,29 @@ def test_starter_pack_covers_labs_codex_auth_and_curl_fallback() -> None:
         assert expected in content, f"STARTER_PACK.md missing expected section/token {expected!r}"
 
 
+def test_starter_pack_documents_shorthand_commands_and_codex_cache_refresh() -> None:
+    assert STARTER_PACK_PATH.is_file(), "Missing orbit-plugin/STARTER_PACK.md"
+    content = STARTER_PACK_PATH.read_text(encoding="utf-8")
+    for name in ("orbit-brief", "orbit-diff", "orbit-promises", "orbit-check"):
+        assert f"/{name}" in content, f"STARTER_PACK.md missing Claude/Copilot shorthand '/{name}'"
+        assert f"/orbit:{name}" in content, (
+            f"STARTER_PACK.md missing qualified shorthand '/orbit:{name}'"
+        )
+        assert f"${name}" in content, f"STARTER_PACK.md missing Codex shorthand '${name}'"
+    assert "codex plugin remove orbit@orbit" in content, (
+        "STARTER_PACK.md missing Codex 0.1.0 cache-refresh note"
+    )
+    assert "0.1.0" in content
+
+
 def test_zero_hardcoded_secrets_across_plugin_and_starter_pack() -> None:
-    targets = [*ALL_MANIFESTS, SKILL_PATH, STARTER_PACK_PATH]
+    skill_markdowns = sorted(SKILLS_ROOT.glob("*/SKILL.md"))
+    openai_yamls = sorted(SKILLS_ROOT.glob("*/agents/openai.yaml"))
+    assert skill_markdowns, "Expected skill SKILL.md files under orbit-plugin/skills/"
+    assert len(openai_yamls) == len(SHORTHAND_SPECS), (
+        "Expected one agents/openai.yaml per shorthand skill"
+    )
+    targets = [*ALL_MANIFESTS, *skill_markdowns, *openai_yamls, STARTER_PACK_PATH]
     for path in targets:
         assert path.is_file(), f"Missing deliverable for secret scan: {path.relative_to(ROOT)}"
         text = path.read_text(encoding="utf-8")
