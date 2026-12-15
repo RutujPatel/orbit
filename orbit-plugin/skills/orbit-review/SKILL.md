@@ -43,7 +43,7 @@ ORBIT provides deterministic, frozen-cutoff delivery truth across Jira and GitHu
    - Check `truncation.any_truncated` before claiming a list is exhaustive.
 
 3. **Verify provenance with `get_finding_evidence` & `investigate_delivery_question`:**
-   - Before asserting why a Track A or Track B finding (such as `ORBIT-XB-02`) fired, call `get_finding_evidence` and cite the verified `source_url` links alongside canonical provenance locators and dereference status (`RESOLVED`, `UNRESOLVED_*`).
+   - Before asserting why a Track A or Track B finding (such as `ORBIT-XB-02`) fired, call `get_finding_evidence` and cite the verified `source_url` links alongside canonical provenance locators and ADR-004 dereference status (`RESOLVED`, `NOT_FOUND`, `ACCESS_DENIED`, `UNAVAILABLE`, `MALFORMED_LOCATOR`, `UNSUPPORTED_LOCATOR`, `STALE`, `AMBIGUOUS`, `INVALID`).
    - Use `investigate_delivery_question` with explicit filters (`entity_ids`, `status_categories`, `linkage_filter`, `had_reopen_cycle`, `pr_state`, `has_approved_review`, `has_changes_requested`, `limit`/`offset`) rather than unbounded dumps. Keep `include_provenance=false` and `include_structural_links=false` unless deeper links are needed.
 
 ## Human-Confirmed Write Gate (`S-005` & `S-026`)

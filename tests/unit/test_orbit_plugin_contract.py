@@ -45,7 +45,7 @@ SECRET_PATTERNS = (
     re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}\b"),
 )
-BEARER_PATTERN = re.compile(r"Bearer\s+([^\s\"'`]+)")
+BEARER_PATTERN = re.compile(r"Bearer\s+([^\s\"'`]+)", flags=re.IGNORECASE)
 
 
 def _expected_version() -> str:
@@ -118,6 +118,20 @@ def _parse_available_tools_section(body: str) -> set[str]:
     return tools
 
 
+def _assert_relative_paths_exist(
+    manifest_path: Path,
+    base_dir: Path,
+    field: str,
+    rel_paths: list[str],
+) -> None:
+    for rel in rel_paths:
+        resolved = (base_dir / rel).resolve()
+        assert resolved.is_relative_to(ROOT), f"Path escapes repo root: {rel!r}"
+        assert resolved.exists(), (
+            f"{manifest_path.relative_to(ROOT)} references missing {field} path {rel!r}"
+        )
+
+
 @pytest.mark.parametrize("manifest_path", ALL_MANIFESTS, ids=lambda p: str(p.relative_to(ROOT)))
 def test_manifest_is_valid_json_and_resolves_relative_paths(manifest_path: Path) -> None:
     data = _load_json(manifest_path)
@@ -127,12 +141,7 @@ def test_manifest_is_valid_json_and_resolves_relative_paths(manifest_path: Path)
         if field in data and not isinstance(data[field], dict):
             paths = _extract_relative_paths(data[field])
             assert paths, f"{manifest_path.relative_to(ROOT)} field {field!r} must contain path(s)"
-            for rel in paths:
-                resolved = (base_dir / rel).resolve()
-                assert resolved.is_relative_to(ROOT), f"Path escapes repo root: {rel!r}"
-                assert resolved.exists(), (
-                    f"{manifest_path.relative_to(ROOT)} references missing {field} path {rel!r}"
-                )
+            _assert_relative_paths_exist(manifest_path, base_dir, field, paths)
 
     plugins = data.get("plugins")
     if plugins is not None:
@@ -145,12 +154,7 @@ def test_manifest_is_valid_json_and_resolves_relative_paths(manifest_path: Path)
             assert source_paths, (
                 f"{manifest_path.relative_to(ROOT)} plugin {entry.get('name')!r} missing local source path"
             )
-            for rel in source_paths:
-                resolved = (base_dir / rel).resolve()
-                assert resolved.is_relative_to(ROOT), f"Source escapes repo root: {rel!r}"
-                assert resolved.exists(), (
-                    f"{manifest_path.relative_to(ROOT)} references missing source {rel!r}"
-                )
+            _assert_relative_paths_exist(manifest_path, base_dir, "source", source_paths)
 
 
 def test_plugin_metadata_and_version_alignment() -> None:
@@ -170,10 +174,10 @@ def test_plugin_metadata_and_version_alignment() -> None:
         *ROOT_MARKETPLACE_MANIFESTS,
     ):
         marketplace = _load_json(path)
+        assert marketplace.get("name") == "orbit"
         entries = [row for row in marketplace.get("plugins", []) if row.get("name") == "orbit"]
         assert len(entries) == 1, f"Expected single 'orbit' entry in {path.relative_to(ROOT)}"
-        if "version" in entries[0]:
-            assert entries[0]["version"] == expected_version
+        assert entries[0].get("version") == expected_version
 
 
 def test_agent_plugins_and_claude_mcp_manifests() -> None:

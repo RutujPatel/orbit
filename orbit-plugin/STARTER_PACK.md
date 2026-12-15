@@ -81,7 +81,7 @@ Summarize the 2026-W11 CORE review for acme-org, including source coverage, Trac
 
 **What to verify:**
 - The assistant starts with `get_review_summary`, reports `OBSERVED` Jira & GitHub coverage frozen at `2026-03-15T23:00:00Z`, surfaces decision `dec_59209806950fb4f2`, and lists open commitment `cmt_f94a05ebf1c36707`.
-- Notice the Track B `ORBIT-XB-02` finding (`finding_orbit_xb_02_b9ae5673895e55a9`): `CORE-1` is `In Progress` in Jira even though PR #1 already merged.
+- Confirm the `2026-W11` Track A findings (`OVERDUE_HIGH_PRIORITY` and `STALLED_WORK` on `CORE-1`; `STALLED_WORK` on `CORE-2`) alongside the Track B `ORBIT-XB-02` finding (`finding_orbit_xb_02_b9ae5673895e55a9`), where `CORE-1` is `In Progress` in Jira even though PR #1 already merged.
 
 **Prompt 2 (Provenance drilldown via `get_finding_evidence`):**
 ```text
@@ -126,7 +126,7 @@ export ORBIT_AUTH_TOKEN="$ORBIT_REVIEWER_TOKEN"
 PYTHONPATH=src python3 -m shadow_orbit.v0_http_server --host 127.0.0.1 --port 8080
 ```
 
-Point your local MCP client at `http://127.0.0.1:8080/mcp` (for Codex: `codex mcp add orbit-local --url http://127.0.0.1:8080/mcp --bearer-token-env-var ORBIT_REVIEWER_TOKEN`), or use `python3 -m shadow_orbit.v0_mcp_server --store-dir /tmp/orbit-demo-store` over `stdio` *(note: `approved_by` is populated by authenticated HTTP sessions and omitted in unauthenticated `stdio`)*.
+Point your local MCP client at `http://127.0.0.1:8080/mcp` (for Codex: `codex mcp add orbit-local --url http://127.0.0.1:8080/mcp --bearer-token-env-var ORBIT_REVIEWER_TOKEN`), or use `PYTHONPATH=src python3 -m shadow_orbit.v0_mcp_server --store-dir /tmp/orbit-demo-store` over `stdio` *(note: `approved_by` is populated by authenticated HTTP sessions and omitted in unauthenticated `stdio`)*.
 
 **Step 2 — Prompt 4 (Propose -> Confirm -> Persist):**
 ```text
