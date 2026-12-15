@@ -32,9 +32,11 @@ claude plugin install orbit@orbit
 
 ### Option C: OpenAI Codex
 
-The Codex plugin (`orbit-plugin/.codex-plugin/plugin.json`) bundles the `orbit-review` skill, while Codex registers Bearer-authenticated HTTP servers natively via `bearer_token_env_var` in `~/.codex/config.toml`:
+Install the plugin to load the `orbit-review` skill (`orbit-plugin/.codex-plugin/plugin.json`), then register the Bearer-authenticated HTTP server natively via `bearer_token_env_var` in `~/.codex/config.toml`:
 
 ```bash
+codex plugin marketplace add RutujPatel/orbit
+codex plugin add orbit@orbit
 codex mcp add orbit --url https://35-209-139-82.sslip.io/mcp --bearer-token-env-var ORBIT_REVIEWER_TOKEN
 ```
 
