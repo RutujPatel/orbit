@@ -22,3 +22,4 @@ Every new feature in this repo follows the Matt Pocock skills pipeline: `/grill-
 ## Guardrails
 
 Never modify frozen Track A files (`src/shadow_orbit/evaluation.py`, `src/shadow_orbit/temporal.py`, `src/shadow_orbit/normalization.py`, `src/shadow_orbit/types.py`), `fixtures/`, tag `benchmark-v4-frozen`, or the isolated benchmark worktrees.
+In `LocalOrbitStore` readers/writers, run `_project_dir()` (auth) before filesystem probes, reject symlinks on every ancestor path component, and open files with `O_NOFOLLOW | O_NONBLOCK`.
