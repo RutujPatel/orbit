@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/marketplace.schema.json",
+  "name": "orbit",
+  "description": "Official ORBIT V0 multi-host agent plugin bundle for deterministic Jira + GitHub engineering reviews.",
+  "plugins": [
+    {
+      "name": "orbit",
+      "description": "Deterministic Jira + GitHub engineering review, cross-system provenance verification, and human-confirmed decision and commitment continuity via ORBIT V0 MCP.",
+      "version": "0.1.0",
+      "source": "./"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "orbit": {
+      "type": "streamable-http",
+      "url": "https://35-209-139-82.sslip.io/mcp",
+      "headers": {
+        "Authorization": "Bearer ${ORBIT_REVIEWER_TOKEN}"
+      }
+    }
+  }
+}
