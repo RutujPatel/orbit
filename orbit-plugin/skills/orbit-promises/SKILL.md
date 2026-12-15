@@ -19,10 +19,18 @@ List open, overdue, and carried-forward commitments read-only via `get_review_su
 1. Call `get_review_summary`:
    - Default `project_key="ALL"` and omit `review_label` so ORBIT returns the latest verified cutoff.
    - If the user supplied a `project_key` or `review_label`, pass those values directly.
-2. Present the commitment picture:
-   - Report `review.label` and `commitment_counts` (`total_count`, `open_count`, `overdue_open_count`, `completed_count`, `cancelled_count`, `superseded_count`).
-   - List open, overdue (`overdue: true`), and carried-forward `commitments` with owner, summary, status, `due_at`, and `approved_by` when present, plus `recorded_since_preparation.commitments`.
-   - Report `source_coverage` boundaries when coverage is not complete, include `scope_warning` when scoped to a single project, and check `truncation.any_truncated` before claiming the list is exhaustive.
+2. Inspect the commitment picture and translate or omit healthy/zero fields:
+   - Inspect `review.label` and `commitment_counts` (`total_count`, `open_count`, `overdue_open_count`, `completed_count`, `cancelled_count`, `superseded_count`).
+   - Inspect open, overdue (`overdue: true`), and carried-forward `commitments` (owner, summary, status, `due_at`, and `approved_by` when present), plus `recorded_since_preparation.commitments`.
+   - Inspect `source_coverage` boundaries (translate gaps when coverage is not complete), paraphrase `scope_warning` if scoped to a single project, and check `truncation.any_truncated` before claiming the list is exhaustive (mention truncation only when true).
+
+## Plain-English Output
+
+- **Say plain English, not field names:** Say "recorded since the cutoff" (not `recorded_since_preparation`), readable UTC due dates (not raw ISO-8601), and plain ownership/status phrasing without machine IDs (`cmt_...`) or `S-005` (**technical IDs and codes remain available on request**).
+- **Omit zero counters and empty metadata:** Do not recite `0 overdue`, `0 completed`, `0 cancelled`, `0 superseded`, "no truncation", or empty approver lines unless asked; mention counts only when non-zero.
+- **Plain empty state:** If nothing is open, write one plain line: *"No open commitments."*, then still include any non-zero changes since the cutoff or real coverage, scoping, or truncation exceptions.
+- **One freshness line when complete:** Summarize complete Jira/GitHub freshness in one plain UTC line (noting Slack, email, meetings, and CI/CD are excluded)—not `OBSERVED` or `source_coverage`.
+- **Exceptions only:** Surface overdue items, partial/missing coverage, single-project scoping, and truncated lists clearly in plain English.
 
 ## Guardrails
 
