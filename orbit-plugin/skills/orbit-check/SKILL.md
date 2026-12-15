@@ -22,7 +22,7 @@ Verify a specific finding's deterministic provenance or inspect a targeted Jira 
 2. **Finding ID target (`get_finding_evidence`):**
    - If `project_key` or `review_label` is missing, call `get_review_summary` first (defaulting `project_key="ALL"` and latest verified cutoff) and check both `finding_summaries` and `suppressed_track_b_summaries` to locate the finding's `project_key` and `review.label`.
    - Call `get_finding_evidence(project_key=..., review_label=..., finding_id=...)`.
-   - Cite verified `source_url` links alongside canonical provenance locators and ADR-004 dereference status (`RESOLVED`, `NOT_FOUND`, `ACCESS_DENIED`, `UNAVAILABLE`, `MALFORMED_LOCATOR`, `UNSUPPORTED_LOCATOR`, `STALE`, `AMBIGUOUS`, `INVALID`).
+   - Inspect `source_url` links, canonical provenance locators, and ADR-004 dereference status (`RESOLVED`, `NOT_FOUND`, `ACCESS_DENIED`, `UNAVAILABLE`, `MALFORMED_LOCATOR`, `UNSUPPORTED_LOCATOR`, `STALE`, `AMBIGUOUS`, `INVALID`); lead with plain English + verified links and place raw locators and status codes inside the compact **Audit details** block (never inline in the opening summary). Note that `STALE` means updated after the review cutoff (not "outdated").
 3. **Issue key, PR, or targeted question (`investigate_delivery_question`):**
    - If `review_label` is missing, call `get_review_summary` first to resolve `review.label` (default `project_key="ALL"` unless specified).
    - Call `investigate_delivery_question` with explicit filters (`entity_ids`, `text_query`, `linkage_filter`, `had_reopen_cycle`, `pr_state`, `has_approved_review`, `has_changes_requested`, `limit`/`offset`). Keep `include_provenance=false` and `include_structural_links=false` by default unless deeper links are requested.
@@ -30,9 +30,9 @@ Verify a specific finding's deterministic provenance or inspect a targeted Jira 
 
 ## Plain-English Output
 
-- **Lead in plain English, then Audit details:** Open with the clear finding/lookup summary, concrete facts (days stuck, owners, readable UTC dates—not raw ISO-8601), and verified clickable links; follow with a compact **Audit details** block containing the finding ID, rule code, source record locator, and link verification status (**extra technical IDs and codes remain available on request**).
+- **Lead in plain English, then Audit details:** Open with a clear plain-English summary, concrete facts returned by the tool (`elapsed_complete_days` / days stuck come from `get_finding_evidence`; default `investigate_delivery_question` with `include_provenance=false` omits `material_values`—never invent missing fields), readable UTC dates (not raw ISO-8601), and verified clickable links; follow with a compact **Audit details** block containing the finding ID, rule code, source record locator, and link verification status (**extra technical IDs and codes remain available on request**).
 - **Say plain English for confidence and observations:** Say "not enough evidence to confirm" (not `INSUFFICIENT_EVIDENCE`), "confirmed directly" (not `PROVEN`), and keep `ORBIT-XB-03` observational ("code activity continued after the ticket was closed"—never an error).
-- **One freshness line when complete:** Summarize complete Jira/GitHub freshness in one plain UTC line when coverage was checked—not `OBSERVED`, `source_coverage`, or "all limitation counts were zero."
+- **One freshness line when complete:** When coverage was checked, write one plain UTC line noting Jira and GitHub only (does not cover Slack, email, meetings, or CI/CD)—not `OBSERVED`, `source_coverage`, or "all limitation counts were zero."
 - **Omit zero/healthy boilerplate:** Do not recite "no truncation", zero counts, or empty metadata unless asked; surface real gaps, single-project scoping, and truncated lists in plain English.
 
 ## Guardrails

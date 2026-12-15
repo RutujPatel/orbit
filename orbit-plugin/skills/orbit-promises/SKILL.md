@@ -28,7 +28,7 @@ List open, overdue, and carried-forward commitments read-only via `get_review_su
 
 - **Say plain English, not field names:** Say "recorded since the cutoff" (not `recorded_since_preparation`), readable UTC due dates (not raw ISO-8601), and plain ownership/status phrasing without machine IDs (`cmt_...`) or `S-005` (**technical IDs and codes remain available on request**).
 - **Omit zero counters and empty metadata:** Do not recite `0 overdue`, `0 completed`, `0 cancelled`, `0 superseded`, "no truncation", or empty approver lines unless asked; mention counts only when non-zero.
-- **Plain empty state:** If nothing is open, write one plain line: *"No open commitments."*
+- **Plain empty state:** If nothing is open, write one plain line: *"No open commitments."*, then still include any non-zero changes since the cutoff or real coverage, scoping, or truncation exceptions.
 - **One freshness line when complete:** Summarize complete Jira/GitHub freshness in one plain UTC line (noting Slack, email, meetings, and CI/CD are excluded)—not `OBSERVED` or `source_coverage`.
 - **Exceptions only:** Surface overdue items, partial/missing coverage, single-project scoping, and truncated lists clearly in plain English.
 

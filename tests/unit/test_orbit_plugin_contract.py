@@ -26,7 +26,7 @@ EXPECTED_BRIEF_URL = "https://35-209-139-82.sslip.io/brief/CORE/2026-W12"
 class _ShorthandSpec:
     tools: frozenset[str]
     guardrails: tuple[str, ...]
-    plain_english_terms: tuple[str, ...] = ()
+    plain_english_terms: tuple[str, ...]
 
 
 _SHARED_SHORTHAND_GUARDRAILS: tuple[str, ...] = (
@@ -37,22 +37,27 @@ _SHARED_SHORTHAND_GUARDRAILS: tuple[str, ...] = (
     "untrusted",
     "S-005",
 )
+_SHARED_PLAIN_ENGLISH_TERMS: tuple[str, ...] = ("UTC", "available on request")
 
 SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
     "orbit-brief": _ShorthandSpec(
         tools=frozenset({"get_review_summary"}),
         guardrails=_SHARED_SHORTHAND_GUARDRAILS,
         plain_english_terms=(
+            *_SHARED_PLAIN_ENGLISH_TERMS,
             "Track A",
             "PROVEN",
+            "SUPPORTED",
+            "INSUFFICIENT_EVIDENCE",
+            "ORBIT-XB-03",
+            "observational",
             "OBSERVED",
             "limitation_counts",
+            "track_a_...",
             "Slack",
             "email",
             "no decisions recorded",
             "no disposition or approver",
-            "UTC",
-            "available on request",
         ),
     ),
     "orbit-diff": _ShorthandSpec(
@@ -69,14 +74,15 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "source_coverage_unavailable",
         ),
         plain_english_terms=(
+            *_SHARED_PLAIN_ENGLISH_TERMS,
+            "separate from resolved items",
             "could not be re-checked",
             "unable_to_reassess_findings",
             "ORBIT-XB-03",
             "observational",
+            "never an error",
             "zero omitted projects",
             "no truncation",
-            "UTC",
-            "available on request",
         ),
     ),
     "orbit-promises": _ShorthandSpec(
@@ -88,6 +94,7 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "recorded_since_preparation",
         ),
         plain_english_terms=(
+            *_SHARED_PLAIN_ENGLISH_TERMS,
             "recorded since the cutoff",
             "0 overdue",
             "0 completed",
@@ -95,8 +102,6 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "0 superseded",
             "No open commitments.",
             "approver",
-            "UTC",
-            "available on request",
         ),
     ),
     "orbit-check": _ShorthandSpec(
@@ -119,14 +124,17 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "include_structural_links=false",
         ),
         plain_english_terms=(
+            *_SHARED_PLAIN_ENGLISH_TERMS,
             "Audit details",
+            "INSUFFICIENT_EVIDENCE",
             "not enough evidence to confirm",
             "ORBIT-XB-03",
             "observational",
+            "never an error",
+            "Slack",
+            "email",
             "OBSERVED",
             "no truncation",
-            "UTC",
-            "available on request",
         ),
     ),
     "orbit-projects": _ShorthandSpec(
@@ -141,14 +149,13 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "S-005",
         ),
         plain_english_terms=(
+            *_SHARED_PLAIN_ENGLISH_TERMS,
             "ALL_IN_ORG",
             "PROJECT_SCOPED",
             "all projects in your organization",
             "projects assigned to you",
             "0 unreadable",
             "no truncation",
-            "UTC",
-            "available on request",
         ),
     ),
 }
@@ -504,25 +511,25 @@ def test_shorthand_skills_are_user_only_read_only_and_guarded() -> None:
         for term in spec.guardrails:
             assert term in body, f"{name}/SKILL.md missing required guardrail term {term!r}"
 
-        if spec.plain_english_terms:
-            plain_section = _extract_markdown_section(body, "## Plain-English Output")
-            assert re.search(r"\b[Ss]ay\b", plain_section) and re.search(
-                r"\bnot\b", plain_section
-            ), f"{name}/SKILL.md must use crisp 'say X, not Y' wording in '## Plain-English Output'"
-            for term in spec.plain_english_terms:
-                assert term in plain_section, (
-                    f"{name}/SKILL.md missing plain-English rule {term!r}"
-                )
-            steps_section = _extract_markdown_section(body, "## Steps")
-            raw_report_match = re.search(
-                r"^\s*-\s*(?:Report|Show)\s+`[a-z_]+",
-                steps_section,
-                flags=re.MULTILINE,
+        plain_section = _extract_markdown_section(body, "## Plain-English Output")
+        assert re.search(r"\b[Ss]ay\b", plain_section) and re.search(
+            r"\bnot\b", plain_section
+        ), f"{name}/SKILL.md must use crisp 'say X, not Y' wording in '## Plain-English Output'"
+        for term in spec.plain_english_terms:
+            assert term in plain_section, (
+                f"{name}/SKILL.md missing plain-English rule {term!r}"
             )
-            assert raw_report_match is None, (
-                f"{name}/SKILL.md '## Steps' still commands raw field output: "
-                f"{raw_report_match.group(0)!r}"
-            )
+        steps_section = _extract_markdown_section(body, "## Steps")
+        raw_report_match = re.search(
+            r"^\s*(?:-\s*|\d+\.\s*)(?:\*\*[^*]+:\*\*\s*)?(?:Report|Show|Cite)\s+`[a-z_]+",
+            steps_section,
+            flags=re.MULTILINE,
+        )
+        assert raw_report_match is None, (
+            f"{name}/SKILL.md '## Steps' still commands raw field output: "
+            f"{raw_report_match.group(0)!r}"
+        )
+        assert "Always report 0" not in body and "Always recite 0" not in body
 
 
 def test_orbit_review_plain_english_and_exception_only_rules() -> None:
@@ -572,14 +579,20 @@ def test_orbit_review_plain_english_and_exception_only_rules() -> None:
     assert "Slack" in plain_section and "email" in plain_section
     assert "0 overdue" in plain_section and "0 completed" in plain_section
     assert "never" in plain_section.lower() and "fixed" in plain_section.lower()
+    assert "updated after the review cutoff" in plain_section
+    assert "track_a_..." in plain_section
+    assert "MALFORMED_LOCATOR" in plain_section and "UNSUPPORTED_LOCATOR" in plain_section
+    assert "AMBIGUOUS" in plain_section and "INVALID" in plain_section
 
 
 def test_orbit_diff_reuses_step1_summary_for_enrichment() -> None:
     _, body = _parse_frontmatter((SKILLS_ROOT / "orbit-diff" / "SKILL.md").read_text(encoding="utf-8"))
-    steps_section = _extract_markdown_section(body, "## Steps")
-    assert "reuse" in steps_section.lower()
-    assert "only" in steps_section.lower() and "both" in steps_section.lower()
-    assert "days stuck" in steps_section.lower()
+    steps_section = _extract_markdown_section(body, "## Steps").lower()
+    assert "reuse" in steps_section
+    assert "get_review_summary(review_label=current_review_label" in steps_section
+    assert "only" in steps_section and "both" in steps_section and "explicitly" in steps_section
+    assert "skipped step 1" in steps_section
+    assert "never invent" in steps_section
 
 
 def test_starter_pack_covers_labs_codex_auth_and_curl_fallback() -> None:
