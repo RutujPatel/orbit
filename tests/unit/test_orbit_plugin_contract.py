@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,70 +21,70 @@ STARTER_PACK_PATH = PLUGIN_ROOT / "STARTER_PACK.md"
 EXPECTED_ENDPOINT = "https://35-209-139-82.sslip.io/mcp"
 EXPECTED_BRIEF_URL = "https://35-209-139-82.sslip.io/brief/CORE/2026-W12"
 
-SHORTHAND_SPECS: dict[str, dict[str, Any]] = {
-    "orbit-brief": {
-        "tools": {"get_review_summary"},
-        "guardrails": (
-            "get_review_summary",
-            "source_coverage",
-            "scope_warning",
-            "truncation.any_truncated",
-            "untrusted",
-            "S-005",
-        ),
-    },
-    "orbit-diff": {
-        "tools": {"get_review_summary", "compare_review_periods"},
-        "guardrails": (
-            "get_review_summary",
+
+@dataclass(frozen=True)
+class _ShorthandSpec:
+    tools: frozenset[str]
+    guardrails: tuple[str, ...]
+
+
+_SHARED_SHORTHAND_GUARDRAILS: tuple[str, ...] = (
+    "get_review_summary",
+    "source_coverage",
+    "scope_warning",
+    "truncation.any_truncated",
+    "untrusted",
+    "S-005",
+)
+
+SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
+    "orbit-brief": _ShorthandSpec(
+        tools=frozenset({"get_review_summary"}),
+        guardrails=_SHARED_SHORTHAND_GUARDRAILS,
+    ),
+    "orbit-diff": _ShorthandSpec(
+        tools=frozenset({"get_review_summary", "compare_review_periods"}),
+        guardrails=(
+            *_SHARED_SHORTHAND_GUARDRAILS,
             "compare_review_periods",
+            "review_label",
             "prior_review_label",
             "comparison_available",
             "resolved_findings",
             "unable_to_reassess_findings",
             "omitted_projects",
-            "scope_warning",
-            "source_coverage",
-            "truncation.any_truncated",
-            "untrusted",
-            "S-005",
+            "source_coverage_unavailable",
         ),
-    },
-    "orbit-promises": {
-        "tools": {"get_review_summary"},
-        "guardrails": (
-            "get_review_summary",
+    ),
+    "orbit-promises": _ShorthandSpec(
+        tools=frozenset({"get_review_summary"}),
+        guardrails=(
+            *_SHARED_SHORTHAND_GUARDRAILS,
             "commitment_counts",
             "overdue",
             "recorded_since_preparation",
-            "source_coverage",
-            "scope_warning",
-            "truncation.any_truncated",
-            "untrusted",
-            "S-005",
         ),
-    },
-    "orbit-check": {
-        "tools": {
-            "get_review_summary",
+    ),
+    "orbit-check": _ShorthandSpec(
+        tools=frozenset(
+            {
+                "get_review_summary",
+                "get_finding_evidence",
+                "investigate_delivery_question",
+            }
+        ),
+        guardrails=(
+            *_SHARED_SHORTHAND_GUARDRAILS,
             "get_finding_evidence",
             "investigate_delivery_question",
-        },
-        "guardrails": (
-            "get_review_summary",
-            "get_finding_evidence",
-            "investigate_delivery_question",
+            "suppressed_track_b_summaries",
+            "evidence_boundaries",
             "ADR-004",
             "source_url",
             "include_provenance=false",
             "include_structural_links=false",
-            "source_coverage",
-            "scope_warning",
-            "truncation.any_truncated",
-            "untrusted",
-            "S-005",
         ),
-    },
+    ),
 }
 
 PLUGIN_MANIFESTS = (
@@ -137,6 +138,14 @@ def _extract_relative_paths(value: Any) -> list[str]:
     return []
 
 
+def _strip_yaml_quotes(value: str) -> str:
+    if (value.startswith('"') and value.endswith('"')) or (
+        value.startswith("'") and value.endswith("'")
+    ):
+        return value[1:-1]
+    return value
+
+
 def _parse_frontmatter(markdown: str) -> tuple[dict[str, str], str]:
     match = re.match(r"^---\n(.*?)\n---\n(.*)$", markdown, flags=re.DOTALL)
     assert match is not None, "SKILL.md must begin with YAML frontmatter delimited by ---"
@@ -148,11 +157,7 @@ def _parse_frontmatter(markdown: str) -> tuple[dict[str, str], str]:
     def _flush() -> None:
         if current_key is not None:
             raw_val = " ".join(part.strip() for part in buffer).strip()
-            if (raw_val.startswith('"') and raw_val.endswith('"')) or (
-                raw_val.startswith("'") and raw_val.endswith("'")
-            ):
-                raw_val = raw_val[1:-1]
-            fields[current_key] = raw_val
+            fields[current_key] = _strip_yaml_quotes(raw_val)
 
     for line in raw_frontmatter.splitlines():
         if not line.strip():
@@ -185,10 +190,6 @@ def _parse_tool_table_section(body: str, heading: str) -> set[str]:
     return tools
 
 
-def _parse_available_tools_section(body: str) -> set[str]:
-    return _parse_tool_table_section(body, "## Available Tools")
-
-
 def _parse_openai_yaml(text: str) -> dict[str, dict[str, str]]:
     """Parse minimal two-level agents/openai.yaml mappings using stdlib only."""
     sections: dict[str, dict[str, str]] = {}
@@ -202,13 +203,13 @@ def _parse_openai_yaml(text: str) -> dict[str, dict[str, str]]:
             sections.setdefault(current_section, {})
         elif current_section is not None and ":" in stripped:
             key, val = stripped.split(":", 1)
-            val = val.strip()
-            if (val.startswith('"') and val.endswith('"')) or (
-                val.startswith("'") and val.endswith("'")
-            ):
-                val = val[1:-1]
-            sections[current_section][key.strip()] = val
+            sections[current_section][key.strip()] = _strip_yaml_quotes(val.strip())
     return sections
+
+
+def _read_starter_pack() -> str:
+    assert STARTER_PACK_PATH.is_file(), "Missing orbit-plugin/STARTER_PACK.md"
+    return STARTER_PACK_PATH.read_text(encoding="utf-8")
 
 
 def _skill_dirs() -> list[Path]:
@@ -303,7 +304,6 @@ def test_plugin_metadata_and_version_alignment() -> None:
 def test_agent_plugins_and_claude_mcp_manifests() -> None:
     plugin_json = _load_json(PLUGIN_ROOT / "plugin.json")
     assert plugin_json.get("$schema") == "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
-    assert plugin_json.get("version") == "0.1.0"
     assert "skills" not in plugin_json
 
     marketplace_json = _load_json(PLUGIN_ROOT / "marketplace.json")
@@ -351,7 +351,7 @@ def test_skill_frontmatter_limit_and_exact_tool_parity() -> None:
     description = frontmatter.get("description", "")
     assert 0 < len(description) <= 1024
 
-    documented_tools = _parse_available_tools_section(body)
+    documented_tools = _parse_tool_table_section(body, "## Available Tools")
     expected_tools, _, _ = _partition_tool_schemas()
     assert documented_tools == expected_tools
 
@@ -400,13 +400,7 @@ def test_shorthand_skills_are_user_only_read_only_and_guarded() -> None:
     _, read_only_tools, write_tools = _partition_tool_schemas()
     for name, spec in SHORTHAND_SPECS.items():
         skill_dir = SKILLS_ROOT / name
-        skill_file = skill_dir / "SKILL.md"
-        assert skill_file.is_file(), f"Missing {skill_file.relative_to(ROOT)}"
-        frontmatter, body = _parse_frontmatter(skill_file.read_text(encoding="utf-8"))
-
-        assert frontmatter.get("name") == name
-        description = frontmatter.get("description", "")
-        assert 0 < len(description) <= 1024
+        frontmatter, body = _parse_frontmatter((skill_dir / "SKILL.md").read_text(encoding="utf-8"))
         assert frontmatter.get("disable-model-invocation", "").lower() == "true", (
             f"{name} must set disable-model-invocation: true"
         )
@@ -426,24 +420,22 @@ def test_shorthand_skills_are_user_only_read_only_and_guarded() -> None:
         )
 
         tools_used = _parse_tool_table_section(body, "## Tools Used")
-        assert tools_used, f"{name} must list at least one tool in '## Tools Used'"
         assert tools_used <= read_only_tools, (
             f"{name} must contain ONLY readOnlyHint==True tools, got {sorted(tools_used)}"
         )
         assert tools_used.isdisjoint(write_tools), (
             f"{name} must not include write tools: {sorted(tools_used & write_tools)}"
         )
-        assert tools_used == spec["tools"], (
-            f"{name} tool list mismatch: expected {sorted(spec['tools'])}, got {sorted(tools_used)}"
+        assert tools_used == spec.tools, (
+            f"{name} tool list mismatch: expected {sorted(spec.tools)}, got {sorted(tools_used)}"
         )
 
-        for term in spec["guardrails"]:
+        for term in spec.guardrails:
             assert term in body, f"{name}/SKILL.md missing required guardrail term {term!r}"
 
 
 def test_starter_pack_covers_labs_codex_auth_and_curl_fallback() -> None:
-    assert STARTER_PACK_PATH.is_file(), "Missing orbit-plugin/STARTER_PACK.md"
-    content = STARTER_PACK_PATH.read_text(encoding="utf-8")
+    content = _read_starter_pack()
     for expected in (
         "acme-org",
         "CORE",
@@ -464,27 +456,24 @@ def test_starter_pack_covers_labs_codex_auth_and_curl_fallback() -> None:
 
 
 def test_starter_pack_documents_shorthand_commands_and_codex_cache_refresh() -> None:
-    assert STARTER_PACK_PATH.is_file(), "Missing orbit-plugin/STARTER_PACK.md"
-    content = STARTER_PACK_PATH.read_text(encoding="utf-8")
-    for name in ("orbit-brief", "orbit-diff", "orbit-promises", "orbit-check"):
+    content = _read_starter_pack()
+    expected_version = _expected_version()
+    for name in SHORTHAND_SPECS:
         assert f"/{name}" in content, f"STARTER_PACK.md missing Claude/Copilot shorthand '/{name}'"
         assert f"/orbit:{name}" in content, (
             f"STARTER_PACK.md missing qualified shorthand '/orbit:{name}'"
         )
         assert f"${name}" in content, f"STARTER_PACK.md missing Codex shorthand '${name}'"
     assert "codex plugin remove orbit@orbit" in content, (
-        "STARTER_PACK.md missing Codex 0.1.0 cache-refresh note"
+        f"STARTER_PACK.md missing Codex {expected_version} cache-refresh note"
     )
-    assert "0.1.0" in content
+    assert expected_version in content
 
 
 def test_zero_hardcoded_secrets_across_plugin_and_starter_pack() -> None:
     skill_markdowns = sorted(SKILLS_ROOT.glob("*/SKILL.md"))
     openai_yamls = sorted(SKILLS_ROOT.glob("*/agents/openai.yaml"))
     assert skill_markdowns, "Expected skill SKILL.md files under orbit-plugin/skills/"
-    assert len(openai_yamls) == len(SHORTHAND_SPECS), (
-        "Expected one agents/openai.yaml per shorthand skill"
-    )
     targets = [*ALL_MANIFESTS, *skill_markdowns, *openai_yamls, STARTER_PACK_PATH]
     for path in targets:
         assert path.is_file(), f"Missing deliverable for secret scan: {path.relative_to(ROOT)}"

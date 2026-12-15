@@ -72,7 +72,7 @@ curl --fail-with-body --silent --show-error \
 
 Run common read-only workflows with one command (freeform prompts and all `S-005` write actions stay handled by `orbit-review`):
 
-| Claude Code / Copilot CLI | Codex | Optional Arguments | Purpose |
+| Claude Code / Copilot CLI | Codex | Arguments | Purpose |
 | :--- | :--- | :--- | :--- |
 | `/orbit-brief` (or `/orbit:orbit-brief`) | `$orbit-brief` | `[project] [review]` | Summarize the latest (or specified) prepared review via `get_review_summary`. |
 | `/orbit-diff` (or `/orbit:orbit-diff`) | `$orbit-diff` | `[prior] [current] [project]` | Compare review periods via `compare_review_periods` (auto-discovers `prior_review_label` via `get_review_summary` when omitted). |

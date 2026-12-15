@@ -18,7 +18,7 @@ List open, overdue, and carried-forward commitments read-only via `get_review_su
 
 1. Call `get_review_summary`:
    - Default `project_key="ALL"` and omit `review_label` so ORBIT returns the latest verified cutoff.
-   - If the user supplied a `project_key`, `review_label`, or `organization_key`, pass those values directly.
+   - If the user supplied a `project_key` or `review_label`, pass those values directly.
 2. Present the commitment picture:
    - Report `review.label` and `commitment_counts` (`total_count`, `open_count`, `overdue_open_count`, `completed_count`, `cancelled_count`, `superseded_count`).
    - List open, overdue (`overdue: true`), and carried-forward `commitments` with owner, summary, status, `due_at`, and `approved_by` when present, plus `recorded_since_preparation.commitments`.
