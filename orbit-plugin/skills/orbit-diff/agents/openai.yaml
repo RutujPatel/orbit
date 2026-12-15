@@ -1,0 +1,5 @@
+interface:
+  display_name: "ORBIT Diff"
+  short_description: "Compare changes between review periods"
+policy:
+  allow_implicit_invocation: false
