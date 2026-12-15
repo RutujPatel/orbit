@@ -8,7 +8,7 @@ Issues and specs live as local markdown files under `.scratch/`. See `docs/agent
 
 Single-context layout using `docs/GLOSSARY.md` and `docs/adr/`. See `docs/agents/domain.md`.
 - Provenance dereference statuses: treat `docs/adr/ADR-004_PROVENANCE_DEREFERENCING.md` (mirrored by `ProvenanceResolutionStatus` in `src/shadow_orbit/provenance_dereference.py`) as authoritative over older `README.md`/`docs/README.md` summaries.
-- V0 MCP surface & demo facts: treat `TOOL_SCHEMAS` and per-tool response payloads in `src/shadow_orbit/v0_tools.py` and `scripts/seed_demo_store.py` as authoritative (verify exact input names—`additionalProperties: False`—and returned keys before referencing them in specs or skills).
+- V0 MCP surface & demo facts: treat `TOOL_SCHEMAS` and per-tool response payloads in `src/shadow_orbit/v0_tools.py` and `scripts/seed_demo_store.py` as authoritative (verify exact input names—`additionalProperties: False`—and returned keys across both single-project and `"ALL"` portfolio payloads before referencing them in specs or skills).
 
 ### Feature workflow
 

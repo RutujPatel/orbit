@@ -20,6 +20,35 @@ SKILL_PATH = SKILLS_ROOT / "orbit-review" / "SKILL.md"
 STARTER_PACK_PATH = PLUGIN_ROOT / "STARTER_PACK.md"
 EXPECTED_ENDPOINT = "https://35-209-139-82.sslip.io/mcp"
 EXPECTED_BRIEF_URL = "https://35-209-139-82.sslip.io/brief/CORE/2026-W12"
+EMOJI_PATTERN = re.compile(r"[\U0001F000-\U0001F2FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+EXECUTIVE_STATUS_TAGS: tuple[str, ...] = (
+    "**Past due**",
+    "**Blocked**",
+    "**Stuck**",
+    "**Mismatch**",
+    "**Note**",
+    "**Resolved**",
+    "**Unverified**",
+    "**Warning**",
+    "**Open**",
+)
+_SCOPE_REVIEW_HEADER = "## <Scope> · <Review Label>"
+_SCOPE_DIFF_HEADER = "## <Scope> · <Prior> → <Current>"
+_ACCESSIBLE_PROJECTS_HEADER = "## Accessible Projects · <Org>"
+_SINGLE_PROJECT_HEADER_PROHIBITION = 'never write `"only project in the portfolio review"`'
+_SHARED_FORMAT_TERMS: tuple[str, ...] = (
+    "**Bottom line:**",
+    ">= 2",
+    "4 columns",
+    "returned fields only",
+    "omit",
+    "—",
+    "bullet",
+    "---",
+    "no double rules",
+    "italic",
+    "zero emojis",
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +56,7 @@ class _ShorthandSpec:
     tools: frozenset[str]
     guardrails: tuple[str, ...]
     plain_english_terms: tuple[str, ...]
+    format_terms: tuple[str, ...]
 
 
 _SHARED_SHORTHAND_GUARDRAILS: tuple[str, ...] = (
@@ -59,6 +89,22 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "no decisions recorded",
             "no disposition or approver",
         ),
+        format_terms=(
+            *_SHARED_FORMAT_TERMS,
+            _SCOPE_REVIEW_HEADER,
+            "review.project_key",
+            _SINGLE_PROJECT_HEADER_PROHIBITION,
+            "project key",
+            "returned on each row",
+            "may omit `project_key`",
+            "**Past due**",
+            "**Blocked**",
+            "**Stuck**",
+            "**Mismatch**",
+            "**Note**",
+            "**Open**",
+            "**Warning**",
+        ),
     ),
     "orbit-diff": _ShorthandSpec(
         tools=frozenset({"get_review_summary", "compare_review_periods"}),
@@ -84,6 +130,23 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "zero omitted projects",
             "no truncation",
         ),
+        format_terms=(
+            *_SHARED_FORMAT_TERMS,
+            _SCOPE_DIFF_HEADER,
+            "project_key",
+            _SINGLE_PROJECT_HEADER_PROHIBITION,
+            "project key",
+            "returned on each row",
+            "**Resolved**",
+            "**Unverified**",
+            "separate from resolved",
+            "**Stuck**",
+            "**Past due**",
+            "**Blocked**",
+            "**Mismatch**",
+            "**Note**",
+            "**Warning**",
+        ),
     ),
     "orbit-promises": _ShorthandSpec(
         tools=frozenset({"get_review_summary"}),
@@ -102,6 +165,19 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "0 superseded",
             "No open commitments.",
             "approver",
+        ),
+        format_terms=(
+            *_SHARED_FORMAT_TERMS,
+            _SCOPE_REVIEW_HEADER,
+            "review.project_key",
+            _SINGLE_PROJECT_HEADER_PROHIBITION,
+            "project key",
+            "returned on each row",
+            "may omit `project_key`",
+            "**Past due**",
+            "**Open**",
+            "**Warning**",
+            "No open commitments.",
         ),
     ),
     "orbit-check": _ShorthandSpec(
@@ -136,6 +212,21 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "OBSERVED",
             "no truncation",
         ),
+        format_terms=(
+            *_SHARED_FORMAT_TERMS,
+            "## <Target> · <Review Label>",
+            "## <Target>",
+            "project key",
+            "**Resolved**",
+            "verified link",
+            "**Mismatch**",
+            "**Note**",
+            "**Unverified**",
+            "**Warning**",
+            "Audit details",
+            "out-of-band",
+            "together below one `---` rule",
+        ),
     ),
     "orbit-projects": _ShorthandSpec(
         tools=frozenset({"list_accessible_projects"}),
@@ -156,6 +247,15 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "projects assigned to you",
             "0 unreadable",
             "no truncation",
+        ),
+        format_terms=(
+            *_SHARED_FORMAT_TERMS,
+            _ACCESSIBLE_PROJECTS_HEADER,
+            "Healthy synced projects need no status tag.",
+            "**Warning**",
+            'do not put **Warning** on healthy `snapshot_count == 0`',
+            "authorized, no reviews synced yet",
+            "all-empty column",
         ),
     ),
 }
@@ -593,6 +693,63 @@ def test_orbit_diff_reuses_step1_summary_for_enrichment() -> None:
     assert "only" in steps_section and "both" in steps_section and "explicitly" in steps_section
     assert "skipped step 1" in steps_section
     assert "never invent" in steps_section
+
+
+def test_all_skills_are_emoji_free() -> None:
+    skill_files = sorted(SKILLS_ROOT.glob("*/SKILL.md"))
+    assert len(skill_files) == 6
+    for path in skill_files:
+        text = path.read_text(encoding="utf-8")
+        match = EMOJI_PATTERN.search(text)
+        assert match is None, (
+            f"Unexpected emoji codepoint U+{ord(match.group(0)):04X} in {path.relative_to(ROOT)}"
+        )
+
+
+def test_orbit_review_executive_one_pager_layout() -> None:
+    _, body = _parse_frontmatter(SKILL_PATH.read_text(encoding="utf-8"))
+    fmt = _extract_markdown_section(body, "## Executive One-Pager Format")
+    assert "Stage 2" not in fmt
+    assert "only project in the portfolio review" not in body.replace(
+        _SINGLE_PROJECT_HEADER_PROHIBITION, ""
+    )
+    for expected in (
+        *_SHARED_FORMAT_TERMS,
+        _SCOPE_REVIEW_HEADER,
+        "## All Projects · <Review Label>",
+        _SCOPE_DIFF_HEADER,
+        _ACCESSIBLE_PROJECTS_HEADER,
+        "review.project_key",
+        "project_key",
+        _SINGLE_PROJECT_HEADER_PROHIBITION,
+        "**Confirm to record:**",
+        *EXECUTIVE_STATUS_TAGS,
+        "multi-project",
+        "project key",
+        "returned on each row",
+        "may omit `project_key`",
+        "1",
+        "0",
+        "empty-state",
+    ):
+        assert expected in fmt, f"orbit-review format section missing {expected!r}"
+    write_gate = _extract_markdown_section(body, "## Human-Confirmed Write Gate (`S-005` & `S-026`)")
+    assert "**Confirm to record:**" in write_gate
+    assert "---" in write_gate
+    assert "idempotency_key" in write_gate
+
+
+def test_shorthand_executive_one_pager_layouts() -> None:
+    for name, spec in SHORTHAND_SPECS.items():
+        _, body = _parse_frontmatter((SKILLS_ROOT / name / "SKILL.md").read_text(encoding="utf-8"))
+        fmt = _extract_markdown_section(body, "## Executive One-Pager Format")
+        assert "only project in the portfolio review" not in body.replace(
+            _SINGLE_PROJECT_HEADER_PROHIBITION, ""
+        )
+        if name == "orbit-projects":
+            assert "**Open**" not in body, "orbit-projects must not reuse **Open** for synced projects"
+        for term in spec.format_terms:
+            assert term in fmt, f"{name}/SKILL.md format section missing {term!r}"
 
 
 def test_starter_pack_covers_labs_codex_auth_and_curl_fallback() -> None:
