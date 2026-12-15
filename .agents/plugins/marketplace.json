@@ -7,7 +7,7 @@
     {
       "name": "orbit",
       "description": "Deterministic Jira + GitHub engineering review, cross-system provenance verification, and human-confirmed decision and commitment continuity via ORBIT V0 MCP.",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "source": {
         "source": "local",
         "path": "./orbit-plugin"

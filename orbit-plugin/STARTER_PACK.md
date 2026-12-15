@@ -40,7 +40,7 @@ codex plugin add orbit@orbit
 codex mcp add orbit --url https://35-209-139-82.sslip.io/mcp --bearer-token-env-var ORBIT_REVIEWER_TOKEN
 ```
 
-*(Updating in-place on `0.1.0`? Codex caches plugins by version—run `codex plugin remove orbit@orbit && codex plugin add orbit@orbit` after refreshing the marketplace.)*
+*(Updating in-place on `0.2.0`? Codex caches plugins by version—run `codex plugin remove orbit@orbit && codex plugin add orbit@orbit` after refreshing the marketplace.)*
 
 Add `default_tools_approval_mode = "writes"` to the `[mcp_servers.orbit]` block in `~/.codex/config.toml` so read tools run without prompts while all 4 write tools still pause for approval:
 

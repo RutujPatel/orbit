@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - develop
+      - main
+  pull_request:
+    branches:
+      - develop
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install test and lint dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test,qualification]" ruff
+
+      - name: Run offline pytest suite
+        run: pytest -q
+
+      - name: Run scoped ruff check on changed Python files
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF_NAME: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            BASE_REF="origin/${BASE_REF_NAME}"
+          else
+            BASE_REF="${BEFORE_SHA}"
+            if [[ -z "$BASE_REF" || "$BASE_REF" =~ ^0+$ ]]; then
+              echo "Skipping scoped ruff check: no prior commit SHA (new branch or empty before SHA)."
+              exit 0
+            fi
+            if ! git cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
+              echo "Skipping scoped ruff check: prior commit ${BASE_REF} is unreachable (possible force-push)."
+              exit 0
+            fi
+          fi
+          diff_out="$(mktemp)"
+          trap 'rm -f "$diff_out"' EXIT
+          git diff -z --name-only --diff-filter=ACMR "${BASE_REF}...HEAD" -- '*.py' > "$diff_out"
+          mapfile -d '' -t changed_py < "$diff_out"
+          if (( ${#changed_py[@]} == 0 )); then
+            echo "No changed Python files to lint."
+            exit 0
+          fi
+          printf 'Linting %d changed Python file(s):\n' "${#changed_py[@]}"
+          printf '  %s\n' "${changed_py[@]}"
+          ruff check -- "${changed_py[@]}"
