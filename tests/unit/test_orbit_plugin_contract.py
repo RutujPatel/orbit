@@ -251,8 +251,7 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
         format_terms=(
             *_SHARED_FORMAT_TERMS,
             _ACCESSIBLE_PROJECTS_HEADER,
-            "**Open**",
-            "distinct from on-track commitments",
+            "Healthy synced projects need no status tag.",
             "**Warning**",
             'do not put **Warning** on healthy `snapshot_count == 0`',
             "authorized, no reviews synced yet",
@@ -747,6 +746,8 @@ def test_shorthand_executive_one_pager_layouts() -> None:
         assert "only project in the portfolio review" not in body.replace(
             _SINGLE_PROJECT_HEADER_PROHIBITION, ""
         )
+        if name == "orbit-projects":
+            assert "**Open**" not in body, "orbit-projects must not reuse **Open** for synced projects"
         for term in spec.format_terms:
             assert term in fmt, f"{name}/SKILL.md format section missing {term!r}"
 
