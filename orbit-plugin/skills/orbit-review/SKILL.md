@@ -21,6 +21,7 @@ ORBIT provides deterministic, frozen-cutoff delivery truth across Jira and GitHu
 
 | Tool Name | Access | Primary Use |
 | :--- | :--- | :--- |
+| `list_accessible_projects` | Read | Lightweight list of accessible projects, snapshot counts, and latest dated review cutoff. |
 | `get_review_summary` | Read | Start here for prepared Track A/B findings, source coverage, decisions, dispositions, and commitments. |
 | `get_finding_evidence` | Read | Drill down on one `finding_id` for raw provenance records, live dereference status, and `source_url` links. |
 | `compare_review_periods` | Read | Compare two review periods (`resolved`, `persisting`, `newly_appeared`, `unable_to_reassess`, commitment progression). |

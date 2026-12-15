@@ -117,6 +117,7 @@ def test_initialize_tools_and_scoped_brief(request_http):
     status, _, body = _rpc(request_http, "tools/list", headers=request_headers)
     assert status == 200
     assert {tool["name"] for tool in json.loads(body)["result"]["tools"]} == {
+        "list_accessible_projects",
         "get_review_summary", "get_finding_evidence", "compare_review_periods",
         "investigate_delivery_question", "record_review_decision", "create_commitment",
         "update_commitment_status", "record_finding_disposition",
@@ -131,15 +132,79 @@ def test_initialize_tools_and_scoped_brief(request_http):
     assert b"CORE" in body
 
 
-@pytest.mark.parametrize("project", ["OPS", "ALL", "*", None, ["CORE"]])
-def test_project_scope_denies_portfolio_unspecified_or_outside_scope(request_http, project):
-    args = {"review_label": LABEL}
-    if project is not None:
-        args["project_key"] = project
-    result = _call(request_http, "get_review_summary", args)
+@pytest.mark.parametrize("project", ["OPS", "", "   ", ["CORE"]])
+def test_project_scope_denies_outside_scope_blank_or_invalid_project(request_http, project):
+    result = _call(request_http, "get_review_summary", {"review_label": LABEL, "project_key": project})
     assert _result(result)["error"]["code"] == "ACCESS_DENIED"
     assert "OPS" not in json.dumps(result)
     assert request_http("GET", f"/brief/OPS/{LABEL}")[0] == 403
+
+
+@pytest.mark.parametrize("project", ["ALL", "*", None, "__omit__"])
+def test_portfolio_read_tools_scope_all_to_authorized_projects(request_http, store, project):
+    next_label = "2026-W07"
+    doc = _jira(next_label, project="CORE")
+    doc["organization"]["external_key"] = "acme-org"
+    _ingest(store, doc, _github())
+
+    def _with_project(base):
+        if project == "__omit__":
+            return dict(base)
+        return {**base, "project_key": project}
+
+    summary = _call(request_http, "get_review_summary", _with_project({"review_label": LABEL}))
+    summary_data = _result(summary)["data"]
+    assert summary_data["projects_included"] == ["CORE"]
+    assert "OPS" not in json.dumps(summary)
+
+    diff = _call(
+        request_http,
+        "compare_review_periods",
+        _with_project({"prior_review_label": LABEL, "current_review_label": next_label}),
+    )
+    diff_data = _result(diff)["data"]
+    assert diff_data["projects_included"] == ["CORE"]
+    assert "OPS" not in json.dumps(diff)
+
+    inv = _call(request_http, "investigate_delivery_question", _with_project({"review_label": LABEL}))
+    inv_data = _result(inv)["data"]
+    assert inv_data["projects_included"] == ["CORE"]
+    assert "OPS" not in json.dumps(inv)
+
+
+def test_get_review_summary_allows_null_arguments_for_scoped_principal(request_http):
+    status, _, raw = _rpc(request_http, "tools/call", {"name": "get_review_summary", "arguments": None})
+    assert status == 200
+    data = _result(json.loads(raw))["data"]
+    assert data["projects_included"] == ["CORE"]
+    assert "OPS" not in json.dumps(data)
+
+
+_SINGLE_PROJECT_OR_WRITE_TOOLS = (
+    "get_finding_evidence",
+    "record_review_decision",
+    "create_commitment",
+    "update_commitment_status",
+    "record_finding_disposition",
+)
+
+
+@pytest.mark.parametrize("tool_name", _SINGLE_PROJECT_OR_WRITE_TOOLS)
+@pytest.mark.parametrize("project", ["ALL", "*", None, "__omit__", "OPS"])
+def test_single_project_and_write_tools_still_deny_portfolio_or_unauthorized(
+    request_http, tool_name, project,
+):
+    args = {} if project == "__omit__" else {"project_key": project}
+    result = _call(request_http, tool_name, args)
+    assert _result(result)["error"]["code"] == "ACCESS_DENIED"
+    assert "OPS" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("tool_name", _SINGLE_PROJECT_OR_WRITE_TOOLS)
+def test_single_project_and_write_tools_deny_null_arguments(request_http, tool_name):
+    status, _, raw = _rpc(request_http, "tools/call", {"name": tool_name, "arguments": None})
+    assert status == 200
+    assert _result(json.loads(raw))["error"]["code"] == "ACCESS_DENIED"
 
 
 @pytest.mark.parametrize("organization", ["beta-org", None])
@@ -352,3 +417,217 @@ def test_orbit_integrity_error_is_returned_for_tampered_brief_snapshot(request_h
     path.write_text(json.dumps(envelope))
     status, _, body = request_http("GET", f"/brief/CORE/{LABEL}")
     assert status == 500 and json.loads(body)["error"]["code"] == "INTEGRITY_ERROR"
+
+
+def test_project_snapshot_metadata_lightweight_ordering_and_safety(tmp_path, monkeypatch):
+    from shadow_orbit import v0_store
+    from shadow_orbit.v0_store import TenantIsolationError
+
+    store = LocalOrbitStore(tmp_path / "store")
+    # Non-chronological labels: z-early has earlier cutoff than a-late.
+    doc_early = _jira("z-early", project="CORE")
+    doc_early["organization"]["external_key"] = "acme-org"
+    doc_early["review_period"].update(
+        review_cutoff_at="2026-03-21T12:00:00Z",
+        source_cutoff_at="2026-03-21T12:00:00Z",
+        ends_at_exclusive="2026-03-22T00:00:00Z",
+    )
+    _ingest(store, doc_early, _github())
+
+    doc_late = _jira("a-late", project="CORE")
+    doc_late["organization"]["external_key"] = "acme-org"
+    doc_late["review_period"].update(
+        review_cutoff_at="2026-03-27T18:00:00Z",
+        source_cutoff_at="2026-03-27T18:00:00Z",
+        ends_at_exclusive="2026-03-28T00:00:00Z",
+    )
+    _ingest(store, doc_late, _github())
+
+    snap_dir = store.root_dir / "orgs/acme-org/projects/CORE/snapshots"
+    # Corrupt JSON, mismatched tenant key, malformed cutoff, and symlink file.
+    (snap_dir / "bad-json.json").write_text("{not-json", encoding="utf-8")
+    wrong_org = json.loads((snap_dir / "z-early.json").read_text(encoding="utf-8"))
+    wrong_org["organization_key"] = "beta-org"
+    wrong_org["review_label"] = "wrong-org"
+    (snap_dir / "wrong-org.json").write_text(json.dumps(wrong_org), encoding="utf-8")
+
+    bad_cutoff = json.loads((snap_dir / "z-early.json").read_text(encoding="utf-8"))
+    bad_cutoff["review_label"] = "bad-cutoff"
+    bad_cutoff["projection"]["review"]["review_cutoff_at"] = "not-a-timestamp"
+    (snap_dir / "bad-cutoff.json").write_text(json.dumps(bad_cutoff), encoding="utf-8")
+
+    outside = tmp_path / "outside.json"
+    outside.write_text((snap_dir / "a-late.json").read_text(encoding="utf-8"), encoding="utf-8")
+    (snap_dir / "linked.json").symlink_to(outside)
+    # Non-regular directory named *.json is counted as unreadable rather than silently skipped.
+    (snap_dir / "dir-entry.json").mkdir()
+
+    # Confirm neither project_snapshot_metadata nor list_accessible_projects hashes or loads full snapshots.
+    def _boom(*args, **kwargs):
+        raise AssertionError("Lightweight metadata helper must not hash or load full snapshots.")
+
+    monkeypatch.setattr(v0_store, "_sha256_canonical", _boom)
+    monkeypatch.setattr(v0_store, "_canonical_json_bytes", _boom)
+    monkeypatch.setattr(store, "load_review_snapshot", _boom)
+
+    meta = store.project_snapshot_metadata("acme-org", "CORE")
+    assert meta == {
+        "snapshot_count": 2,
+        "latest_review_label": "a-late",
+        "latest_review_cutoff_at": "2026-03-27T18:00:00Z",
+        "unreadable_snapshot_count": 5,
+    }
+    listed = OrbitV0Toolkit(store).list_accessible_projects("acme-org")
+    assert listed["ok"] is True
+    assert listed["data"]["projects"] == [{
+        "project_key": "CORE",
+        **meta,
+    }]
+
+    # Missing/unseeded project returns zeros.
+    assert store.project_snapshot_metadata("acme-org", "UNSEEDED") == {
+        "snapshot_count": 0,
+        "latest_review_label": None,
+        "latest_review_cutoff_at": None,
+        "unreadable_snapshot_count": 0,
+    }
+
+    # Symlinked snapshots dir, project dir, orgs/<org>, and orgs/<org>/projects all fail closed.
+    sym_proj_dir = store.root_dir / "orgs/acme-org/projects/SYMP"
+    sym_proj_dir.mkdir(parents=True)
+    outside_dir = tmp_path / "outside_snaps"
+    outside_dir.mkdir()
+    (sym_proj_dir / "snapshots").symlink_to(outside_dir)
+    with pytest.raises(TenantIsolationError):
+        store.project_snapshot_metadata("acme-org", "SYMP")
+
+    (store.root_dir / "orgs/acme-org/projects/SYMLINK_PROJ").symlink_to(
+        store.root_dir / "orgs/acme-org/projects/CORE"
+    )
+    with pytest.raises(TenantIsolationError):
+        store.project_snapshot_metadata("acme-org", "SYMLINK_PROJ")
+
+    (store.root_dir / "orgs/sym-org").symlink_to(store.root_dir / "orgs/acme-org")
+    with pytest.raises(TenantIsolationError):
+        store.project_snapshot_metadata("sym-org", "CORE")
+
+    sym_projects_org = store.root_dir / "orgs/sym-projects-org"
+    sym_projects_org.mkdir()
+    (sym_projects_org / "projects").symlink_to(store.root_dir / "orgs/acme-org/projects")
+    with pytest.raises(TenantIsolationError):
+        store.project_snapshot_metadata("sym-projects-org", "CORE")
+
+
+def test_project_snapshot_metadata_preserves_sha256_checks_on_reads(tmp_path):
+    from shadow_orbit.v0_store import OrbitStoreIntegrityError
+
+    store = LocalOrbitStore(tmp_path / "store")
+    doc = _jira(LABEL, project="CORE")
+    doc["organization"]["external_key"] = "acme-org"
+    _ingest(store, doc, _github())
+
+    path = store.root_dir / "orgs/acme-org/projects/CORE/snapshots" / f"{LABEL}.json"
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    envelope["projection"]["review"]["organization_name"] = "Tampered"
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    # Lightweight listing still reads metadata without hashing.
+    meta = store.project_snapshot_metadata("acme-org", "CORE")
+    assert meta["snapshot_count"] == 1
+    assert meta["latest_review_label"] == LABEL
+    # Full reads keep strict SHA-256 tamper verification.
+    with pytest.raises(OrbitStoreIntegrityError):
+        store.load_review_snapshot("acme-org", "CORE", LABEL)
+    with pytest.raises(OrbitStoreIntegrityError):
+        store.list_review_labels("acme-org", "CORE")
+    summary_res = OrbitV0Toolkit(store).get_review_summary(
+        organization_key="acme-org", project_key="CORE", review_label=LABEL,
+    )
+    assert summary_res["ok"] is False
+    assert summary_res["error"]["code"] == "INTEGRITY_ERROR"
+
+
+def test_list_accessible_projects_scoped_unseeded_empty_and_cross_tenant(store):
+    from shadow_orbit.v0_http_server import (
+        HttpAuthPrincipal,
+        HttpServerConfig,
+        create_server,
+    )
+
+    with pytest.raises(ValueError):
+        HttpAuthPrincipal("bad-all", "acme-org", "tok-bad", frozenset({"ALL"}))
+
+    config = HttpServerConfig(principals=(
+        HttpAuthPrincipal("scoped-with-new", "acme-org", "tok-scoped-new", frozenset({"CORE", "NEWPROJ"})),
+        HttpAuthPrincipal("empty-scope", "acme-org", "tok-empty", frozenset()),
+        HttpAuthPrincipal("org-wide", "acme-org", "tok-org", None),
+    ))
+    with create_server(store, config, port=0) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+
+        def call(tok, method="tools/call", params=None):
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
+                conn.request("POST", "/mcp", body=body, headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Content-Type": "application/json",
+                })
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read())
+            finally:
+                conn.close()
+
+        try:
+            # Scoped principal sees CORE (with 1 snapshot) + NEWPROJ (unseeded, 0 snapshots), never OPS.
+            st, rpc = call("tok-scoped-new", params={"name": "list_accessible_projects", "arguments": {}})
+            assert st == 200
+            data = _result(rpc)["data"]
+            assert data["organization_key"] == "acme-org"
+            assert data["access_scope"] == "PROJECT_SCOPED"
+            assert data["project_count"] == 2
+            assert data["truncation"]["any_truncated"] is False
+            assert "OPS" not in json.dumps(data)
+            assert [row["project_key"] for row in data["projects"]] == ["CORE", "NEWPROJ"]
+            assert data["projects"][0]["snapshot_count"] == 1
+            assert data["projects"][0]["latest_review_label"] == LABEL
+            assert data["projects"][0]["unreadable_snapshot_count"] == 0
+            assert data["projects"][1] == {
+                "project_key": "NEWPROJ",
+                "snapshot_count": 0,
+                "latest_review_label": None,
+                "latest_review_cutoff_at": None,
+                "unreadable_snapshot_count": 0,
+            }
+
+            # arguments: null works on list_accessible_projects too.
+            st, rpc = call("tok-scoped-new", params={"name": "list_accessible_projects", "arguments": None})
+            assert st == 200 and _result(rpc)["data"]["project_count"] == 2
+
+            # Cross-org organization_key fails closed with TENANT_MISMATCH.
+            st, rpc = call("tok-scoped-new", params={
+                "name": "list_accessible_projects",
+                "arguments": {"organization_key": "beta-org"},
+            })
+            assert st == 200 and _result(rpc)["error"]["code"] == "TENANT_MISMATCH"
+            assert "beta-org" not in json.dumps(rpc)
+
+            # Empty allowlist returns empty projects cleanly.
+            st, rpc = call("tok-empty", params={"name": "list_accessible_projects", "arguments": {}})
+            assert st == 200
+            empty_data = _result(rpc)["data"]
+            assert empty_data["access_scope"] == "PROJECT_SCOPED"
+            assert empty_data["project_count"] == 0
+            assert empty_data["projects"] == []
+            assert "OPS" not in json.dumps(empty_data) and "CORE" not in json.dumps(empty_data)
+
+            # Org-wide principal sees ALL_IN_ORG across disk projects in acme-org only.
+            st, rpc = call("tok-org", params={"name": "list_accessible_projects", "arguments": {}})
+            assert st == 200
+            org_data = _result(rpc)["data"]
+            assert org_data["access_scope"] == "ALL_IN_ORG"
+            assert [row["project_key"] for row in org_data["projects"]] == ["CORE", "OPS"]
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)

@@ -1,0 +1,5 @@
+interface:
+  display_name: "ORBIT Projects"
+  short_description: "List accessible projects and latest reviews"
+policy:
+  allow_implicit_invocation: false

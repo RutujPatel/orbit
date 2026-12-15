@@ -40,6 +40,12 @@ from shadow_orbit.v0_tools import OrbitV0Toolkit, _is_portfolio_project_key
 
 _DEFAULT_HTTP_VERSION = "2025-03-26"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_PORTFOLIO_READ_TOOLS = frozenset({
+    "get_review_summary",
+    "compare_review_periods",
+    "investigate_delivery_question",
+})
+_NO_PROJECT_READ_TOOLS = frozenset({"list_accessible_projects"})
 
 
 def _origin_host(value: str) -> tuple[str, str] | None:
@@ -91,6 +97,8 @@ class HttpAuthPrincipal:
                     raise ValueError("allowed_project_keys must be a collection.")
                 for key in self.allowed_project_keys:
                     validate_tenant_identifier(key, "project_key")
+                    if _is_portfolio_project_key(key):
+                        raise ValueError("Reserved portfolio key cannot appear in allowed_project_keys.")
                 object.__setattr__(self, "allowed_project_keys", frozenset(self.allowed_project_keys))
         except (TypeError, ValueError):
             raise ValueError("Invalid principal organization or project scope.") from None
@@ -197,6 +205,15 @@ class _PrincipalStore(LocalOrbitStore):
             key for key in super().list_projects(organization_key)
             if self._principal.can_access(key)
         ]
+
+    def accessible_project_scope(self, organization_key: str) -> tuple[str, list[str]]:
+        """Expose configured allowlist merged with disk projects solely for list_accessible_projects."""
+        if organization_key != self._principal.organization_key:
+            raise TenantIsolationError("Access denied.")
+        disk = self.list_projects(organization_key)
+        if self._principal.allowed_project_keys is None:
+            return "ALL_IN_ORG", disk
+        return "PROJECT_SCOPED", sorted(set(disk) | self._principal.allowed_project_keys)
 
 
 @dataclass(slots=True)
@@ -470,13 +487,13 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         self._send(HTTPStatus.OK, response, headers=headers)
 
     def _dispatch(self, message: Any, principal: HttpAuthPrincipal) -> dict[str, Any] | None:
+        params = message.get("params") if isinstance(message, dict) else None
+        tool_name = params.get("name") if isinstance(params, dict) else None
         if isinstance(message, dict):
             method = message.get("method")
             self.usage["rpc_method"] = method
             if method == "tools/call":
-                params = message.get("params")
-                name = params.get("name") if isinstance(params, dict) else None
-                self.usage["tool_name"] = name if isinstance(name, str) else "unknown"
+                self.usage["tool_name"] = tool_name if isinstance(tool_name, str) else "unknown"
         if isinstance(message, dict) and "id" in message:
             request_id = message["id"]
             if (
@@ -486,17 +503,28 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             ):
                 return _jsonrpc_error(None, -32600, "Invalid request ID.")
             if message.get("jsonrpc") == "2.0" and message.get("method") == "tools/call":
-                params = message.get("params")
                 args = params.get("arguments", {}) if isinstance(params, dict) else None
+                allow_no_project = tool_name in _NO_PROJECT_READ_TOOLS
                 if isinstance(args, dict):
                     if "organization_key" in args and args["organization_key"] != principal.organization_key:
                         return _tool_access_error(
                             message["id"], "TENANT_MISMATCH", "Tool call does not match the authenticated tenant.",
                         )
-                    if not principal.can_access(args.get("project_key")):
+                    project_key = args.get("project_key")
+                    allow_portfolio = (
+                        tool_name in _PORTFOLIO_READ_TOOLS
+                        and (project_key is None or _is_portfolio_project_key(project_key))
+                    )
+                    if not allow_no_project and not allow_portfolio and not principal.can_access(project_key):
                         return _tool_access_error(message["id"], "ACCESS_DENIED", "Project access denied.")
-                    self._usage_project(principal, args.get("project_key"))
-                elif args is None and not principal.can_access(None):
+                    if not allow_no_project:
+                        self._usage_project(principal, project_key)
+                elif (
+                    args is None
+                    and not allow_no_project
+                    and tool_name not in _PORTFOLIO_READ_TOOLS
+                    and not principal.can_access(None)
+                ):
                     return _tool_access_error(message["id"], "ACCESS_DENIED", "Project access denied.")
         toolkit = OrbitV0Toolkit(
             self.server.scoped_stores[id(principal)],

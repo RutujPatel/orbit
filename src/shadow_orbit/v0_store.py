@@ -718,6 +718,121 @@ class LocalOrbitStore:
         undated = datetime.min.replace(tzinfo=timezone.utc)
         return sorted(cutoffs, key=lambda label: (cutoffs[label] or undated, label))
 
+    def accessible_project_scope(
+        self,
+        organization_key: str,
+    ) -> tuple[Literal["ALL_IN_ORG", "PROJECT_SCOPED"], list[str]]:
+        """Return access scope label and sorted accessible project keys for an organization."""
+        return "ALL_IN_ORG", self.list_projects(organization_key)
+
+    def project_snapshot_metadata(
+        self,
+        organization_key: str,
+        project_key: str,
+    ) -> dict[str, Any]:
+        """Read lightweight snapshot counts and latest cutoff without SHA-256 hashing."""
+        org = validate_tenant_identifier(organization_key, "organization_key")
+        proj = validate_tenant_identifier(project_key, "project_key")
+        # Run _project_dir first so subclasses (e.g. _PrincipalStore) enforce authorization
+        # before any filesystem symlink checks.
+        proj_dir = self._project_dir(org, proj)
+        for ancestor in (
+            self._root / "orgs",
+            self._root / "orgs" / org,
+            self._root / "orgs" / org / "projects",
+            self._root / "orgs" / org / "projects" / proj,
+            proj_dir / "snapshots",
+        ):
+            if ancestor.is_symlink():
+                raise TenantIsolationError("Snapshot path component must not be a symlink.")
+
+        raw_snap_dir = proj_dir / "snapshots"
+        if not raw_snap_dir.exists():
+            return {
+                "snapshot_count": 0,
+                "latest_review_label": None,
+                "latest_review_cutoff_at": None,
+                "unreadable_snapshot_count": 0,
+            }
+        resolved_snap_dir = raw_snap_dir.resolve()
+        if not resolved_snap_dir.is_relative_to(proj_dir) or not resolved_snap_dir.is_dir():
+            raise TenantIsolationError("Resolved snapshots directory escapes project boundary.")
+
+        snapshot_count = 0
+        unreadable_snapshot_count = 0
+        latest_dated: tuple[datetime, str] | None = None
+        for entry in sorted(resolved_snap_dir.iterdir(), key=lambda p: p.name):
+            if entry.suffix != ".json":
+                continue
+            if entry.is_symlink():
+                unreadable_snapshot_count += 1
+                continue
+            try:
+                resolved_entry = entry.resolve()
+                if not resolved_entry.is_relative_to(resolved_snap_dir):
+                    unreadable_snapshot_count += 1
+                    continue
+                fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        unreadable_snapshot_count += 1
+                        continue
+                    with os.fdopen(fd, "rb") as handle:
+                        fd = -1
+                        raw_bytes = handle.read()
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+                envelope = json.loads(raw_bytes.decode("utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                unreadable_snapshot_count += 1
+                continue
+
+            if (
+                not isinstance(envelope, dict)
+                or envelope.get("organization_key") != org
+                or envelope.get("project_key") != proj
+                or envelope.get("review_label") != entry.stem
+                or not isinstance(envelope.get("projection"), dict)
+            ):
+                unreadable_snapshot_count += 1
+                continue
+
+            review_meta = envelope["projection"].get("review")
+            if review_meta is not None and not isinstance(review_meta, dict):
+                unreadable_snapshot_count += 1
+                continue
+            cutoff_raw = review_meta.get("review_cutoff_at") if isinstance(review_meta, dict) else None
+            cutoff_dt: datetime | None = None
+            if cutoff_raw is not None:
+                if not isinstance(cutoff_raw, str):
+                    unreadable_snapshot_count += 1
+                    continue
+                try:
+                    cutoff_dt = parse_aware_datetime(cutoff_raw, "review_cutoff_at").astimezone(
+                        timezone.utc
+                    )
+                except ValueError:
+                    unreadable_snapshot_count += 1
+                    continue
+
+            snapshot_count += 1
+            if cutoff_dt is not None and (
+                latest_dated is None or (cutoff_dt, entry.stem) > latest_dated
+            ):
+                latest_dated = (cutoff_dt, entry.stem)
+
+        return {
+            "snapshot_count": snapshot_count,
+            "latest_review_label": latest_dated[1] if latest_dated is not None else None,
+            "latest_review_cutoff_at": (
+                latest_dated[0].isoformat().replace("+00:00", "Z")
+                if latest_dated is not None
+                else None
+            ),
+            "unreadable_snapshot_count": unreadable_snapshot_count,
+        }
+
     # ── Append-Only Decisions & Commitments Ledger ──────────────────────
 
     def _derive_decision_origin(

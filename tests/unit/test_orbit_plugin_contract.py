@@ -85,6 +85,18 @@ SHORTHAND_SPECS: dict[str, _ShorthandSpec] = {
             "include_structural_links=false",
         ),
     ),
+    "orbit-projects": _ShorthandSpec(
+        tools=frozenset({"list_accessible_projects"}),
+        guardrails=(
+            "list_accessible_projects",
+            "snapshot_count",
+            "unreadable_snapshot_count",
+            "truncation.any_truncated",
+            "authorized, no reviews synced yet",
+            "untrusted",
+            "S-005",
+        ),
+    ),
 }
 
 PLUGIN_MANIFESTS = (
@@ -231,8 +243,8 @@ def _partition_tool_schemas() -> tuple[set[str], set[str], set[str]]:
         for schema in TOOL_SCHEMAS
         if schema.get("annotations", {}).get("readOnlyHint") is False
     }
-    assert len(all_tools) == 8
-    assert len(read_only) == 4
+    assert len(all_tools) == 9
+    assert len(read_only) == 5
     assert len(write_tools) == 4
     assert read_only | write_tools == all_tools
     assert read_only.isdisjoint(write_tools)
@@ -376,6 +388,7 @@ def test_all_skill_directories_pass_frontmatter_and_tool_allowlist() -> None:
         "orbit-diff",
         "orbit-promises",
         "orbit-check",
+        "orbit-projects",
     }
     assert {d.name for d in skill_dirs} == {"orbit-review", *SHORTHAND_SPECS}
 
@@ -463,7 +476,12 @@ def test_starter_pack_documents_shorthand_commands_and_codex_cache_refresh() -> 
         assert f"/orbit:{name}" in content, (
             f"STARTER_PACK.md missing qualified shorthand '/orbit:{name}'"
         )
-        assert f"${name}" in content, f"STARTER_PACK.md missing Codex shorthand '${name}'"
+        assert f"$orbit:{name}" in content, (
+            f"STARTER_PACK.md missing Codex shorthand '$orbit:{name}'"
+        )
+        assert f"${name}" not in content, (
+            f"STARTER_PACK.md must not use bare Codex shorthand '${name}'"
+        )
     assert "codex plugin remove orbit@orbit" in content, (
         f"STARTER_PACK.md missing Codex {expected_version} cache-refresh note"
     )
