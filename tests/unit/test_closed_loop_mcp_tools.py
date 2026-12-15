@@ -1,7 +1,7 @@
 """Synthetic TDD tests for closed-loop continuity MCP tools (S-005, S-024, S-026, S-027/S-032, S-033):
 - Tool 1: update_commitment_status
 - Tool 2: record_finding_disposition
-- Live stdio JSON-RPC server verification (8 tools)
+- Live stdio JSON-RPC server verification (9 tools)
 """
 
 from __future__ import annotations
@@ -649,7 +649,7 @@ class TestRecordFindingDisposition:
         assert pers_by_prior2[f_first]["prior_disposition"] == "DEFERRED"
 
 
-def test_live_stdio_jsonrpc_lists_8_tools_and_executes_both_closed_loop_tools(tmp_path: Path) -> None:
+def test_live_stdio_jsonrpc_lists_9_tools_and_executes_both_closed_loop_tools(tmp_path: Path) -> None:
     store_dir = tmp_path / "mcp_store"
     store = LocalOrbitStore(store_dir)
     _, snap1 = _seed_snapshot(

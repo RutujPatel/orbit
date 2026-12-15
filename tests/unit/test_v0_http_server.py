@@ -180,13 +180,16 @@ def test_get_review_summary_allows_null_arguments_for_scoped_principal(request_h
     assert "OPS" not in json.dumps(data)
 
 
-@pytest.mark.parametrize("tool_name", [
+_SINGLE_PROJECT_OR_WRITE_TOOLS = (
     "get_finding_evidence",
     "record_review_decision",
     "create_commitment",
     "update_commitment_status",
     "record_finding_disposition",
-])
+)
+
+
+@pytest.mark.parametrize("tool_name", _SINGLE_PROJECT_OR_WRITE_TOOLS)
 @pytest.mark.parametrize("project", ["ALL", "*", None, "__omit__", "OPS"])
 def test_single_project_and_write_tools_still_deny_portfolio_or_unauthorized(
     request_http, tool_name, project,
@@ -197,13 +200,7 @@ def test_single_project_and_write_tools_still_deny_portfolio_or_unauthorized(
     assert "OPS" not in json.dumps(result)
 
 
-@pytest.mark.parametrize("tool_name", [
-    "get_finding_evidence",
-    "record_review_decision",
-    "create_commitment",
-    "update_commitment_status",
-    "record_finding_disposition",
-])
+@pytest.mark.parametrize("tool_name", _SINGLE_PROJECT_OR_WRITE_TOOLS)
 def test_single_project_and_write_tools_deny_null_arguments(request_http, tool_name):
     status, _, raw = _rpc(request_http, "tools/call", {"name": tool_name, "arguments": None})
     assert status == 200
@@ -462,8 +459,10 @@ def test_project_snapshot_metadata_lightweight_ordering_and_safety(tmp_path, mon
     outside = tmp_path / "outside.json"
     outside.write_text((snap_dir / "a-late.json").read_text(encoding="utf-8"), encoding="utf-8")
     (snap_dir / "linked.json").symlink_to(outside)
+    # Non-regular directory named *.json is counted as unreadable rather than silently skipped.
+    (snap_dir / "dir-entry.json").mkdir()
 
-    # Confirm no monolith canonicalization/SHA-256 or load_review_snapshot call occurs.
+    # Confirm neither project_snapshot_metadata nor list_accessible_projects hashes or loads full snapshots.
     def _boom(*args, **kwargs):
         raise AssertionError("Lightweight metadata helper must not hash or load full snapshots.")
 
@@ -476,8 +475,14 @@ def test_project_snapshot_metadata_lightweight_ordering_and_safety(tmp_path, mon
         "snapshot_count": 2,
         "latest_review_label": "a-late",
         "latest_review_cutoff_at": "2026-03-27T18:00:00Z",
-        "unreadable_snapshot_count": 4,
+        "unreadable_snapshot_count": 5,
     }
+    listed = OrbitV0Toolkit(store).list_accessible_projects("acme-org")
+    assert listed["ok"] is True
+    assert listed["data"]["projects"] == [{
+        "project_key": "CORE",
+        **meta,
+    }]
 
     # Missing/unseeded project returns zeros.
     assert store.project_snapshot_metadata("acme-org", "UNSEEDED") == {
@@ -487,7 +492,7 @@ def test_project_snapshot_metadata_lightweight_ordering_and_safety(tmp_path, mon
         "unreadable_snapshot_count": 0,
     }
 
-    # Symlink snapshots directory fails closed with TenantIsolationError.
+    # Symlinked snapshots dir, project dir, orgs/<org>, and orgs/<org>/projects all fail closed.
     sym_proj_dir = store.root_dir / "orgs/acme-org/projects/SYMP"
     sym_proj_dir.mkdir(parents=True)
     outside_dir = tmp_path / "outside_snaps"
@@ -495,6 +500,22 @@ def test_project_snapshot_metadata_lightweight_ordering_and_safety(tmp_path, mon
     (sym_proj_dir / "snapshots").symlink_to(outside_dir)
     with pytest.raises(TenantIsolationError):
         store.project_snapshot_metadata("acme-org", "SYMP")
+
+    (store.root_dir / "orgs/acme-org/projects/SYMLINK_PROJ").symlink_to(
+        store.root_dir / "orgs/acme-org/projects/CORE"
+    )
+    with pytest.raises(TenantIsolationError):
+        store.project_snapshot_metadata("acme-org", "SYMLINK_PROJ")
+
+    (store.root_dir / "orgs/sym-org").symlink_to(store.root_dir / "orgs/acme-org")
+    with pytest.raises(TenantIsolationError):
+        store.project_snapshot_metadata("sym-org", "CORE")
+
+    sym_projects_org = store.root_dir / "orgs/sym-projects-org"
+    sym_projects_org.mkdir()
+    (sym_projects_org / "projects").symlink_to(store.root_dir / "orgs/acme-org/projects")
+    with pytest.raises(TenantIsolationError):
+        store.project_snapshot_metadata("sym-projects-org", "CORE")
 
 
 def test_project_snapshot_metadata_preserves_sha256_checks_on_reads(tmp_path):
@@ -519,10 +540,22 @@ def test_project_snapshot_metadata_preserves_sha256_checks_on_reads(tmp_path):
         store.load_review_snapshot("acme-org", "CORE", LABEL)
     with pytest.raises(OrbitStoreIntegrityError):
         store.list_review_labels("acme-org", "CORE")
+    summary_res = OrbitV0Toolkit(store).get_review_summary(
+        organization_key="acme-org", project_key="CORE", review_label=LABEL,
+    )
+    assert summary_res["ok"] is False
+    assert summary_res["error"]["code"] == "INTEGRITY_ERROR"
 
 
 def test_list_accessible_projects_scoped_unseeded_empty_and_cross_tenant(store):
-    from shadow_orbit.v0_http_server import HttpAuthPrincipal, HttpServerConfig, create_server
+    from shadow_orbit.v0_http_server import (
+        HttpAuthPrincipal,
+        HttpServerConfig,
+        create_server,
+    )
+
+    with pytest.raises(ValueError):
+        HttpAuthPrincipal("bad-all", "acme-org", "tok-bad", frozenset({"ALL"}))
 
     config = HttpServerConfig(principals=(
         HttpAuthPrincipal("scoped-with-new", "acme-org", "tok-scoped-new", frozenset({"CORE", "NEWPROJ"})),

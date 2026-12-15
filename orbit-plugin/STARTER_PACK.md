@@ -78,7 +78,7 @@ Run common read-only workflows with one command (freeform prompts and all `S-005
 | `/orbit-diff` (or `/orbit:orbit-diff`) | `$orbit:orbit-diff` | `[prior] [current] [project]` | Compare review periods via `compare_review_periods` (auto-discovers `prior_review_label` via `get_review_summary` when omitted). |
 | `/orbit-promises` (or `/orbit:orbit-promises`) | `$orbit:orbit-promises` | `[project] [review]` | List open, overdue, and carried-forward commitments via `get_review_summary`. |
 | `/orbit-check` (or `/orbit:orbit-check`) | `$orbit:orbit-check` | `<finding_id \| issue \| PR> [project] [review]` | Verify finding provenance (`get_finding_evidence`) or run a bounded lookup (`investigate_delivery_question`). |
-| `/orbit-projects` (or `/orbit:orbit-projects`) | `$orbit:orbit-projects` | *(none)* | List accessible projects, snapshot counts, and latest dated review cutoff via `list_accessible_projects`. |
+| `/orbit-projects` (or `/orbit:orbit-projects`) | `$orbit:orbit-projects` | `[org]` | List accessible projects, snapshot counts, and latest dated review cutoff via `list_accessible_projects`. |
 
 ---
 

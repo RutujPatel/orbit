@@ -97,6 +97,8 @@ class HttpAuthPrincipal:
                     raise ValueError("allowed_project_keys must be a collection.")
                 for key in self.allowed_project_keys:
                     validate_tenant_identifier(key, "project_key")
+                    if _is_portfolio_project_key(key):
+                        raise ValueError("Reserved portfolio key cannot appear in allowed_project_keys.")
                 object.__setattr__(self, "allowed_project_keys", frozenset(self.allowed_project_keys))
         except (TypeError, ValueError):
             raise ValueError("Invalid principal organization or project scope.") from None
@@ -204,11 +206,14 @@ class _PrincipalStore(LocalOrbitStore):
             if self._principal.can_access(key)
         ]
 
-    def accessible_project_allowlist(self, organization_key: str) -> frozenset[str] | None:
-        """Expose the caller's configured allowlist solely for list_accessible_projects."""
+    def accessible_project_scope(self, organization_key: str) -> tuple[str, list[str]]:
+        """Expose configured allowlist merged with disk projects solely for list_accessible_projects."""
         if organization_key != self._principal.organization_key:
             raise TenantIsolationError("Access denied.")
-        return self._principal.allowed_project_keys
+        disk = self.list_projects(organization_key)
+        if self._principal.allowed_project_keys is None:
+            return "ALL_IN_ORG", disk
+        return "PROJECT_SCOPED", sorted(set(disk) | self._principal.allowed_project_keys)
 
 
 @dataclass(slots=True)
@@ -482,13 +487,13 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         self._send(HTTPStatus.OK, response, headers=headers)
 
     def _dispatch(self, message: Any, principal: HttpAuthPrincipal) -> dict[str, Any] | None:
+        params = message.get("params") if isinstance(message, dict) else None
+        tool_name = params.get("name") if isinstance(params, dict) else None
         if isinstance(message, dict):
             method = message.get("method")
             self.usage["rpc_method"] = method
             if method == "tools/call":
-                params = message.get("params")
-                name = params.get("name") if isinstance(params, dict) else None
-                self.usage["tool_name"] = name if isinstance(name, str) else "unknown"
+                self.usage["tool_name"] = tool_name if isinstance(tool_name, str) else "unknown"
         if isinstance(message, dict) and "id" in message:
             request_id = message["id"]
             if (
@@ -498,16 +503,14 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             ):
                 return _jsonrpc_error(None, -32600, "Invalid request ID.")
             if message.get("jsonrpc") == "2.0" and message.get("method") == "tools/call":
-                params = message.get("params")
-                tool_name = params.get("name") if isinstance(params, dict) else None
                 args = params.get("arguments", {}) if isinstance(params, dict) else None
+                allow_no_project = tool_name in _NO_PROJECT_READ_TOOLS
                 if isinstance(args, dict):
                     if "organization_key" in args and args["organization_key"] != principal.organization_key:
                         return _tool_access_error(
                             message["id"], "TENANT_MISMATCH", "Tool call does not match the authenticated tenant.",
                         )
                     project_key = args.get("project_key")
-                    allow_no_project = tool_name in _NO_PROJECT_READ_TOOLS
                     allow_portfolio = (
                         tool_name in _PORTFOLIO_READ_TOOLS
                         and (project_key is None or _is_portfolio_project_key(project_key))
@@ -518,7 +521,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                         self._usage_project(principal, project_key)
                 elif (
                     args is None
-                    and tool_name not in _NO_PROJECT_READ_TOOLS
+                    and not allow_no_project
                     and tool_name not in _PORTFOLIO_READ_TOOLS
                     and not principal.can_access(None)
                 ):

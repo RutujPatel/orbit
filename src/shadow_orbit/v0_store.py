@@ -718,6 +718,13 @@ class LocalOrbitStore:
         undated = datetime.min.replace(tzinfo=timezone.utc)
         return sorted(cutoffs, key=lambda label: (cutoffs[label] or undated, label))
 
+    def accessible_project_scope(
+        self,
+        organization_key: str,
+    ) -> tuple[Literal["ALL_IN_ORG", "PROJECT_SCOPED"], list[str]]:
+        """Return access scope label and sorted accessible project keys for an organization."""
+        return "ALL_IN_ORG", self.list_projects(organization_key)
+
     def project_snapshot_metadata(
         self,
         organization_key: str,
@@ -726,13 +733,20 @@ class LocalOrbitStore:
         """Read lightweight snapshot counts and latest cutoff without SHA-256 hashing."""
         org = validate_tenant_identifier(organization_key, "organization_key")
         proj = validate_tenant_identifier(project_key, "project_key")
-        raw_proj_dir = self._root / "orgs" / org / "projects" / proj
-        if raw_proj_dir.is_symlink():
-            raise TenantIsolationError("Project directory must not be a symlink.")
+        # Run _project_dir first so subclasses (e.g. _PrincipalStore) enforce authorization
+        # before any filesystem symlink checks.
         proj_dir = self._project_dir(org, proj)
+        for ancestor in (
+            self._root / "orgs",
+            self._root / "orgs" / org,
+            self._root / "orgs" / org / "projects",
+            self._root / "orgs" / org / "projects" / proj,
+            proj_dir / "snapshots",
+        ):
+            if ancestor.is_symlink():
+                raise TenantIsolationError("Snapshot path component must not be a symlink.")
+
         raw_snap_dir = proj_dir / "snapshots"
-        if raw_snap_dir.is_symlink():
-            raise TenantIsolationError("Snapshots directory must not be a symlink.")
         if not raw_snap_dir.exists():
             return {
                 "snapshot_count": 0,
@@ -746,7 +760,7 @@ class LocalOrbitStore:
 
         snapshot_count = 0
         unreadable_snapshot_count = 0
-        best: tuple[datetime, str] | None = None
+        latest_dated: tuple[datetime, str] | None = None
         for entry in sorted(resolved_snap_dir.iterdir(), key=lambda p: p.name):
             if entry.suffix != ".json":
                 continue
@@ -758,9 +772,10 @@ class LocalOrbitStore:
                 if not resolved_entry.is_relative_to(resolved_snap_dir):
                     unreadable_snapshot_count += 1
                     continue
-                fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW)
+                fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 try:
                     if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        unreadable_snapshot_count += 1
                         continue
                     with os.fdopen(fd, "rb") as handle:
                         fd = -1
@@ -802,14 +817,18 @@ class LocalOrbitStore:
                     continue
 
             snapshot_count += 1
-            if cutoff_dt is not None and (best is None or (cutoff_dt, entry.stem) > best):
-                best = (cutoff_dt, entry.stem)
+            if cutoff_dt is not None and (
+                latest_dated is None or (cutoff_dt, entry.stem) > latest_dated
+            ):
+                latest_dated = (cutoff_dt, entry.stem)
 
         return {
             "snapshot_count": snapshot_count,
-            "latest_review_label": best[1] if best is not None else None,
+            "latest_review_label": latest_dated[1] if latest_dated is not None else None,
             "latest_review_cutoff_at": (
-                best[0].isoformat().replace("+00:00", "Z") if best is not None else None
+                latest_dated[0].isoformat().replace("+00:00", "Z")
+                if latest_dated is not None
+                else None
             ),
             "unreadable_snapshot_count": unreadable_snapshot_count,
         }

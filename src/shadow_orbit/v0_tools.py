@@ -1635,15 +1635,7 @@ class OrbitV0Toolkit:
         assert resolved_org is not None
         organization_key = resolved_org
         try:
-            allowlist_fn = getattr(self._store, "accessible_project_allowlist", None)
-            allowlist = allowlist_fn(organization_key) if callable(allowlist_fn) else None
-            disk_projects = set(self._store.list_projects(organization_key))
-            if allowlist is not None:
-                access_scope = "PROJECT_SCOPED"
-                project_keys = sorted(disk_projects | set(allowlist))
-            else:
-                access_scope = "ALL_IN_ORG"
-                project_keys = sorted(disk_projects)
+            access_scope, project_keys = self._store.accessible_project_scope(organization_key)
         except Exception as exc:
             return self._map_store_error(exc, organization_key=organization_key)
 
