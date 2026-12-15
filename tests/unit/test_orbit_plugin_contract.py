@@ -20,6 +20,96 @@ SKILL_PATH = SKILLS_ROOT / "orbit-review" / "SKILL.md"
 STARTER_PACK_PATH = PLUGIN_ROOT / "STARTER_PACK.md"
 EXPECTED_ENDPOINT = "https://35-209-139-82.sslip.io/mcp"
 EXPECTED_BRIEF_URL = "https://35-209-139-82.sslip.io/brief/CORE/2026-W12"
+EMOJI_PATTERN = re.compile(r"[\U0001F000-\U0001F2FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+EXECUTIVE_STATUS_TAGS: tuple[str, ...] = (
+    "**Past due**",
+    "**Blocked**",
+    "**Stuck**",
+    "**Mismatch**",
+    "**Note**",
+    "**Resolved**",
+    "**Unverified**",
+    "**Warning**",
+    "**Open**",
+)
+_SHARED_FORMAT_TERMS: tuple[str, ...] = (
+    "**Bottom line:**",
+    ">= 2",
+    "4 columns",
+    "omit",
+    "---",
+    "italic",
+    "zero emojis",
+)
+SHORTHAND_FORMAT_TERMS: dict[str, tuple[str, ...]] = {
+    "orbit-brief": (
+        *_SHARED_FORMAT_TERMS,
+        "## <Scope> · <Review Label>",
+        "only project in the portfolio review",
+        "project key",
+        "bullet",
+        "**Past due**",
+        "**Blocked**",
+        "**Stuck**",
+        "**Mismatch**",
+        "**Note**",
+        "**Open**",
+        "**Warning**",
+        "no double rules",
+    ),
+    "orbit-promises": (
+        *_SHARED_FORMAT_TERMS,
+        "## <Scope> · <Review Label>",
+        "only project in the portfolio review",
+        "project key",
+        "bullet",
+        "**Past due**",
+        "**Open**",
+        "**Warning**",
+        "No open commitments.",
+        "no double rules",
+    ),
+    "orbit-diff": (
+        *_SHARED_FORMAT_TERMS,
+        "## <Scope> · <Prior> → <Current>",
+        "only project in the portfolio review",
+        "project key",
+        "bullet",
+        "**Resolved**",
+        "**Unverified**",
+        "separate from resolved",
+        "**Stuck**",
+        "**Past due**",
+        "**Blocked**",
+        "**Mismatch**",
+        "**Note**",
+        "**Warning**",
+        "no double rules",
+    ),
+    "orbit-check": (
+        *_SHARED_FORMAT_TERMS,
+        "## <Target> · <Review Label>",
+        "## <Target>",
+        "project key",
+        "bullet",
+        "**Resolved**",
+        "**Mismatch**",
+        "**Note**",
+        "**Unverified**",
+        "**Warning**",
+        "Audit details",
+        "no double rules",
+    ),
+    "orbit-projects": (
+        *_SHARED_FORMAT_TERMS,
+        "## Accessible Projects · <Org>",
+        "bullet",
+        "**Open**",
+        "**Warning**",
+        "authorized, no reviews synced yet",
+        "no double rules",
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -593,6 +683,56 @@ def test_orbit_diff_reuses_step1_summary_for_enrichment() -> None:
     assert "only" in steps_section and "both" in steps_section and "explicitly" in steps_section
     assert "skipped step 1" in steps_section
     assert "never invent" in steps_section
+
+
+def test_all_skills_are_emoji_free() -> None:
+    skill_files = sorted(SKILLS_ROOT.glob("*/SKILL.md"))
+    assert len(skill_files) == 6
+    for path in skill_files:
+        text = path.read_text(encoding="utf-8")
+        match = EMOJI_PATTERN.search(text)
+        assert match is None, (
+            f"Unexpected emoji codepoint U+{ord(match.group(0)):04X} in {path.relative_to(ROOT)}"
+        )
+
+
+def test_orbit_review_executive_one_pager_layout() -> None:
+    _, body = _parse_frontmatter(SKILL_PATH.read_text(encoding="utf-8"))
+    fmt = _extract_markdown_section(body, "## Executive One-Pager Format")
+    for expected in (
+        "## <Scope> · <Review Label>",
+        "## All Projects · <Review Label>",
+        "## <Scope> · <Prior> → <Current>",
+        "## Accessible Projects · <Org>",
+        "only project in the portfolio review",
+        "**Bottom line:**",
+        "**Confirm to record:**",
+        *EXECUTIVE_STATUS_TAGS,
+        ">= 2",
+        "4 columns",
+        "multi-project",
+        "project key",
+        "1",
+        "bullet",
+        "---",
+        "no double rules",
+        "italic",
+        "zero emojis",
+    ):
+        assert expected in fmt, f"orbit-review format section missing {expected!r}"
+    write_gate = _extract_markdown_section(body, "## Human-Confirmed Write Gate (`S-005` & `S-026`)")
+    assert "**Confirm to record:**" in write_gate
+    assert "---" in write_gate
+    assert "idempotency_key" in write_gate
+
+
+def test_shorthand_executive_one_pager_layouts() -> None:
+    assert set(SHORTHAND_FORMAT_TERMS) == set(SHORTHAND_SPECS)
+    for name, expected_terms in SHORTHAND_FORMAT_TERMS.items():
+        _, body = _parse_frontmatter((SKILLS_ROOT / name / "SKILL.md").read_text(encoding="utf-8"))
+        fmt = _extract_markdown_section(body, "## Executive One-Pager Format")
+        for term in expected_terms:
+            assert term in fmt, f"{name}/SKILL.md format section missing {term!r}"
 
 
 def test_starter_pack_covers_labs_codex_auth_and_curl_fallback() -> None:
