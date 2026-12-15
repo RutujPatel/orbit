@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shadow-orbit"
-version = "0.1.0"
+version = "0.2.0"
 description = "Deterministic acceptance engine for the Shadow ORBIT experiment."
 requires-python = ">=3.13"
 dependencies = []

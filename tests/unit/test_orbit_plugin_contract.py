@@ -473,6 +473,11 @@ def test_plugin_metadata_and_version_alignment() -> None:
     ):
         marketplace = _load_json(path)
         assert marketplace.get("name") == "orbit"
+        metadata = marketplace.get("metadata")
+        if isinstance(metadata, dict) and "version" in metadata:
+            assert metadata["version"] == expected_version, (
+                f"{path.relative_to(ROOT)} metadata.version must match {expected_version}"
+            )
         entries = [row for row in marketplace.get("plugins", []) if row.get("name") == "orbit"]
         assert len(entries) == 1, f"Expected single 'orbit' entry in {path.relative_to(ROOT)}"
         assert entries[0].get("version") == expected_version
