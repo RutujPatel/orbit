@@ -21,6 +21,7 @@ STARTER_PACK_PATH = PLUGIN_ROOT / "STARTER_PACK.md"
 EXPECTED_ENDPOINT = "https://35-209-139-82.sslip.io/mcp"
 EXPECTED_BRIEF_URL = "https://35-209-139-82.sslip.io/brief/CORE/2026-W12"
 EMOJI_PATTERN = re.compile(r"[\U0001F000-\U0001F2FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+LIST_PREFIXED_TABLE_PATTERN = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+\|", flags=re.MULTILINE)
 EXECUTIVE_STATUS_TAGS: tuple[str, ...] = (
     "**Past due**",
     "**Blocked**",
@@ -36,6 +37,10 @@ _SCOPE_REVIEW_HEADER = "## <Scope> · <Review Label>"
 _SCOPE_DIFF_HEADER = "## <Scope> · <Prior> → <Current>"
 _ACCESSIBLE_PROJECTS_HEADER = "## Accessible Projects · <Org>"
 _SINGLE_PROJECT_HEADER_PROHIBITION = 'never write `"only project in the portfolio review"`'
+_FLUSH_LEFT_TABLE_RULE = (
+    "Always place Markdown tables flush-left with a blank line before and after"
+    "—never prefix or indent a table with `- ` or any list marker."
+)
 _SHARED_FORMAT_TERMS: tuple[str, ...] = (
     "**Bottom line:**",
     ">= 2",
@@ -48,6 +53,7 @@ _SHARED_FORMAT_TERMS: tuple[str, ...] = (
     "no double rules",
     "italic",
     "zero emojis",
+    _FLUSH_LEFT_TABLE_RULE,
 )
 
 
@@ -708,6 +714,17 @@ def test_all_skills_are_emoji_free() -> None:
         match = EMOJI_PATTERN.search(text)
         assert match is None, (
             f"Unexpected emoji codepoint U+{ord(match.group(0)):04X} in {path.relative_to(ROOT)}"
+        )
+
+
+def test_all_skills_avoid_list_prefixed_markdown_tables() -> None:
+    skill_files = sorted(SKILLS_ROOT.glob("*/SKILL.md"))
+    assert len(skill_files) == 6
+    for path in skill_files:
+        text = path.read_text(encoding="utf-8")
+        match = LIST_PREFIXED_TABLE_PATTERN.search(text)
+        assert match is None, (
+            f"List-prefixed Markdown table found in {path.relative_to(ROOT)}: {match.group(0)!r}"
         )
 
 

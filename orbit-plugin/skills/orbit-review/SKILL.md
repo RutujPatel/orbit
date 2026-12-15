@@ -86,6 +86,8 @@ Structure replies for 3-second scanning with **zero emojis** (restrained bold pl
 - **Adaptive list layout:** For `>= 2` items, render a compact Markdown table with at most 4 columns built strictly from returned fields only (omit any column that would be empty across all rows rather than padding with `"—"` or inventing fields; in multi-project tables with `> 1` project, keep the project key inside those 4 columns when returned on each row—prepared commitments and `pull_request_summaries` may omit `project_key`, so never guess it). For `1` item, render one tight bullet. For `0` items, use a single plain empty-state line.
 - **Single footer separator:** End with one `---` rule followed by a single compact italicized freshness/exception line (no double rules). In `orbit-check`, place **Audit details** and that italicized freshness/out-of-band line together below the single `---` rule.
 
+Always place Markdown tables flush-left with a blank line before and after—never prefix or indent a table with `- ` or any list marker.
+
 ## Human-Confirmed Write Gate (`S-005` & `S-026`)
 
 All four write tools (`record_review_decision`, `create_commitment`, `update_commitment_status`, `record_finding_disposition`) are governed by strict two-step human confirmation (`S-005`) and idempotency (`S-026`):
