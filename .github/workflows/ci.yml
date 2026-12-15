@@ -62,13 +62,10 @@ jobs:
               exit 0
             fi
           fi
-          if ! git cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
-            echo "Skipping scoped ruff check: base ref ${BASE_REF} is unavailable."
-            exit 0
-          fi
-          mapfile -d '' -t changed_py < <(
-            git diff -z --name-only --diff-filter=ACMR "${BASE_REF}...HEAD" -- '*.py'
-          )
+          diff_out="$(mktemp)"
+          trap 'rm -f "$diff_out"' EXIT
+          git diff -z --name-only --diff-filter=ACMR "${BASE_REF}...HEAD" -- '*.py' > "$diff_out"
+          mapfile -d '' -t changed_py < "$diff_out"
           if (( ${#changed_py[@]} == 0 )); then
             echo "No changed Python files to lint."
             exit 0
