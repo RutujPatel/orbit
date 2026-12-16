@@ -662,3 +662,76 @@ def test_oauth_token_rejected_when_oauth_disabled(store: LocalOrbitStore) -> Non
         finally:
             server.shutdown()
             worker.join(timeout=5)
+
+
+def test_oauth_authorize_null_origin_and_callback_no_referrer(store: LocalOrbitStore) -> None:
+    auth_store = LocalAuthStore(store.root_dir)
+    auth_store.bootstrap_admin("acme-org", "alice")
+    pw = "alice-oauth-origin-pass-123"
+    auth_store.set_member_password("acme-org", "alice", pw, actor="alice")
+    oauth_store = LocalOAuthStore(store.root_dir)
+    client_rec, _ = oauth_store.register_client(
+        {"client_name": "CLI", "redirect_uris": [REDIRECT_URI]},
+    )
+    assert client_rec is not None
+    client_id = client_rec.client_id
+
+    cfg = HttpServerConfig(principals=(), allow_empty_principals=True, oauth_issuer="http://127.0.0.1:8080")
+    with create_server(store, cfg, port=0) as server:
+        server.config = HttpServerConfig(
+            principals=(), allow_empty_principals=True, oauth_issuer=f"http://127.0.0.1:{server.server_port}",
+        )
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        try:
+            q = {
+                "client_id": client_id,
+                "redirect_uri": REDIRECT_URI,
+                "response_type": "code",
+                "code_challenge": CHALLENGE,
+                "code_challenge_method": "S256",
+                "state": "st1",
+            }
+            st, hdrs, page = _req(server.server_port, "GET", f"/oauth/authorize?{urlencode(q)}")
+            assert st == 200 and hdrs["referrer-policy"] == "same-origin"
+            pre_sid = _extract_cookie(hdrs)
+            pre_csrf = _extract_csrf(page)
+            login_body = urlencode({
+                **q, "csrf_token": pre_csrf, "action": "login",
+                "organization_key": "acme-org", "principal_id": "alice", "password": pw,
+            })
+
+            for bad_sfs in (None, "cross-site", "same-site", "none"):
+                bad_h = {"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Cookie": f"orbit_session={pre_sid}"}
+                if bad_sfs is not None:
+                    bad_h["Sec-Fetch-Site"] = bad_sfs
+                st, _, _ = _req(server.server_port, "POST", "/oauth/authorize", body=login_body, headers=bad_h)
+                assert st == 403, bad_sfs
+
+            st, lhdrs, consent_page = _req(
+                server.server_port, "POST", "/oauth/authorize", body=login_body,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": "null",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Cookie": f"orbit_session={pre_sid}",
+                },
+            )
+            assert st == 200 and lhdrs["referrer-policy"] == "same-origin"
+            auth_sid = _extract_cookie(lhdrs)
+            auth_csrf = _extract_csrf(consent_page)
+            pairs = [(k, v) for k, v in q.items()] + [("csrf_token", auth_csrf), ("action", "approve"), ("scope_choice", "orbit:read")]
+            st, redir_hdrs, _ = _req(
+                server.server_port, "POST", "/oauth/authorize", body=urlencode(pairs),
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": "null",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Cookie": f"orbit_session={auth_sid}",
+                },
+            )
+            assert st == 303 and redir_hdrs["referrer-policy"] == "no-referrer"
+            assert parse_qs(urlsplit(redir_hdrs["location"]).query)["state"] == ["st1"]
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)

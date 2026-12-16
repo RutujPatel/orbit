@@ -272,6 +272,8 @@ class HttpServerConfig:
     def permits_origin(self, value: str) -> bool:
         if self.allowed_origins is not None:
             return value in self.allowed_origins
+        if self.oauth_issuer is not None and value == self.oauth_issuer.origin:
+            return True
         origin = _origin_host(value)
         return origin is not None and origin[0] == "http" and origin[1] in _LOOPBACK_HOSTS
 
@@ -863,14 +865,23 @@ class _OrbitHandler(BaseHTTPRequestHandler):
     def _check_browser_same_origin(self, issuer: OAuthIssuer) -> bool:
         origins = self.headers.get_all("Origin", [])
         if origins:
-            return len(origins) == 1 and origins[0] == issuer.origin
+            if len(origins) != 1:
+                return False
+            if origins[0] == issuer.origin:
+                return True
+            if origins[0] == "null":
+                sfs = self.headers.get_all("Sec-Fetch-Site", [])
+                return len(sfs) == 1 and sfs[0] == "same-origin"
+            return False
         referers = self.headers.get_all("Referer", [])
         if len(referers) == 1:
             parts = urlsplit(referers[0])
             origin_tuple = _origin_host(f"{parts.scheme}://{parts.netloc}")
-            if origin_tuple is not None and f"{parts.scheme}://{parts.netloc}" == issuer.origin:
-                return True
-        return False
+            return origin_tuple is not None and f"{parts.scheme}://{parts.netloc}" == issuer.origin
+        if len(referers) > 1:
+            return False
+        sfs = self.headers.get_all("Sec-Fetch-Site", [])
+        return len(sfs) == 1 and sfs[0] == "same-origin"
 
     def _send_html(
         self,
