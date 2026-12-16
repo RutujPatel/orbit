@@ -40,9 +40,17 @@ _SYNC_FIELDS = (
 _COMMON = ("ok", "error_code", "latency_ms")
 _ENUMS = {
     "method": ({"GET", "POST", "DELETE", "PUT", "PATCH", "OPTIONS", "HEAD"}, "unknown"),
-    "endpoint": ({"/healthz", "/mcp", "/brief", "/admin", "/.well-known", "/oauth"}, "/other"),
+    "endpoint": ({"/healthz", "/mcp", "/brief", "/admin", "/.well-known", "/oauth", "/app"}, "/other"),
     "rpc_method": (
-        {"initialize", "ping", "tools/list", "tools/call", "notifications/initialized"},
+        {
+            "initialize",
+            "ping",
+            "tools/list",
+            "tools/call",
+            "resources/list",
+            "resources/read",
+            "notifications/initialized",
+        },
         "unknown",
     ),
     "tool_name": ({tool["name"] for tool in TOOL_SCHEMAS}, "unknown"),

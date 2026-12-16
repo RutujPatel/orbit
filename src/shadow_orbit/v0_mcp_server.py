@@ -17,6 +17,13 @@ from typing import Any, TextIO
 from shadow_orbit import __version__
 from shadow_orbit.v0_store import LocalOrbitStore
 from shadow_orbit.v0_tools import TOOL_SCHEMAS, OrbitV0Toolkit
+from shadow_orbit.v0_ui import (
+    MCP_APP_MIME_TYPE,
+    MCP_UI_EXTENSION_ID,
+    attach_tool_ui_meta,
+    list_mcp_ui_resources,
+    read_mcp_ui_resource,
+)
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
@@ -92,7 +99,13 @@ def handle_jsonrpc_message(
             req_id,
             {
                 "protocolVersion": negotiated_version,
-                "capabilities": {"tools": {"listChanged": False}},
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"listChanged": False},
+                    "extensions": {
+                        MCP_UI_EXTENSION_ID: {"mimeTypes": [MCP_APP_MIME_TYPE]},
+                    },
+                },
                 "serverInfo": SERVER_INFO,
             },
         )
@@ -101,7 +114,21 @@ def handle_jsonrpc_message(
         return _jsonrpc_result(req_id, {})
 
     if method == "tools/list":
-        return _jsonrpc_result(req_id, {"tools": TOOL_SCHEMAS})
+        return _jsonrpc_result(req_id, {"tools": attach_tool_ui_meta(TOOL_SCHEMAS)})
+
+    if method == "resources/list":
+        return _jsonrpc_result(req_id, {"resources": list_mcp_ui_resources()})
+
+    if method == "resources/read":
+        if not isinstance(params, dict):
+            return _jsonrpc_error(req_id, -32602, "Invalid params: expected object.")
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri:
+            return _jsonrpc_error(req_id, -32602, "Invalid params: resource 'uri' must be a non-empty string.")
+        item = read_mcp_ui_resource(uri)
+        if item is None:
+            return _jsonrpc_error(req_id, -32002, f"Resource not found: {uri!r}.")
+        return _jsonrpc_result(req_id, {"contents": [item]})
 
     if method == "tools/call":
         if not isinstance(params, dict):
