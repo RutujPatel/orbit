@@ -6,19 +6,15 @@ import hmac
 import html
 from http import HTTPStatus
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote
 
 from shadow_orbit.v0_auth import (
-    _UNSET,
-    DEFAULT_AUDIT_LIMIT,
-    MAX_AUDIT_LIMIT,
     AuthIntegrityError,
-    AuthStoreError,
     AuthValidationError,
     validate_principal_id,
 )
-from shadow_orbit.v0_oauth import OAuthIssuer, validate_redirect_uri
-from shadow_orbit.v0_tools import OrbitV0Toolkit
+from shadow_orbit.v0_oauth import OAuthIssuer
+from shadow_orbit.v0_tools import OrbitV0Toolkit, _is_portfolio_project_key
 
 MCP_APP_MIME_TYPE = "text/html;profile=mcp-app"
 MCP_UI_EXTENSION_ID = "io.modelcontextprotocol/ui"
@@ -39,6 +35,28 @@ def build_csp_header(*, strict_app: bool = False, form_action_extra: str | None 
     )
 
 
+def _send_security_headers(
+    handler: Any,
+    status: HTTPStatus,
+    csp: str,
+    *,
+    error_code: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> None:
+    handler.close_connection = True
+    handler._log_response(status, {"error": error_code} if error_code else None)
+    handler.send_response(status)
+    handler.send_header("X-Request-Id", handler.request_id)
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Pragma", "no-cache")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("X-Frame-Options", "DENY")
+    handler.send_header("Referrer-Policy", "no-referrer")
+    handler.send_header("Content-Security-Policy", csp)
+    for key, value in (headers or {}).items():
+        handler.send_header(key, value)
+
+
 def send_html_response(
     handler: Any,
     status: HTTPStatus,
@@ -52,20 +70,12 @@ def send_html_response(
     """Shared security-header HTML responder reused by OAuth pages and /app."""
     content = body_html.encode("utf-8")
     csp = build_csp_header(strict_app=strict_app, form_action_extra=form_action_extra)
-    handler.close_connection = True
-    handler._log_response(status, {"error": error_code} if error_code else None)
-    handler.send_response(status)
-    handler.send_header("X-Request-Id", handler.request_id)
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("Pragma", "no-cache")
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    handler.send_header("X-Frame-Options", "DENY")
-    handler.send_header("Referrer-Policy", "no-referrer")
-    handler.send_header("Content-Security-Policy", csp)
-    handler.send_header("Content-Type", "text/html; charset=utf-8")
-    handler.send_header("Content-Length", str(len(content)))
-    for key, value in (headers or {}).items():
-        handler.send_header(key, value)
+    merged = {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": str(len(content)),
+        **(headers or {}),
+    }
+    _send_security_headers(handler, status, csp, error_code=error_code, headers=merged)
     handler.end_headers()
     handler.wfile.write(content)
 
@@ -92,17 +102,15 @@ _MCP_APP_CSS = (
     ".empty{color:var(--muted);padding:10px 0}"
 )
 
-_MCP_APP_SCRIPT_COMMON = r"""
-(function(){
-  const KIND = document.body.dataset.view;
-  const root = document.getElementById("root");
+_SHARED_RENDER_JS = r"""
   const TAG_MAP = {
     OVERDUE_HIGH_PRIORITY: "Past due",
-    BLOCKED_WORK: "Blocked",
+    BLOCKED_HIGH_PRIORITY: "Blocked",
     STALLED_WORK: "Stuck",
-    CROSS_SOURCE_MISMATCH: "Mismatch",
-    INSUFFICIENT_EVIDENCE: "Unverified",
-    CLOSED_WITH_LATER_CODE_ACTIVITY: "Note"
+    "ORBIT-XB-01": "Mismatch",
+    "ORBIT-XB-02": "Mismatch",
+    "ORBIT-XB-03": "Note",
+    INSUFFICIENT_EVIDENCE: "Unverified"
   };
   function el(tag, attrs, ...children){
     const node = document.createElement(tag);
@@ -110,6 +118,10 @@ _MCP_APP_SCRIPT_COMMON = r"""
       for(const [k, v] of Object.entries(attrs)){
         if(v === null || v === undefined || v === false) continue;
         if(k === "className") node.className = String(v);
+        else if(k === "checked") node.checked = Boolean(v);
+        else if(k === "disabled") node.disabled = Boolean(v);
+        else if(k === "value") node.value = String(v);
+        else if(k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
         else if(k === "href"){
           try {
             const u = new URL(String(v));
@@ -128,80 +140,177 @@ _MCP_APP_SCRIPT_COMMON = r"""
     }
     return node;
   }
-  function clear(){
-    while(root.firstChild) root.removeChild(root.firstChild);
+  function clear(node){
+    while(node.firstChild) node.removeChild(node.firstChild);
   }
   function tagLabel(f){
-    const code = f.finding_type || f.rule_id || f.category || "";
-    return TAG_MAP[code] || (f.status_label ? String(f.status_label) : "Warning");
+    if(!f || typeof f !== "object") return "Warning";
+    if(f.sufficiency === "INSUFFICIENT_EVIDENCE") return TAG_MAP.INSUFFICIENT_EVIDENCE;
+    const cands = [];
+    if(typeof f.rule === "string" && f.rule){
+      for(const part of f.rule.split(",")) cands.push(part.trim());
+    }
+    if(typeof f.rule_id === "string" && f.rule_id) cands.push(f.rule_id.trim());
+    if(Array.isArray(f.rules)){
+      for(const r of f.rules) if(typeof r === "string") cands.push(r.trim());
+    }
+    if(Array.isArray(f.rule_keys)){
+      for(const r of f.rule_keys) if(typeof r === "string") cands.push(r.trim());
+    }
+    for(const code of cands){
+      if(TAG_MAP[code]) return TAG_MAP[code];
+    }
+    return "Warning";
   }
-  function showBanner(cls, text){
-    root.appendChild(el("div", {className: "banner " + cls, role: "status"}, text));
+  function formatOmittedProject(item){
+    if(item && typeof item === "object"){
+      const pk = item.project_key ? String(item.project_key) : "Unknown";
+      const reason = item.reason ? " (" + String(item.reason).replace(/_/g, " ") + ")" : "";
+      return pk + reason;
+    }
+    return String(item);
   }
-  function renderWarnings(d){
-    if(d.scope_warning) showBanner("warn", String(d.scope_warning));
+  function coverageLabel(val){
+    const s = String(val || "").toUpperCase();
+    if(s === "PARTIAL") return "partial";
+    if(s === "UNAVAILABLE") return "unavailable";
+    if(s === "NOT_REQUESTED") return "not requested";
+    if(s === "EMPTY") return "no records observed";
+    return String(val || "").toLowerCase().replace(/_/g, " ");
+  }
+  function renderWarnings(target, d, opts){
+    if(d.scope_warning) target.appendChild(el("div", {className: "banner warn", role: "status"}, String(d.scope_warning)));
     if(Array.isArray(d.omitted_projects) && d.omitted_projects.length){
-      showBanner("warn", "Omitted projects: " + d.omitted_projects.join(", "));
+      target.appendChild(el("div", {className: "banner warn", role: "status"}, "Omitted projects: " + d.omitted_projects.map(formatOmittedProject).join(", ")));
     }
     const cov = d.source_coverage || {};
     const gaps = [];
     for(const k of ["jira_status", "github_status"]){
-      if(cov[k] && cov[k] !== "COMPLETE") gaps.push(k.replace("_status", "") + ": " + String(cov[k]).toLowerCase());
+      if(cov[k] && String(cov[k]).toUpperCase() !== "OBSERVED"){
+        gaps.push(k.replace("_status", "") + ": " + coverageLabel(cov[k]));
+      }
     }
-    if(gaps.length) showBanner("warn", "Partial source coverage (" + gaps.join("; ") + ").");
-    const tr = d.truncation || {};
-    if(tr.any_truncated) showBanner("warn", "Results were shortened to fit display limits.");
-    if(typeof d.unreadable_snapshot_count === "number" && d.unreadable_snapshot_count > 0){
-      showBanner("warn", String(d.unreadable_snapshot_count) + " snapshot(s) could not be read.");
+    if(gaps.length){
+      target.appendChild(el("div", {className: "banner warn", role: "status"}, "Partial source coverage (" + gaps.join("; ") + ")."));
+    }
+    if(typeof d.post_cutoff_excluded_count === "number" && d.post_cutoff_excluded_count > 0 && d.post_cutoff_excluded_note){
+      target.appendChild(el("div", {className: "banner warn", role: "status"}, String(d.post_cutoff_excluded_note)));
+    }
+    if(d.truncation && d.truncation.any_truncated){
+      target.appendChild(el("div", {className: "banner warn", role: "status"}, "Results were shortened to fit display limits."));
+    }
+    const unreadable = (opts && typeof opts.unreadableCount === "number")
+      ? opts.unreadableCount
+      : ((typeof d.unreadable_snapshot_count === "number") ? d.unreadable_snapshot_count : 0);
+    if(unreadable > 0){
+      target.appendChild(el("div", {className: "banner warn", role: "status"}, String(unreadable) + " snapshot(s) could not be read."));
     }
   }
-  function renderBrief(d){
-    const scope = (Array.isArray(d.projects_included) && d.projects_included.length === 1)
-      ? d.projects_included[0]
-      : (d.project_key || "Portfolio");
-    const label = d.review_label || (d.review && d.review.review_label) || "Latest review";
-    root.appendChild(el("h1", null, scope + " \u00b7 " + label));
-    renderWarnings(d);
-    const findings = Array.isArray(d.findings) ? d.findings : [];
+  function resolveBriefScope(d, opts){
+    if(Array.isArray(d.projects_included)){
+      if(d.projects_included.length === 1) return String(d.projects_included[0]);
+      if(d.projects_included.length > 1) return (opts && opts.scopeFallback) || "Portfolio";
+    }
+    if(d.review && d.review.project_key) return String(d.review.project_key);
+    return (opts && opts.scopeFallback) || (d.project_key ? String(d.project_key) : "Portfolio");
+  }
+  function resolveBriefLabel(d){
+    if(d.review && d.review.label) return String(d.review.label);
+    return d.review_label ? String(d.review_label) : "Latest review";
+  }
+  function renderBriefContent(target, d, opts){
+    const o = opts || {};
+    const isMulti = Array.isArray(d.projects_included) && d.projects_included.length > 1;
+    const singleProj = (Array.isArray(d.projects_included) && d.projects_included.length === 1)
+      ? String(d.projects_included[0])
+      : ((d.review && d.review.project_key) ? String(d.review.project_key) : "");
+    const label = resolveBriefLabel(d);
+    target.appendChild(el("h1", null, resolveBriefScope(d, o) + " \u00b7 " + label));
+    renderWarnings(target, d, o);
+    const findings = Array.isArray(d.finding_summaries) ? d.finding_summaries : [];
     const comms = Array.isArray(d.commitments) ? d.commitments : [];
-    const lead = findings.length
-      ? String(findings.length) + " attention item(s) and " + String(comms.length) + " commitment(s) in this review."
-      : "No open findings in this review.";
-    root.appendChild(el("p", null, el("strong", null, "Bottom line: "), lead));
+    let lead;
+    if(findings.length){
+      lead = String(findings.length) + " attention item(s)" + (comms.length ? " and " + String(comms.length) + " commitment(s)" : "") + " in this review.";
+    } else if(comms.length){
+      lead = "No open findings; " + String(comms.length) + " commitment(s) tracked.";
+    } else {
+      lead = "No open findings in this review.";
+    }
+    target.appendChild(el("p", null, el("strong", null, "Bottom line: "), lead));
     if(findings.length === 1){
       const f = findings[0];
-      const item = el("li", null, el("span", {className: "tag"}, tagLabel(f)), f.title || f.summary || f.finding_id || "Item");
-      root.appendChild(el("h2", null, "Attention needed"));
-      root.appendChild(el("ul", null, item));
+      const pk = f.project_key || singleProj;
+      const fid = f.finding_id || "";
+      const summary = f.one_line_summary || f.subject || fid || "Item";
+      const evBtn = (o.onEvidence && pk && fid && label)
+        ? el("button", {type: "button", onClick: function(){ o.onEvidence(pk, label, fid); }}, "Evidence")
+        : null;
+      const parts = [el("span", {className: "tag"}, tagLabel(f)), " ", summary];
+      if(isMulti && pk) parts.push(" (" + pk + ")");
+      if(f.disposition) parts.push(" [" + String(f.disposition).toLowerCase() + "]");
+      if(evBtn) parts.push(" ", evBtn);
+      target.appendChild(el("h2", null, "Attention needed"));
+      target.appendChild(el("ul", null, el("li", null, ...parts)));
     } else if(findings.length > 1){
-      root.appendChild(el("h2", null, "Attention needed"));
+      const showDisp = findings.some(function(f){ return Boolean(f && f.disposition); });
+      const showProjOrSubj = isMulti || findings.some(function(f){ return Boolean(f && f.subject); });
+      const showDetails = Boolean(o.onEvidence) || showDisp;
+      const headRow = el("tr", null, el("th", null, "Status"), el("th", null, "Item"));
+      if(showProjOrSubj) headRow.appendChild(el("th", null, isMulti ? "Project" : "Subject"));
+      if(showDetails) headRow.appendChild(el("th", null, o.onEvidence ? "Details" : "Disposition"));
       const tbody = el("tbody", null);
-      for(const f of findings.slice(0, 50)){
-        const row = el("tr", null,
-          el("td", null, el("strong", null, tagLabel(f))),
-          el("td", null, f.title || f.summary || f.finding_id || "Item"),
-          el("td", null, f.owner || f.assignee || ""),
-          el("td", null, f.days_stuck !== undefined && f.days_stuck !== null ? String(f.days_stuck) + "d" : "")
+      for(const f of findings.slice(0, 100)){
+        const pk = f.project_key || singleProj;
+        const fid = f.finding_id || "";
+        const tr = el("tr", null,
+          el("td", null, el("span", {className: "tag"}, tagLabel(f))),
+          el("td", null, f.one_line_summary || f.subject || fid || "Item")
         );
-        tbody.appendChild(row);
+        if(showProjOrSubj) tr.appendChild(el("td", null, isMulti ? (pk || "") : (f.subject || "")));
+        if(showDetails){
+          const cell = el("td", null);
+          if(f.disposition) cell.appendChild(el("span", {className: o.onEvidence ? "muted" : ""}, String(f.disposition).toLowerCase() + (o.onEvidence ? " " : "")));
+          if(o.onEvidence && pk && fid && label){
+            cell.appendChild(el("button", {type: "button", onClick: function(){ o.onEvidence(pk, label, fid); }}, "Evidence"));
+          }
+          tr.appendChild(cell);
+        }
+        tbody.appendChild(tr);
       }
-      root.appendChild(el("table", null,
-        el("thead", null, el("tr", null, el("th", null, "Status"), el("th", null, "Item"), el("th", null, "Owner"), el("th", null, "Age"))),
-        tbody
-      ));
+      target.appendChild(el("h2", null, "Attention needed"));
+      const tbl = el("table", null, el("thead", null, headRow), tbody);
+      target.appendChild(o.wrapTable ? el("div", {className: "table-wrap"}, tbl) : tbl);
     } else {
-      root.appendChild(el("p", {className: "empty"}, "No open findings in this review."));
+      target.appendChild(el("p", {className: o.emptyClass || "empty"}, "No open findings in this review."));
     }
     const cutoff = (d.source_coverage && d.source_coverage.source_cutoff_at) || (d.review && d.review.source_cutoff_at) || "";
-    if(cutoff) root.appendChild(el("p", {className: "meta"}, "Snapshot cutoff: " + cutoff + " (chat, email, and CI/CD outside Jira/GitHub are not included)."));
+    if(cutoff){
+      target.appendChild(el("p", {className: o.metaClass || "meta"}, "Snapshot cutoff: " + cutoff + " (chat, email, and CI/CD outside Jira/GitHub are not included)."));
+    }
   }
-  function renderDiff(d){
-    const scope = d.project_key || "Portfolio";
+  function diffItemText(f, isMulti){
+    if(!f || typeof f !== "object") return String(f);
+    const parts = [];
+    if(isMulti && f.project_key) parts.push(String(f.project_key));
+    if(f.subject) parts.push(String(f.subject));
+    const fid = f.current_finding_id || f.prior_finding_id || f.finding_id || "";
+    if(!parts.length && fid) parts.push(String(fid));
+    let text = parts.join(" \u00b7 ") || "Item";
+    if(f.reason) text += " \u2014 " + String(f.reason).replace(/_/g, " ");
+    const disp = f.current_disposition || f.prior_disposition;
+    if(disp) text += " (" + String(disp).toLowerCase() + ")";
+    return text;
+  }
+  function renderDiffContent(target, d, opts){
+    const o = opts || {};
+    const isMulti = Array.isArray(d.projects_included) && d.projects_included.length > 1;
+    const scope = resolveBriefScope(d, o);
     const span = (d.prior_review_label || "prior") + " \u2192 " + (d.current_review_label || "current");
-    root.appendChild(el("h1", null, scope + " \u00b7 " + span));
-    renderWarnings(d);
+    if(!o.skipHeading) target.appendChild(el("h1", null, scope + " \u00b7 " + span));
+    renderWarnings(target, d, o);
     const groups = [
-      ["New items", d.new_findings || d.newly_appeared_findings],
+      ["New items", d.newly_appeared_findings],
       ["Still open", d.persisting_findings],
       ["Resolved", d.resolved_findings],
       ["Unverified", d.unable_to_reassess_findings]
@@ -210,39 +319,67 @@ _MCP_APP_SCRIPT_COMMON = r"""
     for(const [title, list] of groups){
       if(!Array.isArray(list) || !list.length) continue;
       any = true;
-      root.appendChild(el("h2", null, title + " (" + String(list.length) + ")"));
+      target.appendChild(el("h2", null, title + " (" + String(list.length) + ")"));
       const ul = el("ul", null);
       for(const f of list.slice(0, 50)){
-        ul.appendChild(el("li", null, el("span", {className: "tag"}, title === "Resolved" ? "Resolved" : (title === "Unverified" ? "Unverified" : tagLabel(f))), f.title || f.summary || f.finding_id || String(f)));
+        const badge = title === "Resolved" ? "Resolved" : (title === "Unverified" ? "Unverified" : tagLabel(f));
+        ul.appendChild(el("li", null, el("span", {className: "tag"}, badge), " ", diffItemText(f, isMulti)));
       }
-      root.appendChild(ul);
+      target.appendChild(ul);
     }
-    if(!any) root.appendChild(el("p", {className: "empty"}, "No finding changes between these reviews."));
+    const cprog = Array.isArray(d.commitment_progression) ? d.commitment_progression : [];
+    if(cprog.length){
+      any = true;
+      target.appendChild(el("h2", null, "Commitments (" + String(cprog.length) + ")"));
+      const ul = el("ul", null);
+      for(const c of cprog.slice(0, 50)){
+        const label = (isMulti && c.project_key ? String(c.project_key) + " \u00b7 " : "") + (c.summary || c.external_key || "Commitment");
+        const statusStr = (c.prior_status || "new") + " \u2192 " + (c.current_status || "removed");
+        ul.appendChild(el("li", null, el("span", {className: "tag"}, c.overdue_in_current ? "Past due" : "Open"), " ", label + " (" + statusStr + ")"));
+      }
+      target.appendChild(ul);
+    }
+    if(!any){
+      target.appendChild(el("p", {className: o.emptyClass || "empty"}, "No finding changes between these reviews."));
+    }
   }
-  function renderEvidence(d){
-    const title = d.title || d.summary || d.finding_id || "Evidence";
-    root.appendChild(el("h1", null, title));
-    renderWarnings(d);
-    if(d.explanation || d.plain_summary){
-      root.appendChild(el("p", null, String(d.explanation || d.plain_summary)));
-    }
-    const items = Array.isArray(d.evidence) ? d.evidence : (Array.isArray(d.records) ? d.records : []);
+  function renderEvidenceContent(target, d, opts){
+    const o = opts || {};
+    const f = (d.finding && typeof d.finding === "object") ? d.finding : d;
+    const title = f.subject_key || (f.subject_ref && f.subject_ref.entity_id) || f.finding_id || d.finding_id || "Evidence";
+    const summary = f.condition_summary || f.deterministic_explanation || d.explanation || "";
+    if(!o.skipHeading) target.appendChild(el("h1", null, String(title)));
+    renderWarnings(target, d, o);
+    target.appendChild(el("p", null, el("span", {className: "tag"}, tagLabel(f)), " ", summary ? String(summary) : String(title)));
+    const items = Array.isArray(d.live_dereference) ? d.live_dereference : [];
     if(items.length){
-      root.appendChild(el("h2", null, "Supporting records"));
+      target.appendChild(el("h2", null, "Supporting records"));
       const ul = el("ul", null);
       for(const rec of items.slice(0, 50)){
-        const label = rec.label || rec.record_locator || rec.summary || rec.entity_id || "Record";
-        const url = rec.source_url || rec.url;
-        const status = rec.resolution_status ? " (" + String(rec.resolution_status).toLowerCase() + ")" : "";
-        ul.appendChild(el("li", null, url ? el("a", {href: url}, label) : el("span", null, label), status));
+        const base = rec.record_locator || rec.fixture_id || "Record";
+        const label = rec.source_field_path ? (String(base) + " (" + String(rec.source_field_path) + ")") : String(base);
+        const status = rec.status ? " \u2014 " + String(rec.status).toLowerCase().replace(/_/g, " ") : "";
+        const errNote = (rec.error_message && rec.status !== "RESOLVED") ? " (" + String(rec.error_message) + ")" : "";
+        ul.appendChild(el("li", null, rec.source_url ? el("a", {href: rec.source_url}, label) : el("span", null, label), status + errNote));
       }
-      root.appendChild(ul);
+      target.appendChild(ul);
     } else {
-      root.appendChild(el("p", {className: "empty"}, "No linked supporting records returned."));
+      target.appendChild(el("p", {className: o.emptyClass || "empty"}, "No linked supporting records returned."));
     }
   }
+"""
+
+_MCP_APP_SCRIPT_COMMON = (
+    "(function(){\n"
+    '  const KIND = document.body.dataset.view;\n'
+    '  const root = document.getElementById("root");\n'
+    + _SHARED_RENDER_JS
+    + r"""
+  function showBanner(cls, text){
+    root.appendChild(el("div", {className: "banner " + cls, role: "status"}, text));
+  }
   function renderPayload(payload){
-    clear();
+    clear(root);
     if(!payload || typeof payload !== "object"){
       showBanner("err", "Tool returned an unreadable payload.");
       return;
@@ -253,9 +390,9 @@ _MCP_APP_SCRIPT_COMMON = r"""
       return;
     }
     const data = payload.data && typeof payload.data === "object" ? payload.data : payload;
-    if(KIND === "diff") renderDiff(data);
-    else if(KIND === "evidence") renderEvidence(data);
-    else renderBrief(data);
+    if(KIND === "diff") renderDiffContent(root, data, {});
+    else if(KIND === "evidence") renderEvidenceContent(root, data, {});
+    else renderBriefContent(root, data, {});
   }
   function extractPayload(params){
     if(!params || typeof params !== "object") return null;
@@ -289,14 +426,17 @@ _MCP_APP_SCRIPT_COMMON = r"""
   } catch(_e) {}
 })();
 """
+)
 
 
 def _build_mcp_app_html(view: str, title: str) -> str:
+    esc_view = html.escape(view, quote=True)
+    esc_title = html.escape(title, quote=True)
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        f"<title>{title}</title><style>{_MCP_APP_CSS}</style></head>"
-        f"<body data-view='{view}'><main id='root' aria-live='polite'>"
+        f"<title>{esc_title}</title><style>{_MCP_APP_CSS}</style></head>"
+        f"<body data-view='{esc_view}'><main id='root' aria-live='polite'>"
         "<p class='empty'>Waiting for review data from host...</p></main>"
         f"<script>{_MCP_APP_SCRIPT_COMMON}</script></body></html>"
     )
@@ -426,72 +566,28 @@ APP_CSS = (
     "@media(max-width:720px){header.topbar,nav.tabs{padding:10px 12px}.row>*{flex:1 1 100%}}"
 )
 
-APP_JS = r"""
-(function(){
-  "use strict";
-  const csrfMeta = document.querySelector("meta[name='orbit-csrf']");
-  const CSRF = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
-  const appRoot = document.getElementById("app-root");
-  const TAG_MAP = {
-    OVERDUE_HIGH_PRIORITY: "Past due",
-    BLOCKED_WORK: "Blocked",
-    STALLED_WORK: "Stuck",
-    CROSS_SOURCE_MISMATCH: "Mismatch",
-    INSUFFICIENT_EVIDENCE: "Unverified",
-    CLOSED_WITH_LATER_CODE_ACTIVITY: "Note"
-  };
-  const state = {
-    me: null,
-    projects: [],
-    projectKey: "ALL",
-    reviewLabel: "",
-    tab: "brief",
-    flash: null
-  };
-
-  function el(tag, attrs, ...children){
-    const node = document.createElement(tag);
-    if(attrs){
-      for(const [k, v] of Object.entries(attrs)){
-        if(v === null || v === undefined || v === false) continue;
-        if(k === "className") node.className = String(v);
-        else if(k === "checked") node.checked = Boolean(v);
-        else if(k === "disabled") node.disabled = Boolean(v);
-        else if(k === "value") node.value = String(v);
-        else if(k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
-        else if(k === "href"){
-          try {
-            const u = new URL(String(v));
-            if(u.protocol === "https:" || u.protocol === "http:"){
-              node.setAttribute("href", u.toString());
-              node.setAttribute("rel", "noopener noreferrer");
-              node.setAttribute("target", "_blank");
-            }
-          } catch(_e) {}
-        } else node.setAttribute(k, String(v));
-      }
-    }
-    for(const c of children){
-      if(c === null || c === undefined || c === false) continue;
-      node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
-    }
-    return node;
-  }
-
-  function clear(node){
-    while(node.firstChild) node.removeChild(node.firstChild);
-  }
-
+APP_JS = (
+    "(function(){\n"
+    '  "use strict";\n'
+    '  const csrfMeta = document.querySelector("meta[name=\'orbit-csrf\']");\n'
+    '  const CSRF = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";\n'
+    '  const appRoot = document.getElementById("app-root");\n'
+    '  const state = {\n'
+    '    me: null,\n'
+    '    projects: [],\n'
+    '    projectKey: "ALL",\n'
+    '    reviewLabel: "",\n'
+    '    tab: "brief",\n'
+    '    auditOffset: 0,\n'
+    '    flash: null\n'
+    '  };\n'
+    + _SHARED_RENDER_JS
+    + r"""
   function randomKey(){
     if(window.crypto && typeof window.crypto.randomUUID === "function"){
       return "ui_" + window.crypto.randomUUID();
     }
     return "ui_" + String(Date.now()) + "_" + String(Math.floor(Math.random() * 1e9));
-  }
-
-  function tagLabel(f){
-    const code = f.finding_type || f.rule_id || f.category || "";
-    return TAG_MAP[code] || (f.status_label ? String(f.status_label) : "Warning");
   }
 
   function canWrite(){
@@ -500,6 +596,24 @@ APP_JS = r"""
 
   function isAdmin(){
     return Boolean(state.me && state.me.role === "org_admin");
+  }
+
+  function unreadableCountForScope(projectKey){
+    if(projectKey === "ALL"){
+      return state.projects.reduce(function(acc, p){
+        return acc + (typeof p.unreadable_snapshot_count === "number" ? p.unreadable_snapshot_count : 0);
+      }, 0);
+    }
+    const found = state.projects.find(function(p){ return p.project_key === projectKey; });
+    return (found && typeof found.unreadable_snapshot_count === "number") ? found.unreadable_snapshot_count : 0;
+  }
+
+  function hasSeededSnapshot(projectKey){
+    if(projectKey === "ALL"){
+      return state.projects.some(function(p){ return typeof p.snapshot_count === "number" && p.snapshot_count > 0; });
+    }
+    const found = state.projects.find(function(p){ return p.project_key === projectKey; });
+    return !found || found.snapshot_count !== 0;
   }
 
   async function api(method, url, body){
@@ -553,31 +667,14 @@ APP_JS = r"""
     target.appendChild(el("div", {className: "banner err", role: "alert"}, res.message));
   }
 
-  function renderWarnings(target, d){
-    if(d.scope_warning) target.appendChild(el("div", {className: "banner warn", role: "status"}, String(d.scope_warning)));
-    if(Array.isArray(d.omitted_projects) && d.omitted_projects.length){
-      target.appendChild(el("div", {className: "banner warn", role: "status"}, "Omitted projects: " + d.omitted_projects.join(", ")));
-    }
-    const cov = d.source_coverage || {};
-    const gaps = [];
-    for(const k of ["jira_status", "github_status"]){
-      if(cov[k] && cov[k] !== "COMPLETE") gaps.push(k.replace("_status", "") + ": " + String(cov[k]).toLowerCase());
-    }
-    if(gaps.length){
-      target.appendChild(el("div", {className: "banner warn", role: "status"}, "Partial source coverage (" + gaps.join("; ") + ")."));
-    }
-    if(d.truncation && d.truncation.any_truncated){
-      target.appendChild(el("div", {className: "banner warn", role: "status"}, "Results were shortened to fit display limits."));
-    }
-    if(typeof d.unreadable_snapshot_count === "number" && d.unreadable_snapshot_count > 0){
-      target.appendChild(el("div", {className: "banner warn", role: "status"}, String(d.unreadable_snapshot_count) + " snapshot(s) could not be read."));
-    }
-  }
-
-  function openModal(title, bodyBuilder){
+  function openModal(title, bodyBuilder, onClose){
     const backdrop = el("div", {className: "modal-backdrop", role: "dialog", "aria-modal": "true"});
+    let closed = false;
     function close(){
+      if(closed) return;
+      closed = true;
       if(backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      if(typeof onClose === "function") onClose();
     }
     const card = el("div", {className: "modal"}, el("h2", null, title));
     bodyBuilder(card, close);
@@ -621,9 +718,14 @@ APP_JS = r"""
 
   function openTokenModal(tokenValue){
     let ephemeral = tokenValue;
+    let box = null;
+    function wipe(){
+      ephemeral = "";
+      if(box) box.textContent = "";
+    }
     openModal("One-Time Bearer Token", function(card, close){
       const note = el("p", {className: "muted"}, "Copy this token now. It is shown only once and is not stored in the browser.");
-      const box = el("code", {className: "token-box"}, ephemeral);
+      box = el("code", {className: "token-box"}, ephemeral);
       const copyBtn = el("button", {type: "button", className: "primary", onClick: async function(){
         try {
           if(navigator.clipboard && navigator.clipboard.writeText){
@@ -632,15 +734,11 @@ APP_JS = r"""
           }
         } catch(_e) {}
       }}, "Copy token");
-      const doneBtn = el("button", {type: "button", onClick: function(){
-        ephemeral = "";
-        box.textContent = "";
-        close();
-      }}, "Done");
+      const doneBtn = el("button", {type: "button", onClick: close}, "Done");
       card.appendChild(note);
       card.appendChild(box);
       card.appendChild(el("div", {className: "actions"}, copyBtn, doneBtn));
-    });
+    }, wipe);
   }
 
   function openEvidenceModal(projectKey, reviewLabel, findingId){
@@ -653,27 +751,13 @@ APP_JS = r"""
         clear(slot);
         if(!res.ok){ renderErrorBanner(slot, res); return; }
         const d = res.data && res.data.data ? res.data.data : {};
-        renderWarnings(slot, d);
-        slot.appendChild(el("p", null, el("strong", null, d.title || d.finding_id || findingId)));
-        if(d.explanation || d.plain_summary) slot.appendChild(el("p", null, String(d.explanation || d.plain_summary)));
-        const records = Array.isArray(d.evidence) ? d.evidence : (Array.isArray(d.records) ? d.records : []);
-        if(records.length){
-          const ul = el("ul", null);
-          for(const rec of records.slice(0, 50)){
-            const label = rec.label || rec.record_locator || rec.summary || rec.entity_id || "Record";
-            const url = rec.source_url || rec.url;
-            ul.appendChild(el("li", null, url ? el("a", {href: url}, label) : el("span", null, label)));
-          }
-          slot.appendChild(ul);
-        } else {
-          slot.appendChild(el("p", {className: "muted"}, "No linked supporting records returned."));
-        }
+        renderEvidenceContent(slot, d, {skipHeading: true, emptyClass: "muted"});
         if(canWrite()){
           const dispSel = el("select", null,
             el("option", {value: "ACKNOWLEDGED"}, "Acknowledged"),
-            el("option", {value: "RESOLVED"}, "Resolved"),
+            el("option", {value: "DISCUSSED"}, "Discussed"),
             el("option", {value: "DEFERRED"}, "Deferred"),
-            el("option", {value: "FALSE_POSITIVE"}, "Not an issue")
+            el("option", {value: "RESOLVED"}, "Resolved")
           );
           const ratInput = el("textarea", {placeholder: "Short rationale"});
           slot.appendChild(el("label", null, "Record disposition", dispSel));
@@ -684,7 +768,7 @@ APP_JS = r"""
               review_label: reviewLabel,
               finding_id: findingId,
               disposition: dispSel.value,
-              rationale: ratInput.value || null,
+              rationale: ratInput.value.trim() || null,
               recorded_by: state.me.principal_id
             }, function(){ close(); renderCurrentTab(); });
           }}, "Preview disposition"));
@@ -745,46 +829,30 @@ APP_JS = r"""
       body.appendChild(el("p", null, "No accessible projects assigned yet."));
       return;
     }
+    const unreadable = unreadableCountForScope(state.projectKey);
+    if(!hasSeededSnapshot(state.projectKey)){
+      clear(body);
+      body.appendChild(el("h1", null, (state.projectKey === "ALL" ? "Portfolio" : state.projectKey)));
+      if(unreadable > 0){
+        body.appendChild(el("div", {className: "banner warn", role: "status"}, String(unreadable) + " snapshot(s) could not be read."));
+      }
+      body.appendChild(el("p", null, "Authorized, no reviews synced yet."));
+      return;
+    }
     const qs = new URLSearchParams({project_key: state.projectKey});
     if(state.reviewLabel) qs.set("review_label", state.reviewLabel);
     const res = await api("GET", "/app/api/brief?" + qs.toString());
     clear(body);
     if(!res.ok){ renderErrorBanner(body, res); return; }
     const d = res.data && res.data.data ? res.data.data : {};
-    const scope = (Array.isArray(d.projects_included) && d.projects_included.length === 1) ? d.projects_included[0] : state.projectKey;
-    const label = d.review_label || (d.review && d.review.review_label) || "Latest";
-    body.appendChild(el("h1", null, scope + " \u00b7 " + label));
-    renderWarnings(body, d);
-    const findings = Array.isArray(d.findings) ? d.findings : [];
-    const comms = Array.isArray(d.commitments) ? d.commitments : [];
-    const lead = findings.length
-      ? String(findings.length) + " attention item(s) and " + String(comms.length) + " commitment(s)."
-      : "No open findings in this review.";
-    body.appendChild(el("p", null, el("strong", null, "Bottom line: "), lead));
-    if(findings.length){
-      const tbody = el("tbody", null);
-      for(const f of findings.slice(0, 100)){
-        const pk = f.project_key || (Array.isArray(d.projects_included) && d.projects_included.length === 1 ? d.projects_included[0] : "");
-        const fid = f.finding_id || "";
-        const evBtn = (pk && fid && label)
-          ? el("button", {type: "button", onClick: function(){ openEvidenceModal(pk, label, fid); }}, "Evidence")
-          : null;
-        tbody.appendChild(el("tr", null,
-          el("td", null, el("span", {className: "tag"}, tagLabel(f))),
-          el("td", null, f.title || f.summary || fid || "Item"),
-          el("td", null, f.owner || f.assignee || ""),
-          el("td", null, evBtn)
-        ));
-      }
-      body.appendChild(el("div", {className: "table-wrap"}, el("table", null,
-        el("thead", null, el("tr", null, el("th", null, "Status"), el("th", null, "Item"), el("th", null, "Owner"), el("th", null, "Details"))),
-        tbody
-      )));
-    } else {
-      body.appendChild(el("p", {className: "muted"}, "No open findings in this review."));
-    }
-    const cutoff = (d.source_coverage && d.source_coverage.source_cutoff_at) || (d.review && d.review.source_cutoff_at) || "";
-    if(cutoff) body.appendChild(el("p", {className: "muted"}, "Snapshot cutoff: " + cutoff + " (chat, email, and CI/CD outside Jira/GitHub are not included)."));
+    renderBriefContent(body, d, {
+      scopeFallback: state.projectKey === "ALL" ? "Portfolio" : state.projectKey,
+      unreadableCount: unreadable,
+      wrapTable: true,
+      emptyClass: "muted",
+      metaClass: "muted",
+      onEvidence: openEvidenceModal
+    });
   }
 
   function renderDiffView(main){
@@ -811,25 +879,10 @@ APP_JS = r"""
       clear(out);
       if(!res.ok){ renderErrorBanner(out, res); return; }
       const d = res.data && res.data.data ? res.data.data : {};
-      renderWarnings(out, d);
-      const groups = [
-        ["New items", d.new_findings || d.newly_appeared_findings],
-        ["Still open", d.persisting_findings],
-        ["Resolved", d.resolved_findings],
-        ["Unverified", d.unable_to_reassess_findings]
-      ];
-      let any = false;
-      for(const [title, list] of groups){
-        if(!Array.isArray(list) || !list.length) continue;
-        any = true;
-        out.appendChild(el("h2", null, title + " (" + String(list.length) + ")"));
-        const ul = el("ul", null);
-        for(const f of list.slice(0, 50)){
-          ul.appendChild(el("li", null, el("span", {className: "tag"}, title === "Resolved" ? "Resolved" : (title === "Unverified" ? "Unverified" : tagLabel(f))), " ", f.title || f.summary || f.finding_id || String(f)));
-        }
-        out.appendChild(ul);
-      }
-      if(!any) out.appendChild(el("p", {className: "muted"}, "No finding changes between these reviews."));
+      renderDiffContent(out, d, {
+        scopeFallback: projSel.value === "ALL" ? "Portfolio" : projSel.value,
+        emptyClass: "muted"
+      });
     }}, "Compare");
     main.appendChild(el("section", {className: "card"},
       el("div", {className: "row"},
@@ -842,77 +895,177 @@ APP_JS = r"""
     main.appendChild(out);
   }
 
-  function renderActionsView(main){
+  async function renderActionsView(main){
     clear(main);
+    const listSlot = el("section", {className: "card"}, el("p", {className: "muted"}, "Loading commitments and decisions..."));
+    main.appendChild(listSlot);
+    let updProj = null;
+    let updId = null;
+
     if(!canWrite()){
       main.appendChild(el("section", {className: "card"},
         el("p", {className: "muted"}, "Read-only viewer role: write actions are disabled.")
       ));
+    } else {
+      const projOpts = function(){
+        const s = el("select", null);
+        for(const p of state.projects) s.appendChild(el("option", {value: p.project_key}, p.project_key));
+        return s;
+      };
+      const decProj = projOpts();
+      const decLabel = el("input", {type: "text", placeholder: "e.g. 2026-W06"});
+      const decStmt = el("textarea", {placeholder: "Decision statement"});
+      main.appendChild(el("section", {className: "card"},
+        el("h2", null, "Record Review Decision"),
+        el("div", {className: "row"}, el("label", null, "Project", decProj), el("label", null, "Review label", decLabel)),
+        el("label", null, "Decision statement", decStmt),
+        el("p", null, el("button", {type: "button", className: "primary", onClick: function(){
+          openConfirmWriteModal("Confirm Decision", "POST", "/app/api/decisions", {
+            project_key: decProj.value,
+            review_label: decLabel.value.trim(),
+            decision_statement: decStmt.value.trim(),
+            recorded_by: state.me.principal_id
+          }, function(){ renderShell(); });
+        }}, "Preview decision"))
+      ));
+
+      const comProj = projOpts();
+      const comLabel = el("input", {type: "text", placeholder: "e.g. 2026-W06"});
+      const comSum = el("input", {type: "text", placeholder: "Commitment summary"});
+      const comOwner = el("input", {type: "text", placeholder: "Owner"});
+      const comDue = el("input", {type: "text", placeholder: "2026-04-01T00:00:00Z"});
+      main.appendChild(el("section", {className: "card"},
+        el("h2", null, "Create Commitment"),
+        el("div", {className: "row"}, el("label", null, "Project", comProj), el("label", null, "Review label", comLabel)),
+        el("label", null, "Summary", comSum),
+        el("div", {className: "row"}, el("label", null, "Owner", comOwner), el("label", null, "Due (ISO UTC)", comDue)),
+        el("p", null, el("button", {type: "button", className: "primary", onClick: function(){
+          openConfirmWriteModal("Confirm Commitment", "POST", "/app/api/commitments", {
+            project_key: comProj.value,
+            origin_review_label: comLabel.value.trim(),
+            summary: comSum.value.trim(),
+            owner: comOwner.value.trim(),
+            due_at: comDue.value.trim(),
+            recorded_by: state.me.principal_id
+          }, function(){ renderShell(); });
+        }}, "Preview commitment"))
+      ));
+
+      updProj = projOpts();
+      updId = el("input", {type: "text", placeholder: "Commitment ID"});
+      const updStatus = el("select", null,
+        el("option", {value: "COMPLETED"}, "Completed"),
+        el("option", {value: "CANCELLED"}, "Cancelled"),
+        el("option", {value: "SUPERSEDED"}, "Superseded")
+      );
+      const updSup = el("input", {type: "text", placeholder: "Replacement commitment ID (if superseded)"});
+      main.appendChild(el("section", {className: "card"},
+        el("h2", null, "Update Commitment Status"),
+        el("div", {className: "row"}, el("label", null, "Project", updProj), el("label", null, "Commitment ID", updId), el("label", null, "New status", updStatus)),
+        el("label", null, "Superseded by (optional)", updSup),
+        el("p", null, el("button", {type: "button", className: "primary", onClick: function(){
+          const cid = encodeURIComponent(updId.value.trim());
+          const body = {
+            project_key: updProj.value,
+            new_status: updStatus.value,
+            recorded_by: state.me.principal_id
+          };
+          if(updSup.value.trim()) body.superseded_by_commitment_id = updSup.value.trim();
+          openConfirmWriteModal("Confirm Status Update", "PATCH", "/app/api/commitments/" + cid, body, function(){ renderShell(); });
+        }}, "Preview status update"))
+      ));
+    }
+
+    if(!state.projects.length || !hasSeededSnapshot(state.projectKey)){
+      clear(listSlot);
+      listSlot.appendChild(el("h2", null, "Current Commitments & Decisions"));
+      listSlot.appendChild(el("p", {className: "muted"}, "Authorized, no reviews synced yet."));
       return;
     }
-    const projOpts = function(){
-      const s = el("select", null);
-      for(const p of state.projects) s.appendChild(el("option", {value: p.project_key}, p.project_key));
-      return s;
-    };
-    const decProj = projOpts();
-    const decLabel = el("input", {type: "text", placeholder: "e.g. 2026-W06"});
-    const decStmt = el("textarea", {placeholder: "Decision statement"});
-    main.appendChild(el("section", {className: "card"},
-      el("h2", null, "Record Review Decision"),
-      el("div", {className: "row"}, el("label", null, "Project", decProj), el("label", null, "Review label", decLabel)),
-      el("label", null, "Decision statement", decStmt),
-      el("p", null, el("button", {type: "button", className: "primary", onClick: function(){
-        openConfirmWriteModal("Confirm Decision", "POST", "/app/api/decisions", {
-          project_key: decProj.value,
-          review_label: decLabel.value.trim(),
-          decision_statement: decStmt.value.trim(),
-          recorded_by: state.me.principal_id
-        }, function(){ renderShell(); });
-      }}, "Preview decision"))
-    ));
+    const qs = new URLSearchParams({project_key: state.projectKey});
+    if(state.reviewLabel) qs.set("review_label", state.reviewLabel);
+    const res = await api("GET", "/app/api/brief?" + qs.toString());
+    clear(listSlot);
+    if(!res.ok){ renderErrorBanner(listSlot, res); return; }
+    const d = res.data && res.data.data ? res.data.data : {};
+    const comms = Array.isArray(d.commitments) ? d.commitments : [];
+    const decs = Array.isArray(d.decisions) ? d.decisions : [];
+    listSlot.appendChild(el("h2", null, "Current Commitments (" + String(comms.length) + ")"));
+    if(!comms.length){
+      listSlot.appendChild(el("p", {className: "muted"}, "No commitments recorded for this review."));
+    } else {
+      const tbody = el("tbody", null);
+      for(const c of comms.slice(0, 50)){
+        const cid = c.commitment_id || c.external_key || "";
+        const cproj = c.project_key || (d.review && d.review.project_key) || "";
+        const stLabel = c.overdue ? "Past due" : String(c.status || "open");
+        const actCell = el("td", null);
+        if(canWrite() && updProj && updId && cid){
+          actCell.appendChild(el("button", {type: "button", onClick: function(){
+            if(cproj) updProj.value = cproj;
+            updId.value = cid;
+          }}, "Select"));
+        }
+        const tr = el("tr", null,
+          el("td", null, el("span", {className: "tag"}, stLabel)),
+          el("td", null, c.summary || cid || "Commitment"),
+          el("td", null, c.owner || ""),
+          el("td", null, c.due_at || "")
+        );
+        if(canWrite()) tr.appendChild(actCell);
+        tbody.appendChild(tr);
+      }
+      const head = el("tr", null, el("th", null, "Status"), el("th", null, "Summary"), el("th", null, "Owner"), el("th", null, "Due"));
+      if(canWrite()) head.appendChild(el("th", null, "Action"));
+      listSlot.appendChild(el("div", {className: "table-wrap"}, el("table", null, el("thead", null, head), tbody)));
+    }
+    listSlot.appendChild(el("h2", null, "Recent Decisions (" + String(decs.length) + ")"));
+    if(!decs.length){
+      listSlot.appendChild(el("p", {className: "muted"}, "No decisions recorded for this review."));
+    } else {
+      const ul = el("ul", null);
+      for(const dec of decs.slice(0, 50)){
+        const meta = [dec.review_label, dec.recorded_by].filter(Boolean).join(" \u00b7 ");
+        ul.appendChild(el("li", null, String(dec.decision_statement || dec.decision_id || "Decision"), meta ? " (" + meta + ")" : ""));
+      }
+      listSlot.appendChild(ul);
+    }
+  }
 
-    const comProj = projOpts();
-    const comLabel = el("input", {type: "text", placeholder: "e.g. 2026-W06"});
-    const comSum = el("input", {type: "text", placeholder: "Commitment summary"});
-    const comOwner = el("input", {type: "text", placeholder: "Owner"});
-    const comDue = el("input", {type: "text", placeholder: "2026-04-01T00:00:00Z"});
-    main.appendChild(el("section", {className: "card"},
-      el("h2", null, "Create Commitment"),
-      el("div", {className: "row"}, el("label", null, "Project", comProj), el("label", null, "Review label", comLabel)),
-      el("label", null, "Summary", comSum),
-      el("div", {className: "row"}, el("label", null, "Owner", comOwner), el("label", null, "Due (ISO UTC)", comDue)),
-      el("p", null, el("button", {type: "button", className: "primary", onClick: function(){
-        openConfirmWriteModal("Confirm Commitment", "POST", "/app/api/commitments", {
-          project_key: comProj.value,
-          origin_review_label: comLabel.value.trim(),
-          summary: comSum.value.trim(),
-          owner: comOwner.value.trim(),
-          due_at: comDue.value.trim(),
-          recorded_by: state.me.principal_id
-        }, function(){ renderShell(); });
-      }}, "Preview commitment"))
-    ));
-
-    const updProj = projOpts();
-    const updId = el("input", {type: "text", placeholder: "Commitment ID"});
-    const updStatus = el("select", null,
-      el("option", {value: "OPEN"}, "Open"),
-      el("option", {value: "COMPLETED"}, "Completed"),
-      el("option", {value: "CANCELLED"}, "Cancelled")
-    );
-    main.appendChild(el("section", {className: "card"},
-      el("h2", null, "Update Commitment Status"),
-      el("div", {className: "row"}, el("label", null, "Project", updProj), el("label", null, "Commitment ID", updId), el("label", null, "New status", updStatus)),
-      el("p", null, el("button", {type: "button", className: "primary", onClick: function(){
-        const cid = encodeURIComponent(updId.value.trim());
-        openConfirmWriteModal("Confirm Status Update", "PATCH", "/app/api/commitments/" + cid, {
-          project_key: updProj.value,
-          new_status: updStatus.value,
-          recorded_by: state.me.principal_id
-        }, function(){ renderShell(); });
-      }}, "Preview status update"))
-    ));
+  function openEditMemberModal(m, main){
+    openModal("Edit Member: " + m.principal_id, function(card, close){
+      const roleSel = el("select", null,
+        el("option", {value: "viewer"}, "viewer"),
+        el("option", {value: "review_manager"}, "review_manager"),
+        el("option", {value: "org_admin"}, "org_admin")
+      );
+      roleSel.value = m.role;
+      const projIn = el("input", {
+        type: "text",
+        value: m.allowed_project_keys === null ? "" : m.allowed_project_keys.join(", "),
+        placeholder: "Comma-separated or blank for ALL"
+      });
+      const dispIn = el("input", {type: "text", value: m.display_name || "", placeholder: "Display name"});
+      const err = el("div", null);
+      const saveBtn = el("button", {type: "button", className: "primary", onClick: async function(){
+        saveBtn.disabled = true;
+        clear(err);
+        const rawP = projIn.value.trim();
+        const keys = rawP ? rawP.split(",").map(function(s){ return s.trim(); }).filter(Boolean) : null;
+        const body = {role: roleSel.value, allowed_project_keys: keys};
+        body.display_name = dispIn.value.trim() ? dispIn.value.trim() : null;
+        const r = await api("PATCH", "/app/api/admin/members/" + encodeURIComponent(m.principal_id), body);
+        if(!r.ok){ renderErrorBanner(err, r); saveBtn.disabled = false; return; }
+        state.flash = {cls: "ok", text: "Updated " + m.principal_id + "."};
+        close();
+        renderShell();
+      }}, "Save changes");
+      card.appendChild(el("label", null, "Role", roleSel));
+      card.appendChild(el("label", null, "Projects (blank for ALL_IN_ORG)", projIn));
+      card.appendChild(el("label", null, "Display name", dispIn));
+      card.appendChild(err);
+      card.appendChild(el("div", {className: "actions"}, saveBtn, el("button", {type: "button", onClick: close}, "Cancel")));
+    });
   }
 
   async function renderAdminView(main){
@@ -927,6 +1080,7 @@ APP_JS = r"""
     for(const m of members){
       const scope = m.allowed_project_keys === null ? "ALL_IN_ORG" : (m.allowed_project_keys.join(", ") || "(none)");
       const actions = el("div", {className: "actions"},
+        el("button", {type: "button", onClick: function(){ openEditMemberModal(m, main); }}, "Edit"),
         el("button", {type: "button", onClick: function(){
           openModal("Rotate Token: " + m.principal_id, function(card, close){
             const err = el("div", null);
@@ -969,7 +1123,7 @@ APP_JS = r"""
         }}, m.status === "ACTIVE" ? "Disable" : "Enable")
       );
       tbody.appendChild(el("tr", null,
-        el("td", null, m.principal_id),
+        el("td", null, m.display_name ? (m.principal_id + " (" + m.display_name + ")") : m.principal_id),
         el("td", null, m.role),
         el("td", null, scope),
         el("td", null, m.status),
@@ -984,28 +1138,34 @@ APP_JS = r"""
     )));
 
     const newPid = el("input", {type: "text", placeholder: "principal-id"});
+    const newDisp = el("input", {type: "text", placeholder: "Optional display name"});
     const newRole = el("select", null, el("option", {value: "viewer"}, "viewer"), el("option", {value: "review_manager"}, "review_manager"), el("option", {value: "org_admin"}, "org_admin"));
     const newProj = el("input", {type: "text", placeholder: "Comma-separated or blank for ALL"});
     const createBtn = el("button", {type: "button", className: "primary", onClick: async function(){
       const rawP = newProj.value.trim();
       const keys = rawP ? rawP.split(",").map(function(s){ return s.trim(); }).filter(Boolean) : null;
-      const r = await api("POST", "/app/api/admin/members", {principal_id: newPid.value.trim(), role: newRole.value, allowed_project_keys: keys});
+      const body = {principal_id: newPid.value.trim(), role: newRole.value, allowed_project_keys: keys};
+      if(newDisp.value.trim()) body.display_name = newDisp.value.trim();
+      const r = await api("POST", "/app/api/admin/members", body);
       if(!r.ok){ state.flash = {cls: "err", text: r.message}; renderShell(); return; }
       if(r.data && r.data.token) openTokenModal(r.data.token);
       renderAdminView(main);
     }}, "Add member");
     main.appendChild(el("section", {className: "card"},
       el("h2", null, "Add Member"),
-      el("div", {className: "row"}, el("label", null, "Principal ID", newPid), el("label", null, "Role", newRole), el("label", null, "Projects", newProj), createBtn)
+      el("div", {className: "row"}, el("label", null, "Principal ID", newPid), el("label", null, "Display name", newDisp), el("label", null, "Role", newRole), el("label", null, "Projects", newProj), createBtn)
     ));
 
     const auditSlot = el("section", {className: "card"}, el("p", {className: "muted"}, "Loading audit log..."));
     main.appendChild(auditSlot);
-    const ares = await api("GET", "/app/api/admin/audit?limit=20&offset=0");
+    const pageLimit = 20;
+    const ares = await api("GET", "/app/api/admin/audit?limit=" + String(pageLimit) + "&offset=" + String(state.auditOffset));
     clear(auditSlot);
     if(!ares.ok){ renderErrorBanner(auditSlot, ares); return; }
-    const events = ares.data && Array.isArray(ares.data.events) ? ares.data.events : [];
-    auditSlot.appendChild(el("h2", null, "Recent Auth Audit"));
+    const ad = ares.data || {};
+    const events = Array.isArray(ad.events) ? ad.events : [];
+    const total = typeof ad.total_count === "number" ? ad.total_count : events.length;
+    auditSlot.appendChild(el("h2", null, "Recent Auth Audit (" + String(total) + " total)"));
     if(!events.length){
       auditSlot.appendChild(el("p", {className: "muted"}, "No audit events recorded."));
     } else {
@@ -1014,6 +1174,19 @@ APP_JS = r"""
         ul.appendChild(el("li", null, (ev.timestamp || "") + " \u00b7 " + (ev.action || "") + " \u00b7 " + (ev.target_principal_id || "") + " (by " + (ev.actor_principal_id || "") + ")"));
       }
       auditSlot.appendChild(ul);
+    }
+    const prevBtn = el("button", {
+      type: "button",
+      disabled: state.auditOffset <= 0,
+      onClick: function(){ state.auditOffset = Math.max(0, state.auditOffset - pageLimit); renderAdminView(main); }
+    }, "Previous");
+    const nextBtn = el("button", {
+      type: "button",
+      disabled: state.auditOffset + events.length >= total,
+      onClick: function(){ state.auditOffset += pageLimit; renderAdminView(main); }
+    }, "Next");
+    if(total > pageLimit || state.auditOffset > 0){
+      auditSlot.appendChild(el("div", {className: "actions"}, prevBtn, nextBtn));
     }
   }
 
@@ -1048,31 +1221,31 @@ APP_JS = r"""
     }
     state.me = meRes.data && meRes.data.data ? meRes.data.data : null;
     const pRes = await api("GET", "/app/api/projects");
-    if(pRes.ok && pRes.data && pRes.data.data && Array.isArray(pRes.data.data.projects)){
-      state.projects = pRes.data.data.projects;
+    if(!pRes.ok){
+      clear(appRoot);
+      const m = el("main", null);
+      renderErrorBanner(m, pRes);
+      appRoot.appendChild(m);
+      return;
     }
+    state.projects = (pRes.data && pRes.data.data && Array.isArray(pRes.data.data.projects)) ? pRes.data.data.projects : [];
     renderShell();
   }
 
   boot();
 })();
 """
+)
 
 
 def _send_static_asset(handler: Any, content_type: str, text: str) -> None:
     content = text.encode("utf-8")
-    handler.close_connection = True
-    handler._log_response(HTTPStatus.OK, None)
-    handler.send_response(HTTPStatus.OK)
-    handler.send_header("X-Request-Id", handler.request_id)
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("Pragma", "no-cache")
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    handler.send_header("X-Frame-Options", "DENY")
-    handler.send_header("Referrer-Policy", "no-referrer")
-    handler.send_header("Content-Security-Policy", APP_STRICT_CSP)
-    handler.send_header("Content-Type", content_type)
-    handler.send_header("Content-Length", str(len(content)))
+    _send_security_headers(
+        handler,
+        HTTPStatus.OK,
+        APP_STRICT_CSP,
+        headers={"Content-Type": content_type, "Content-Length": str(len(content))},
+    )
     handler.end_headers()
     handler.wfile.write(content)
 
@@ -1084,20 +1257,8 @@ def _redirect(
     *,
     headers: dict[str, str] | None = None,
 ) -> None:
-    handler.close_connection = True
-    handler._log_response(status, None)
-    handler.send_response(status)
-    handler.send_header("X-Request-Id", handler.request_id)
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("Pragma", "no-cache")
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    handler.send_header("X-Frame-Options", "DENY")
-    handler.send_header("Referrer-Policy", "no-referrer")
-    handler.send_header("Content-Security-Policy", APP_STRICT_CSP)
-    handler.send_header("Location", location)
-    handler.send_header("Content-Length", "0")
-    for key, value in (headers or {}).items():
-        handler.send_header(key, value)
+    merged = {"Location": location, "Content-Length": "0", **(headers or {})}
+    _send_security_headers(handler, status, APP_STRICT_CSP, headers=merged)
     handler.end_headers()
 
 
@@ -1408,9 +1569,9 @@ def _make_live_toolkit(handler: Any, member: Any) -> OrbitV0Toolkit:
 def _toolkit_error_status(code: str) -> HTTPStatus:
     if code in {"ACCESS_DENIED", "TENANT_MISMATCH"}:
         return HTTPStatus.FORBIDDEN
-    if code in {"SNAPSHOT_NOT_FOUND", "FINDING_NOT_FOUND", "COMMITMENT_NOT_FOUND", "NOT_FOUND"}:
+    if code in {"SNAPSHOT_NOT_FOUND", "NOT_FOUND"}:
         return HTTPStatus.NOT_FOUND
-    if code in {"IDEMPOTENCY_CONFLICT", "IMMUTABLE_HISTORY_VIOLATION", "CONFLICT"}:
+    if code == "CONFLICT":
         return HTTPStatus.CONFLICT
     if code == "INTEGRITY_ERROR":
         return HTTPStatus.INTERNAL_SERVER_ERROR
@@ -1424,12 +1585,12 @@ def _send_toolkit_result(
     success_status: HTTPStatus = HTTPStatus.OK,
 ) -> None:
     if result.get("ok"):
-        handler._send_admin_json(success_status, result)
+        handler._send_admin_json(success_status, result, check_prefixes=False)
         return
     err = result.get("error") or {}
     code = str(err.get("code") or "INTERNAL_ERROR")
     msg = str(err.get("message") or "Request failed.")
-    if handler._contains_credential(msg):
+    if handler._contains_credential(msg, check_prefixes=False):
         msg = "Request rejected."
     handler._error(_toolkit_error_status(code), code, msg)
 
@@ -1473,7 +1634,7 @@ def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str
             return
         project_key = params.get("project_key") or "ALL"
         review_label = params.get("review_label") or None
-        if project_key not in {"ALL", "*"} and not _can_access_project(member, project_key):
+        if not _is_portfolio_project_key(project_key) and not _can_access_project(member, project_key):
             handler._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Project access denied.")
             return
         toolkit = _make_live_toolkit(handler, member)
@@ -1502,7 +1663,7 @@ def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str
             handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "prior_review_label and current_review_label are required.")
             return
         project_key = params.get("project_key") or "ALL"
-        if project_key not in {"ALL", "*"} and not _can_access_project(member, project_key):
+        if not _is_portfolio_project_key(project_key) and not _can_access_project(member, project_key):
             handler._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Project access denied.")
             return
         toolkit = _make_live_toolkit(handler, member)
@@ -1669,7 +1830,11 @@ def _handle_app_api_post(handler: Any, issuer: OAuthIssuer, path: str) -> None:
             disposition=data["disposition"],
             confirmed_by_human=data.get("confirmed_by_human") is True,
             rationale=data.get("rationale"),
-            recorded_by=data.get("recorded_by") or member.principal_id,
+            recorded_by=(
+                member.principal_id
+                if "recorded_by" not in data or data["recorded_by"] is None
+                else data["recorded_by"]
+            ),
             idempotency_key=data.get("idempotency_key"),
         )
         _send_toolkit_result(handler, res, success_status=HTTPStatus.CREATED)
@@ -1723,7 +1888,11 @@ def _handle_app_api_patch(handler: Any, issuer: OAuthIssuer, path: str) -> None:
             review_label=data.get("review_label"),
             note=data.get("note"),
             superseded_by_commitment_id=data.get("superseded_by_commitment_id"),
-            recorded_by=data.get("recorded_by") or member.principal_id,
+            recorded_by=(
+                member.principal_id
+                if "recorded_by" not in data or data["recorded_by"] is None
+                else data["recorded_by"]
+            ),
             idempotency_key=data.get("idempotency_key"),
         )
         _send_toolkit_result(handler, res)
@@ -1748,15 +1917,7 @@ def _handle_app_admin_get(handler: Any, member: Any, path: str, query: str) -> N
             return
         if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
             return
-        try:
-            members = handler.server.auth_store.list_members(org)
-        except AuthStoreError as exc:
-            handler._admin_error(exc)
-            return
-        handler._send_admin_json(HTTPStatus.OK, {
-            "organization_key": org,
-            "members": [m.to_public_dict() for m in members],
-        })
+        handler._serve_admin_members_list(org)
         return
     if path == "/app/api/admin/audit":
         params = _parse_single_query(handler, query, frozenset({"limit", "offset", "organization_key"}))
@@ -1764,19 +1925,7 @@ def _handle_app_admin_get(handler: Any, member: Any, path: str, query: str) -> N
             return
         if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
             return
-        try:
-            limit = int(params["limit"]) if "limit" in params else DEFAULT_AUDIT_LIMIT
-            offset = int(params["offset"]) if "offset" in params else 0
-            if limit < 1 or limit > MAX_AUDIT_LIMIT or offset < 0:
-                raise AuthValidationError(f"limit must be 1..{MAX_AUDIT_LIMIT} and offset >= 0.")
-            page = handler.server.auth_store.list_audit(org, limit=limit, offset=offset)
-        except ValueError as exc:
-            if isinstance(exc, AuthStoreError):
-                handler._admin_error(exc)
-            else:
-                handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "limit and offset must be integers.")
-            return
-        handler._send_admin_json(HTTPStatus.OK, page)
+        handler._serve_admin_audit(org, params)
         return
     handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
 
@@ -1789,35 +1938,7 @@ def _handle_app_admin_post(handler: Any, member: Any, path: str) -> None:
         ok, data = handler._read_json_body(require_object=True)
         if not ok:
             return
-        allowed = {"principal_id", "role", "allowed_project_keys", "display_name", "organization_key"}
-        if set(data) - allowed:
-            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unexpected field in member payload.")
-            return
-        if "organization_key" in data and not _check_api_org(handler, member, data["organization_key"]):
-            return
-        if "principal_id" not in data or "role" not in data:
-            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "principal_id and role are required.")
-            return
-        if handler._payload_contains_credential(data):
-            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Request rejected.")
-            return
-        try:
-            created, raw_token = handler.server.auth_store.create_member(
-                org,
-                data["principal_id"],
-                data["role"],
-                allowed_project_keys=data.get("allowed_project_keys"),
-                display_name=data.get("display_name"),
-                actor=member.principal_id,
-            )
-        except AuthStoreError as exc:
-            handler._admin_error(exc)
-            return
-        handler._send_admin_json(
-            HTTPStatus.CREATED,
-            {"member": created.to_public_dict(), "token": raw_token},
-            skip_keys=frozenset({"token"}),
-        )
+        handler._serve_admin_create_member(org, member.principal_id, data)
         return
 
     parts = path.split("/")
@@ -1830,30 +1951,7 @@ def _handle_app_admin_post(handler: Any, member: Any, path: str) -> None:
         ok, data = handler._read_json_body(require_object=True)
         if not ok:
             return
-        if set(data) - {"password", "organization_key"} or "password" not in data:
-            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "password is required.")
-            return
-        if "organization_key" in data and not _check_api_org(handler, member, data["organization_key"]):
-            return
-        if isinstance(data["password"], str) and data["password"]:
-            handler._sensitive_values.append(data["password"])
-        try:
-            updated = handler.server.auth_store.set_member_password(
-                org,
-                target_pid,
-                data["password"],
-                actor=member.principal_id,
-            )
-        except AuthStoreError as exc:
-            handler._admin_error(exc)
-            return
-        handler.server.purge_principal_sessions(org, target_pid)
-        try:
-            handler.server.oauth_store.revoke_member_grants(org, target_pid)
-        except AuthIntegrityError as exc:
-            handler._admin_error(exc)
-            return
-        handler._send_admin_json(HTTPStatus.OK, {"member": updated.to_public_dict(), "password_updated": True})
+        handler._serve_admin_set_password(org, member.principal_id, target_pid, data)
         return
 
     if len(parts) == 7 and parts[1:5] == ["app", "api", "admin", "members"] and parts[6] == "rotate-token":
@@ -1865,26 +1963,7 @@ def _handle_app_admin_post(handler: Any, member: Any, path: str) -> None:
         ok, data = handler._read_json_body(allow_empty=True, require_object=True)
         if not ok:
             return
-        if set(data) - {"organization_key"}:
-            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unexpected field in rotate-token payload.")
-            return
-        if "organization_key" in data and not _check_api_org(handler, member, data["organization_key"]):
-            return
-        try:
-            updated, raw_token = handler.server.auth_store.rotate_token(
-                org,
-                target_pid,
-                actor=member.principal_id,
-            )
-        except AuthStoreError as exc:
-            handler._admin_error(exc)
-            return
-        handler.server.purge_principal_sessions(org, target_pid)
-        handler._send_admin_json(
-            HTTPStatus.OK,
-            {"member": updated.to_public_dict(), "token": raw_token},
-            skip_keys=frozenset({"token"}),
-        )
+        handler._serve_admin_rotate_token(org, member.principal_id, target_pid, data)
         return
 
     handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
@@ -1905,42 +1984,4 @@ def _handle_app_admin_patch(handler: Any, member: Any, path: str) -> None:
     ok, data = handler._read_json_body(require_object=True)
     if not ok:
         return
-    allowed = {"role", "allowed_project_keys", "status", "display_name", "organization_key"}
-    if set(data) - allowed:
-        handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unexpected field in update payload.")
-        return
-    if "organization_key" in data and not _check_api_org(handler, member, data["organization_key"]):
-        return
-    if handler._payload_contains_credential(data):
-        handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Request rejected.")
-        return
-    try:
-        updated, changes = handler.server.auth_store.update_member(
-            member.organization_key,
-            target_pid,
-            role=data.get("role", _UNSET),
-            allowed_project_keys=data.get("allowed_project_keys", _UNSET),
-            status=data.get("status", _UNSET),
-            display_name=data.get("display_name", _UNSET),
-            actor=member.principal_id,
-        )
-    except AuthStoreError as exc:
-        handler._admin_error(exc)
-        return
-    if {"status", "role", "allowed_project_keys"} & set(changes):
-        handler.server.purge_principal_sessions(member.organization_key, target_pid)
-    if changes.get("status", {}).get("to") == "DISABLED":
-        try:
-            handler.server.oauth_store.revoke_member_grants(member.organization_key, target_pid)
-        except AuthIntegrityError as exc:
-            handler._admin_error(exc)
-            return
-    handler._send_admin_json(HTTPStatus.OK, {"member": updated.to_public_dict(), "changes": changes})
-
-
-def _is_safe_http_url(url: str) -> bool:
-    try:
-        parsed = urlsplit(validate_redirect_uri(url))
-    except ValueError:
-        return False
-    return parsed.scheme in {"http", "https"}
+    handler._serve_admin_update_member(member.organization_key, member.principal_id, target_pid, data)
