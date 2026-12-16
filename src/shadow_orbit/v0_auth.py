@@ -31,6 +31,8 @@ MEMBERSHIP_SCHEMA_VERSION = 1
 DEFAULT_AUDIT_LIMIT = 100
 MAX_AUDIT_LIMIT = 500
 MAX_DISPLAY_NAME_LEN = 128
+MIN_PASSWORD_LEN = 12
+MAX_PASSWORD_LEN = 256
 
 _CREDENTIAL_ID_RE = re.compile(r"^[a-f0-9]{16}$")
 _SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
@@ -157,8 +159,84 @@ def parse_store_token(token: str) -> tuple[str, str, str] | None:
     return organization_key, credential_id, secret
 
 
+def validate_password(password: Any) -> str:
+    if not isinstance(password, str):
+        raise AuthValidationError("password must be a string.")
+    if len(password) < MIN_PASSWORD_LEN or len(password) > MAX_PASSWORD_LEN:
+        raise AuthValidationError(f"password must be between {MIN_PASSWORD_LEN} and {MAX_PASSWORD_LEN} characters.")
+    if not all(ch.isprintable() for ch in password):
+        raise AuthValidationError("password must contain only printable characters.")
+    return password
+
+
 def _hash_secret(secret: str, salt: bytes, *, n: int, r: int, p: int) -> bytes:
-    return hashlib.scrypt(secret.encode("ascii"), salt=salt, n=n, r=r, p=p, dklen=_SCRYPT_DKLEN)
+    return hashlib.scrypt(secret.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=_SCRYPT_DKLEN)
+
+
+def _mint_password_auth(password: str, updated_at: str, updated_by: str) -> dict[str, Any]:
+    salt = secrets.token_bytes(_SCRYPT_SALT_BYTES)
+    digest = _hash_secret(password, salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P)
+    return {
+        "scrypt_n": _SCRYPT_N,
+        "scrypt_r": _SCRYPT_R,
+        "scrypt_p": _SCRYPT_P,
+        "salt_hex": salt.hex(),
+        "hash_hex": digest.hex(),
+        "updated_at": updated_at,
+        "updated_by": updated_by,
+    }
+
+
+def _verify_scrypt_fields(
+    secret: str,
+    record: dict[str, Any],
+    *,
+    salt_key: str,
+    hash_key: str,
+) -> bool:
+    try:
+        n = record["scrypt_n"]
+        r = record["scrypt_r"]
+        p = record["scrypt_p"]
+        if (
+            type(n) is not int or type(r) is not int or type(p) is not int
+            or n < 2 or n > _MAX_SCRYPT_N or (n & (n - 1)) != 0
+            or r < 1 or p < 1
+        ):
+            raise AuthIntegrityError("Invalid scrypt parameters in membership store.")
+        salt = bytes.fromhex(record[salt_key])
+        expected = bytes.fromhex(record[hash_key])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AuthIntegrityError("Corrupt credential hash metadata in membership store.") from exc
+    if not salt or len(expected) != _SCRYPT_DKLEN:
+        raise AuthIntegrityError("Corrupt credential hash metadata in membership store.")
+    actual = _hash_secret(secret, salt, n=n, r=r, p=p)
+    return hmac.compare_digest(actual, expected)
+
+
+def _validate_password_auth(value: Any) -> None:
+    if value is None:
+        return
+    if not isinstance(value, dict):
+        raise AuthIntegrityError("Invalid password_auth in memberships.json.")
+    n, r, p = value.get("scrypt_n"), value.get("scrypt_r"), value.get("scrypt_p")
+    if (
+        type(n) is not int or type(r) is not int or type(p) is not int
+        or n < 2 or n > _MAX_SCRYPT_N or (n & (n - 1)) != 0
+        or r < 1 or p < 1
+    ):
+        raise AuthIntegrityError("Invalid password_auth scrypt parameters in memberships.json.")
+    try:
+        salt = bytes.fromhex(value["salt_hex"])
+        digest = bytes.fromhex(value["hash_hex"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AuthIntegrityError("Invalid password_auth hex fields in memberships.json.") from exc
+    if not salt or len(digest) != _SCRYPT_DKLEN:
+        raise AuthIntegrityError("Invalid password_auth length in memberships.json.")
+    for field in ("updated_at", "updated_by"):
+        item = value.get(field)
+        if not isinstance(item, str) or not item:
+            raise AuthIntegrityError(f"Invalid password_auth.{field} in memberships.json.")
 
 
 def _mint_credential(organization_key: str, created_at: str) -> tuple[str, dict[str, Any]]:
@@ -180,24 +258,12 @@ def _mint_credential(organization_key: str, created_at: str) -> tuple[str, dict[
 
 
 def _verify_credential_secret(secret: str, cred: dict[str, Any]) -> bool:
-    try:
-        n = cred["scrypt_n"]
-        r = cred["scrypt_r"]
-        p = cred["scrypt_p"]
-        if (
-            type(n) is not int or type(r) is not int or type(p) is not int
-            or n < 2 or n > _MAX_SCRYPT_N or (n & (n - 1)) != 0
-            or r < 1 or p < 1
-        ):
-            raise AuthIntegrityError("Invalid scrypt parameters in membership store.")
-        salt = bytes.fromhex(cred["scrypt_salt_hex"])
-        expected = bytes.fromhex(cred["scrypt_hash_hex"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise AuthIntegrityError("Corrupt credential hash metadata in membership store.") from exc
-    if not salt or len(expected) != _SCRYPT_DKLEN:
-        raise AuthIntegrityError("Corrupt credential hash metadata in membership store.")
-    actual = _hash_secret(secret, salt, n=n, r=r, p=p)
-    return hmac.compare_digest(actual, expected)
+    return _verify_scrypt_fields(
+        secret,
+        cred,
+        salt_key="scrypt_salt_hex",
+        hash_key="scrypt_hash_hex",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +282,7 @@ class MemberRecord:
     disabled_at: str | None
     disabled_by: str | None
     active_credential_count: int
+    has_password: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -235,6 +302,7 @@ class MemberRecord:
             "disabled_at": self.disabled_at,
             "disabled_by": self.disabled_by,
             "active_credential_count": self.active_credential_count,
+            "has_password": self.has_password,
         }
 
 
@@ -256,6 +324,7 @@ def _to_member_record(row: dict[str, Any]) -> MemberRecord:
         disabled_at=row.get("disabled_at"),
         disabled_by=row.get("disabled_by"),
         active_credential_count=active_count,
+        has_password=row.get("password_auth") is not None,
     )
 
 
@@ -391,6 +460,8 @@ class LocalAuthStore:
                 for cred in creds
             ):
                 raise AuthIntegrityError("Invalid credentials list in memberships.json.")
+            if "password_auth" in row:
+                _validate_password_auth(row["password_auth"])
         return members
 
     def _read_members_unlocked(self, organization_key: str) -> dict[str, dict[str, Any]] | None:
@@ -776,6 +847,72 @@ class LocalAuthStore:
                 now,
             )
             return _to_member_record(row), raw_token
+
+    def set_member_password(
+        self,
+        organization_key: str,
+        principal_id: str,
+        password: str,
+        *,
+        actor: str,
+    ) -> MemberRecord:
+        org = validate_tenant_identifier(organization_key, "organization_key")
+        pid = validate_principal_id(principal_id)
+        clean_password = validate_password(password)
+        now = _utc_now_iso()
+        pw_record = _mint_password_auth(clean_password, now, actor)
+        with self._org_lock(org, create_dir=False) as auth_dir:
+            if auth_dir is None:
+                raise AuthNotFoundError(f"Member '{pid}' not found.")
+            members = self._read_members_unlocked(org)
+            if members is None or pid not in members:
+                raise AuthNotFoundError(f"Member '{pid}' not found.")
+            row = dict(members[pid])
+            row["password_auth"] = pw_record
+            row["updated_at"] = now
+            row["updated_by"] = actor
+            members[pid] = row
+            self._write_members_unlocked(org, auth_dir, members)
+            self._append_audit_unlocked(
+                org,
+                "password_updated",
+                pid,
+                actor,
+                {"password_updated": True},
+                now,
+            )
+            return _to_member_record(row)
+
+    def verify_member_password(
+        self,
+        organization_key: str,
+        principal_id: str,
+        password: str,
+    ) -> MemberRecord | None:
+        """Verify org + principal_id + password with at most one scrypt check."""
+        try:
+            org = validate_tenant_identifier(organization_key, "organization_key")
+            pid = validate_principal_id(principal_id)
+            clean_password = validate_password(password)
+        except (TenantIsolationError, AuthValidationError):
+            return None
+        members = self._read_members_unlocked(org)
+        if members is None:
+            return None
+        row = members.get(pid)
+        if row is None or row["status"] != "ACTIVE":
+            return None
+        pw_record = row.get("password_auth")
+        if pw_record is None:
+            return None
+        if not _verify_scrypt_fields(
+            clean_password,
+            pw_record,
+            salt_key="salt_hex",
+            hash_key="hash_hex",
+        ):
+            return None
+        return _to_member_record(row)
 
     def list_audit(
         self,
