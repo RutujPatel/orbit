@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import sys
@@ -18,6 +19,7 @@ from shadow_orbit.v0_auth import (
     AuthStoreError,
     LocalAuthStore,
 )
+from shadow_orbit.v0_oauth import LocalOAuthStore, OAuthProtocolError
 
 
 def _parse_projects_arg(value: str) -> list[str]:
@@ -94,6 +96,35 @@ def build_parser() -> argparse.ArgumentParser:
     aud.add_argument("--org", required=True)
     aud.add_argument("--limit", type=int, default=DEFAULT_AUDIT_LIMIT)
     aud.add_argument("--offset", type=int, default=0)
+
+    pw = sub.add_parser(
+        "set-password",
+        help="Set or reset a member's browser login password (no --password argv flag).",
+    )
+    pw.add_argument("--org", required=True)
+    pw.add_argument("--principal-id", required=True)
+    pw.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read password from stdin instead of prompting via getpass.",
+    )
+    pw.add_argument("--actor", default="cli:operator")
+
+    reg = sub.add_parser(
+        "register-client",
+        help="Register a pre-approved public OAuth client (exempt from DCR cap).",
+    )
+    reg.add_argument("--client-name", required=True)
+    reg.add_argument("--redirect-uri", action="append", required=True)
+    reg.add_argument("--client-id")
+
+    rev = sub.add_parser(
+        "revoke-grants",
+        help="Revoke all active OAuth grant families for a member immediately.",
+    )
+    rev.add_argument("--org", required=True)
+    rev.add_argument("--principal-id", required=True)
+    rev.add_argument("--actor", default="cli:operator")
 
     return parser
 
@@ -173,9 +204,46 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write(f"Error: --limit must be between 1 and {MAX_AUDIT_LIMIT}.\n")
                 return 2
             _emit(store.list_audit(args.org, limit=args.limit, offset=args.offset))
+        elif cmd == "set-password":
+            if args.password_stdin:
+                raw_pw = sys.stdin.read()
+                if raw_pw.endswith("\r\n"):
+                    raw_pw = raw_pw[:-2]
+                elif raw_pw.endswith("\n"):
+                    raw_pw = raw_pw[:-1]
+            else:
+                raw_pw = getpass.getpass("New password: ")
+                confirm_pw = getpass.getpass("Confirm password: ")
+                if raw_pw != confirm_pw:
+                    sys.stderr.write("Error: Passwords do not match.\n")
+                    return 2
+            oauth_store = LocalOAuthStore(args.store_dir)
+            member = store.set_member_password(args.org, args.principal_id, raw_pw, actor=args.actor)
+            revoked = oauth_store.revoke_member_grants(args.org, args.principal_id)
+            _emit({
+                "member": member.to_public_dict(),
+                "password_updated": True,
+                "revoked_grant_families": revoked,
+            })
+        elif cmd == "register-client":
+            oauth_store = LocalOAuthStore(args.store_dir)
+            client = oauth_store.register_pre_registered_client(
+                args.client_name,
+                list(args.redirect_uri),
+                client_id=args.client_id,
+            )
+            _emit({"client": client.to_registration_dict(), "pre_registered": True})
+        elif cmd == "revoke-grants":
+            oauth_store = LocalOAuthStore(args.store_dir)
+            revoked = oauth_store.revoke_member_grants(args.org, args.principal_id)
+            _emit({
+                "organization_key": args.org,
+                "principal_id": args.principal_id,
+                "revoked_grant_families": revoked,
+            })
         else:
             parser.error(f"Unknown command: {cmd}")
-    except (AuthStoreError, OSError, ValueError) as exc:
+    except (AuthStoreError, OAuthProtocolError, OSError, ValueError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
     return 0

@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -394,3 +396,98 @@ def test_parallel_clients_and_grants_writes_under_flock(tmp_path: Path) -> None:
         assert store.verify_access_token(raw_at, parsed[0], parsed[1]) is not None
     gdata = json.loads((tmp_path / "conc" / "orgs" / "acme-org" / "oauth" / "grants.json").read_text(encoding="utf-8"))
     assert len(gdata["tokens"]) == 48  # 24 access + 24 refresh
+
+
+def test_orbit_users_cli_oauth_commands(tmp_path: Path) -> None:
+    store_dir = tmp_path / "cli-store"
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "PYTHONPATH": str(repo_root / "src")}
+
+    def run_cli(*args: str, stdin_text: str | None = None, expect_ok: bool = True) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run(
+            [sys.executable, str(repo_root / "scripts" / "orbit_users.py"), "--store-dir", str(store_dir), *args],
+            check=False,
+            env=env,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+        )
+        if expect_ok:
+            assert proc.returncode == 0, proc.stderr
+        else:
+            assert proc.returncode != 0
+        return proc
+
+    boot = json.loads(run_cli("bootstrap-admin", "--org", "acme-org", "--principal-id", "alice").stdout)
+    api_token = boot["token"]
+
+    # Reject any --password argv flag (passwords must never hit argv/shell history).
+    run_cli(
+        "set-password", "--org", "acme-org", "--principal-id", "alice",
+        "--password", "secret-passphrase-123",
+        expect_ok=False,
+    )
+
+    # Issue an active OAuth grant before set-password and prove set-password revokes it while keeping orb_v1. intact.
+    oauth_store = LocalOAuthStore(store_dir)
+    pair = oauth_store.issue_grant_pair(
+        organization_key="acme-org",
+        principal_id="alice",
+        client_id="pre-cli-1",
+        scopes=frozenset({"orbit:read", "offline_access"}),
+        consented_project_keys=None,
+        resource="https://orbit.example.com/mcp",
+        issue_refresh=True,
+    )
+    pw = "  cli-passphrase-123  "
+    pw_out = run_cli(
+        "set-password", "--org", "acme-org", "--principal-id", "alice",
+        "--password-stdin", "--actor", "ops",
+        stdin_text=pw + "\n",
+    )
+    pw_payload = json.loads(pw_out.stdout)
+    assert pw_payload["password_updated"] is True
+    assert pw_payload["revoked_grant_families"] == 1
+    assert pw_payload["member"]["has_password"] is True
+    assert pw not in pw_out.stdout and pw not in pw_out.stderr
+    assert "hash_hex" not in pw_out.stdout
+
+    parsed_at = parse_oauth_token(pair.access_token, expected_prefix=ACCESS_TOKEN_PREFIX)
+    assert parsed_at is not None
+    assert oauth_store.verify_access_token(pair.access_token, parsed_at[0], parsed_at[1]) is None
+
+    # Verify orb_v1. API token remains valid and exact leading/trailing spaces were preserved on password.
+    from shadow_orbit.v0_auth import LocalAuthStore, parse_store_token
+    auth_store = LocalAuthStore(store_dir)
+    parsed_api = parse_store_token(api_token)
+    assert parsed_api is not None
+    assert auth_store.authenticate_store_token(*parsed_api) is not None
+    assert auth_store.verify_member_password("acme-org", "alice", pw) is not None
+    assert auth_store.verify_member_password("acme-org", "alice", pw.strip()) is None
+
+    # register-client creates pre-registered public client exempt from DCR cap.
+    reg_out = json.loads(run_cli(
+        "register-client",
+        "--client-name", "Pilot Desktop",
+        "--client-id", "pilot-desktop",
+        "--redirect-uri", "http://127.0.0.1/cb",
+        "--redirect-uri", "https://claude.ai/api/mcp/auth_callback",
+    ).stdout)
+    assert reg_out["pre_registered"] is True
+    assert reg_out["client"]["client_id"] == "pilot-desktop"
+    assert oauth_store.get_client("pilot-desktop") is not None
+
+    # revoke-grants revokes active grant families cleanly.
+    oauth_store.issue_grant_pair(
+        organization_key="acme-org",
+        principal_id="alice",
+        client_id="pilot-desktop",
+        scopes=frozenset({"orbit:read", "offline_access"}),
+        consented_project_keys=None,
+        resource="https://orbit.example.com/mcp",
+        issue_refresh=True,
+    )
+    rev_out = json.loads(run_cli(
+        "revoke-grants", "--org", "acme-org", "--principal-id", "alice", "--actor", "ops",
+    ).stdout)
+    assert rev_out["revoked_grant_families"] == 1
