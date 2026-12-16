@@ -14,9 +14,9 @@ import os
 import sys
 from typing import Any, TextIO
 
+from shadow_orbit import __version__
 from shadow_orbit.v0_store import LocalOrbitStore
-from shadow_orbit.v0_tools import OrbitV0Toolkit, TOOL_SCHEMAS
-
+from shadow_orbit.v0_tools import TOOL_SCHEMAS, OrbitV0Toolkit
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
@@ -26,7 +26,7 @@ SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
     "2025-11-25",
     "2026-07-28",
 )
-SERVER_INFO = {"name": "shadow-orbit-v0", "version": "0.1.0"}
+SERVER_INFO = {"name": "shadow-orbit-v0", "version": __version__}
 
 
 def _jsonrpc_error(
@@ -130,7 +130,7 @@ def handle_jsonrpc_message(
 
         try:
             response_payload = fn(**arguments)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return _jsonrpc_error(req_id, -32603, "Internal error.")
 
         return _jsonrpc_result(
@@ -178,7 +178,7 @@ def serve_stdio(
 
         try:
             reply = handle_jsonrpc_message(message, toolkit)
-        except Exception:
+        except Exception:  # noqa: BLE001
             req_id = message.get("id") if isinstance(message, dict) else None
             reply = _jsonrpc_error(req_id, -32603, "Internal error.")
 

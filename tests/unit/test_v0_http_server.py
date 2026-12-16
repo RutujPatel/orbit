@@ -1,22 +1,21 @@
 """Synthetic tests using a real loopback HTTP listener."""
 
-from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPConnection
 import json
 import os
-from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+from pathlib import Path
 from threading import Barrier, Thread
 
 import pytest
+from test_audit_part1_cutoff_and_coverage import _github, _ingest, _jira
 
 from shadow_orbit.v0_store import LocalOrbitStore
 from shadow_orbit.v0_tools import OrbitV0Toolkit
-
-from test_audit_part1_cutoff_and_coverage import _github, _ingest, _jira
-
 
 LABEL = "2026-W06"
 TOKEN = "test-core-credential"
@@ -37,7 +36,11 @@ def store(tmp_path):
 
 @pytest.fixture
 def request_http(store):
-    from shadow_orbit.v0_http_server import HttpAuthPrincipal, HttpServerConfig, create_server
+    from shadow_orbit.v0_http_server import (
+        HttpAuthPrincipal,
+        HttpServerConfig,
+        create_server,
+    )
 
     config = HttpServerConfig(principals=(
         HttpAuthPrincipal("core-reviewer", "acme-org", TOKEN, frozenset({"CORE"})),
@@ -628,6 +631,608 @@ def test_list_accessible_projects_scoped_unseeded_empty_and_cross_tenant(store):
             org_data = _result(rpc)["data"]
             assert org_data["access_scope"] == "ALL_IN_ORG"
             assert [row["project_key"] for row in org_data["projects"]] == ["CORE", "OPS"]
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def test_principal_role_defaults_and_validation():
+    from shadow_orbit.v0_http_server import HttpAuthPrincipal, HttpServerConfig
+
+    legacy = HttpAuthPrincipal("legacy-em", "acme-org", "tok-legacy")
+    assert legacy.role == "review_manager"
+
+    env_cfg = HttpServerConfig.from_env({
+        "ORBIT_AUTH_PRINCIPALS_JSON": json.dumps([
+            {"principal_id": "em", "organization_key": "acme-org", "token": "tok-em"},
+            {"principal_id": "adm", "organization_key": "acme-org", "token": "tok-adm", "role": "org_admin"},
+            {"principal_id": "vw", "organization_key": "acme-org", "token": "tok-vw", "role": "viewer"},
+        ]),
+    })
+    roles = {p.principal_id: p.role for p in env_cfg.principals}
+    assert roles == {"em": "review_manager", "adm": "org_admin", "vw": "viewer"}
+
+    single_cfg = HttpServerConfig.from_env({
+        "ORBIT_ORGANIZATION_KEY": "acme-org",
+        "ORBIT_AUTH_TOKEN": "tok-single",
+    })
+    assert single_cfg.principals[0].role == "review_manager"
+
+    with pytest.raises(ValueError, match="role"):
+        HttpAuthPrincipal("bad", "acme-org", "tok-bad", role="superuser")
+
+
+def test_viewer_role_reads_allowed_and_writes_denied(store, tmp_path):
+    from shadow_orbit.v0_http_server import (
+        HttpAuthPrincipal,
+        HttpServerConfig,
+        create_server,
+    )
+
+    usage_log = tmp_path / "usage.jsonl"
+    config = HttpServerConfig(principals=(
+        HttpAuthPrincipal("viewer-u", "acme-org", "tok-viewer", frozenset({"CORE"}), role="viewer"),
+        HttpAuthPrincipal("mgr-u", "acme-org", "tok-mgr", frozenset({"CORE"}), role="review_manager"),
+        HttpAuthPrincipal("adm-u", "acme-org", "tok-adm", frozenset({"CORE"}), role="org_admin"),
+    ), usage_log_path=usage_log)
+    with create_server(store, config, port=0) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+
+        def req(method, path="/mcp", *, token="tok-viewer", body=None):
+            headers = {"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {token}"}
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                body = json.dumps(body)
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                conn.request(method, path, body=body, headers=headers)
+                res = conn.getresponse()
+                return res.status, json.loads(res.read()) if res.getheader("Content-Type", "").startswith("application/json") else res.read()
+            finally:
+                conn.close()
+
+        try:
+            # All 9 tools stay advertised in tools/list for viewer.
+            st, rpc = req("POST", body={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+            assert st == 200 and len(rpc["result"]["tools"]) == 9
+
+            # Viewer can read summaries and /brief within scope.
+            st, rpc = req("POST", body={
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "get_review_summary", "arguments": {"project_key": "CORE"}},
+            })
+            assert st == 200 and _result(rpc)["ok"] is True
+            for tok in ("tok-viewer", "tok-mgr", "tok-adm"):
+                st_b, _ = req("GET", f"/brief/CORE/{LABEL}", token=tok)
+                assert st_b == 200
+
+            # Viewer is denied every write tool server-side with ACCESS_DENIED.
+            for tool_name in (
+                "record_review_decision",
+                "create_commitment",
+                "update_commitment_status",
+                "record_finding_disposition",
+            ):
+                st, rpc = req("POST", body={
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": {"project_key": "CORE"}},
+                })
+                assert st == 200
+                assert rpc["result"]["isError"] is True
+                err = _result(rpc)["error"]
+                assert err["code"] == "ACCESS_DENIED"
+                assert err["message"] == f"Role 'viewer' cannot invoke write tool '{tool_name}'."
+
+            # review_manager and org_admin reach toolkit validation (not role denial).
+            for tok in ("tok-mgr", "tok-adm"):
+                st, rpc = req("POST", token=tok, body={
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {
+                        "name": "record_review_decision",
+                        "arguments": {
+                            "project_key": "CORE",
+                            "review_label": LABEL,
+                            "decision_statement": "Keep scope",
+                            "confirmed_by_human": False,
+                        },
+                    },
+                })
+                assert st == 200 and _result(rpc)["error"]["code"] == "CONFIRMATION_REQUIRED"
+
+            # Denied viewer writes are recorded in usage.jsonl without tokens.
+            raw_log = usage_log.read_text(encoding="utf-8")
+            assert "tok-viewer" not in raw_log
+            events = [json.loads(line) for line in raw_log.splitlines()]
+            denied = [e for e in events if e.get("principal_id") == "viewer-u" and e.get("error_code") == "ACCESS_DENIED"]
+            assert len(denied) == 4
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def test_dynamic_store_auth_rescoping_superseding_and_approved_by_preserved(store):
+    from shadow_orbit.v0_auth import LocalAuthStore
+    from shadow_orbit.v0_http_server import (
+        HttpAuthPrincipal,
+        HttpServerConfig,
+        create_server,
+    )
+
+    auth_store = LocalAuthStore(store.root_dir)
+    _em, em_tok = auth_store.create_member(
+        "acme-org", "shared-em", "review_manager", allowed_project_keys=["CORE"], actor="cli:bootstrap",
+    )
+    _other_env_tok = "tok-unmigrated-env"
+    config = HttpServerConfig(principals=(
+        HttpAuthPrincipal("shared-em", "acme-org", "tok-stale-env", frozenset({"CORE", "OPS"})),
+        HttpAuthPrincipal("unmigrated-env", "acme-org", _other_env_tok, frozenset({"CORE"})),
+    ))
+    with create_server(store, config, port=0) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+
+        def req(method, path="/mcp", *, token=em_tok, body=None, headers=None):
+            hdrs = {"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {token}"}
+            if body is not None:
+                hdrs["Content-Type"] = "application/json"
+                body = json.dumps(body)
+            hdrs.update(headers or {})
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                conn.request(method, path, body=body, headers=hdrs)
+                res = conn.getresponse()
+                raw = res.read()
+                return res.status, {k.lower(): v for k, v in res.getheaders()}, raw
+            finally:
+                conn.close()
+
+        try:
+            # Store supersedes legacy env token for same (org, principal_id).
+            st, _, _ = req("GET", f"/brief/CORE/{LABEL}", token="tok-stale-env")
+            assert st == 401
+            # Unmigrated env principal still works seamlessly.
+            st, _, _ = req("GET", f"/brief/CORE/{LABEL}", token=_other_env_tok)
+            assert st == 200
+
+            # Record a decision as shared-em while review_manager on CORE.
+            st, _, raw = req("POST", body={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "record_review_decision",
+                    "arguments": {
+                        "project_key": "CORE",
+                        "review_label": LABEL,
+                        "decision_statement": "Freeze release scope",
+                        "recorded_by": "shared-em",
+                        "confirmed_by_human": True,
+                        "idempotency_key": "dec-4a-1",
+                    },
+                },
+            })
+            assert st == 200 and _result(json.loads(raw))["ok"] is True
+
+            # OPS denied before live grant update.
+            st, _, _ = req("GET", f"/brief/OPS/{LABEL}")
+            assert st == 403
+
+            # Live grant update: allow OPS only (drop CORE) — takes effect immediately!
+            auth_store.update_member(
+                "acme-org", "shared-em", allowed_project_keys=["OPS"], actor="cli:admin",
+            )
+            st, _, _ = req("GET", f"/brief/OPS/{LABEL}")
+            assert st == 200
+            st, _, _ = req("GET", f"/brief/CORE/{LABEL}")
+            assert st == 403
+
+            # Live role demotion: review_manager -> viewer blocks writes immediately.
+            auth_store.update_member("acme-org", "shared-em", role="viewer", actor="cli:admin")
+            st, _, raw = req("POST", body={
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "record_review_decision", "arguments": {"project_key": "OPS"}},
+            })
+            assert st == 200 and _result(json.loads(raw))["error"]["code"] == "ACCESS_DENIED"
+
+            # Disabling shared-em blocks auth immediately while preserving approved_by attribution.
+            auth_store.update_member("acme-org", "shared-em", status="DISABLED", actor="cli:admin")
+            st, _, _ = req("GET", f"/brief/OPS/{LABEL}")
+            assert st == 401
+            st, _, raw = req("POST", token=_other_env_tok, body={
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "get_review_summary", "arguments": {"project_key": "CORE"}},
+            })
+            assert st == 200
+            summary = _result(json.loads(raw))["data"]
+            recorded = [
+                row for row in summary["decisions"]
+                if row.get("decision_statement") == "Freeze release scope"
+            ]
+            assert len(recorded) == 1
+            assert recorded[0]["approved_by"] == "shared-em"
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def test_rate_limiter_fires_before_scrypt_and_corrupt_sibling_org_is_isolated(store, monkeypatch):
+    import hashlib
+
+    from shadow_orbit.v0_auth import (
+        FailedAuthLimiter,
+        LocalAuthStore,
+        parse_store_token,
+    )
+    from shadow_orbit.v0_http_server import (
+        HttpAuthPrincipal,
+        HttpServerConfig,
+        create_server,
+    )
+
+    auth_store = LocalAuthStore(store.root_dir)
+    _, acme_tok = auth_store.bootstrap_admin("acme-org", "acme-admin")
+    _, beta_tok = auth_store.bootstrap_admin("beta-org", "beta-admin")
+    org_b, cred_b, _ = parse_store_token(beta_tok)
+    bad_beta_tok = f"orb_v1.{org_b}.{cred_b}.{'x' * 43}"
+
+    # Corrupt beta-org memberships.json; acme-org stays completely healthy.
+    beta_file = store.root_dir / "orgs" / "beta-org" / "auth" / "memberships.json"
+    beta_data = json.loads(beta_file.read_text(encoding="utf-8"))
+    beta_data["members"]["beta-admin"]["role"] = "viewer"
+    beta_file.write_text(json.dumps(beta_data), encoding="utf-8")
+
+    # Separate credential bucket test against acme-org.
+    org_a, cred_a, _ = parse_store_token(acme_tok)
+    bad_acme_tok = f"orb_v1.{org_a}.{cred_a}.{'y' * 43}"
+
+    scrypt_calls = [0]
+    real_scrypt = hashlib.scrypt
+
+    def counting_scrypt(*args, **kwargs):
+        scrypt_calls[0] += 1
+        return real_scrypt(*args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "scrypt", counting_scrypt)
+
+    limiter = FailedAuthLimiter(ip_limit=50, credential_limit=2, clock=lambda: 100.0)
+    config = HttpServerConfig(principals=(
+        HttpAuthPrincipal("beta-env", "beta-org", "tok-beta-env"),
+        HttpAuthPrincipal("acme-env", "acme-org", "tok-acme-env"),
+    ))
+    with create_server(store, config, port=0, auth_limiter=limiter) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+
+        def req(path, token):
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                conn.request("GET", path, headers={"Authorization": f"Bearer {token}"})
+                res = conn.getresponse()
+                raw = res.read()
+                payload = (
+                    json.loads(raw)
+                    if res.getheader("Content-Type", "").startswith("application/json")
+                    else raw
+                )
+                return res.status, {k.lower(): v for k, v in res.getheaders()}, payload
+            finally:
+                conn.close()
+
+        try:
+            # Corrupt beta-org fails closed 500 INTEGRITY_ERROR on BOTH store and legacy env paths.
+            st, _, body = req(f"/brief/CORE/{LABEL}", beta_tok)
+            assert st == 500 and body["error"]["code"] == "INTEGRITY_ERROR"
+            st, _, body = req(f"/brief/CORE/{LABEL}", "tok-beta-env")
+            assert st == 500 and body["error"]["code"] == "INTEGRITY_ERROR"
+
+            # Healthy sibling org acme-org keeps serving normally (store + unmigrated env).
+            st, _, _ = req(f"/brief/CORE/{LABEL}", acme_tok)
+            assert st == 200
+            st, _, _ = req(f"/brief/CORE/{LABEL}", "tok-acme-env")
+            assert st == 200
+
+            # Malformed orb_v1. token fails 401 pre-disk with zero scrypt calls.
+            before = scrypt_calls[0]
+            st, _, _ = req(f"/brief/CORE/{LABEL}", "orb_v1.bad-token")
+            assert st == 401 and scrypt_calls[0] == before
+
+            # Two bad secrets run scrypt; third request is throttled 429 + Retry-After BEFORE scrypt.
+            assert req(f"/brief/CORE/{LABEL}", bad_acme_tok)[0] == 401
+            assert req(f"/brief/CORE/{LABEL}", bad_acme_tok)[0] == 401
+            calls_after_two = scrypt_calls[0]
+            assert calls_after_two == before + 2
+            st, hdrs, body = req(f"/brief/CORE/{LABEL}", bad_acme_tok)
+            assert st == 429 and body["error"]["code"] == "RATE_LIMITED"
+            assert int(hdrs["retry-after"]) >= 1
+            assert scrypt_calls[0] == calls_after_two
+
+            # Ensure bad_beta_tok wasn't used to skip corruption check.
+            st, _, body = req(f"/brief/CORE/{LABEL}", bad_beta_tok)
+            assert st == 500 and body["error"]["code"] == "INTEGRITY_ERROR"
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def test_store_only_startup_in_main(store):
+    from shadow_orbit.v0_auth import LocalAuthStore
+
+    auth_store = LocalAuthStore(store.root_dir)
+    _, admin_tok = auth_store.bootstrap_admin("acme-org", "boot-admin")
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in {"ORBIT_AUTH_TOKEN", "ORBIT_AUTH_PRINCIPALS_JSON", "ORBIT_ORGANIZATION_KEY"}
+    }
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "shadow_orbit.v0_http_server", "--store-dir", str(store.root_dir), "--port", "0"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        line = proc.stdout.readline().strip()
+        port = int(line.split(":")[1].split()[0])
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", f"/brief/CORE/{LABEL}", headers={"Authorization": f"Bearer {admin_tok}"})
+            res = conn.getresponse()
+            assert res.status == 200
+            res.read()
+        finally:
+            conn.close()
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=5)
+
+
+def test_admin_api_rbac_isolation_session_purge_and_secret_hygiene(store, tmp_path):
+    from shadow_orbit.v0_auth import LocalAuthStore
+    from shadow_orbit.v0_http_server import HttpServerConfig, create_server
+
+    usage_log = tmp_path / "usage.jsonl"
+    auth_store = LocalAuthStore(store.root_dir)
+    _, acme_admin_tok = auth_store.bootstrap_admin("acme-org", "acme-admin")
+    _, beta_admin_tok = auth_store.bootstrap_admin("beta-org", "beta-admin")
+    _, beta_member_tok = auth_store.create_member(
+        "beta-org", "beta-user", "viewer", allowed_project_keys=["CORE"], actor="beta-admin",
+    )
+
+    config = HttpServerConfig(
+        principals=(),
+        allow_empty_principals=True,
+        allowed_origins=frozenset({"https://app.example.com"}),
+        max_body_bytes=1024,
+        usage_log_path=usage_log,
+    )
+    with create_server(store, config, port=0) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+
+        def req(method, path, *, token=acme_admin_tok, body=None, headers=None):
+            hdrs = {"Authorization": f"Bearer {token}"}
+            if body is not None:
+                hdrs["Content-Type"] = "application/json"
+                if isinstance(body, dict):
+                    body = json.dumps(body)
+            hdrs.update(headers or {})
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                conn.request(method, path, body=body, headers=hdrs)
+                res = conn.getresponse()
+                raw = res.read()
+                payload = json.loads(raw) if raw and res.getheader("Content-Type", "").startswith("application/json") else raw
+                return res.status, {k.lower(): v for k, v in res.getheaders()}, payload
+            finally:
+                conn.close()
+
+        try:
+            # Origin allowlist enforced on /admin/*.
+            st, _, body = req("GET", "/admin/members", headers={"Origin": "https://evil.example.com"})
+            assert st == 403 and body["error"]["code"] == "ORIGIN_DENIED"
+
+            # Content-Type and body size caps enforced on /admin/*.
+            st, _, _ = req("POST", "/admin/members", body="not-json", headers={"Content-Type": "text/plain"})
+            assert st == 415
+            st, _, _ = req("POST", "/admin/members", body=json.dumps({"pad": "x" * 1200}))
+            assert st == 413
+
+            # Create a scoped viewer in acme-org; token returned ONCE with security headers.
+            st, hdrs, created = req("POST", "/admin/members", body={
+                "principal_id": "guest-1",
+                "role": "viewer",
+                "allowed_project_keys": ["CORE"],
+                "display_name": "Guest One",
+            })
+            assert st == 201
+            assert hdrs["cache-control"] == "no-store"
+            assert hdrs["x-content-type-options"] == "nosniff"
+            assert hdrs["x-request-id"].startswith("req_")
+            guest_tok = created["token"]
+            assert guest_tok.startswith("orb_v1.acme-org.")
+
+            # Duplicate create returns 409 CONFLICT.
+            st, _, body = req("POST", "/admin/members", body={"principal_id": "guest-1", "role": "viewer"})
+            assert st == 409 and body["error"]["code"] == "CONFLICT"
+
+            # Credential embedded in non-token field (display_name) is rejected and not persisted.
+            st, _, body = req("POST", "/admin/members", body={
+                "principal_id": "leaky-1",
+                "role": "viewer",
+                "display_name": f"note {acme_admin_tok}",
+            })
+            assert st == 400 and body["error"]["code"] == "INVALID_INPUT"
+            assert auth_store.get_member("acme-org", "leaky-1") is None
+
+            # Non-admin (viewer) denied on every /admin/* endpoint.
+            for m, p in (
+                ("GET", "/admin/members"),
+                ("POST", "/admin/members"),
+                ("PATCH", "/admin/members/guest-1"),
+                ("POST", "/admin/members/guest-1/rotate-token"),
+                ("GET", "/admin/audit"),
+            ):
+                st, _, body = req(m, p, token=guest_tok)
+                assert st == 403 and body["error"]["code"] == "ACCESS_DENIED"
+
+            # Cross-org isolation: acme-admin cannot access or mutate beta-org members or audit.
+            st, _, body = req("GET", "/admin/members?organization_key=beta-org")
+            assert st == 400 and body["error"]["code"] == "INVALID_INPUT"
+            st, _, body = req("GET", "/admin/members?organization_key=acme-org&organization_key=beta-org")
+            assert st == 400 and body["error"]["code"] == "INVALID_INPUT"
+            st, _, body = req("GET", "/admin/audit?organization_key=beta-org")
+            assert st == 400 and body["error"]["code"] == "INVALID_INPUT"
+            st, _, body = req("GET", "/admin/audit?organization_key=acme-org&organization_key=beta-org")
+            assert st == 400 and body["error"]["code"] == "INVALID_INPUT"
+            st, _, body = req("PATCH", "/admin/members/beta-user", body={"status": "DISABLED"})
+            assert st == 404 and body["error"]["code"] == "NOT_FOUND"
+            st, _, body = req("POST", "/admin/members/beta-user/rotate-token")
+            assert st == 404 and body["error"]["code"] == "NOT_FOUND"
+
+            # Raw HTTP/1.0 rotate-token with body and missing Content-Length is rejected (400 INVALID_LENGTH).
+            with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as raw_sock:
+                raw_sock.sendall(
+                    (
+                        "POST /admin/members/guest-1/rotate-token HTTP/1.0\r\n"
+                        f"Authorization: Bearer {acme_admin_tok}\r\n"
+                        "Content-Type: application/json\r\n"
+                        "\r\n"
+                        '{"organization_key":"beta-org"}'
+                    ).encode("ascii")
+                )
+                raw_resp = raw_sock.recv(4096).decode("ascii", errors="replace")
+            assert "400" in raw_resp.splitlines()[0] and "INVALID_LENGTH" in raw_resp
+
+            # Non-admin review_manager is also denied 403 on /admin/*.
+            st, _, mgr_created = req("POST", "/admin/members", body={"principal_id": "mgr-1", "role": "review_manager"})
+            assert st == 201
+            mgr_tok = mgr_created["token"]
+            st, _, body = req("GET", "/admin/members", token=mgr_tok)
+            assert st == 403 and body["error"]["code"] == "ACCESS_DENIED"
+            st, mgr_init_hdrs, _ = req(
+                "POST", "/mcp", token=mgr_tok,
+                headers={"Accept": "application/json, text/event-stream"},
+                body={"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": VERSION}},
+            )
+            assert st == 200 and mgr_init_hdrs["mcp-session-id"] and len(server.sessions) == 1
+            # Role demotion purges sessions immediately.
+            st, _, _ = req("PATCH", "/admin/members/mgr-1", body={"role": "viewer"})
+            assert st == 200 and len(server.sessions) == 0
+            st, mgr_init_hdrs2, _ = req(
+                "POST", "/mcp", token=mgr_tok,
+                headers={"Accept": "application/json, text/event-stream"},
+                body={"jsonrpc": "2.0", "id": 11, "method": "initialize", "params": {"protocolVersion": VERSION}},
+            )
+            assert st == 200 and mgr_init_hdrs2["mcp-session-id"] and len(server.sessions) == 1
+            # Scope change purges sessions immediately.
+            st, _, _ = req("PATCH", "/admin/members/mgr-1", body={"allowed_project_keys": ["CORE"]})
+            assert st == 200 and len(server.sessions) == 0
+
+            st, _, acme_list = req("GET", "/admin/members")
+            assert st == 200 and [m["principal_id"] for m in acme_list["members"]] == ["acme-admin", "guest-1", "mgr-1"]
+            assert guest_tok not in json.dumps(acme_list)
+            assert "scrypt_hash_hex" not in json.dumps(acme_list)
+            # Confirm beta-user is untouched and still active.
+            assert auth_store.get_member("beta-org", "beta-user").status == "ACTIVE"
+            assert beta_member_tok.startswith("orb_v1.beta-org.")
+
+            # Create an MCP session for guest-1, then rotate-token purges session immediately.
+            st, init_hdrs, _ = req(
+                "POST", "/mcp", token=guest_tok,
+                headers={"Accept": "application/json, text/event-stream"},
+                body={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": VERSION}},
+            )
+            assert st == 200
+            sid = init_hdrs["mcp-session-id"]
+            assert len(server.sessions) == 1
+
+            st, _, rot = req("POST", "/admin/members/guest-1/rotate-token")
+            assert st == 200
+            rotated_tok = rot["token"]
+            assert rotated_tok != guest_tok
+            assert len(server.sessions) == 0  # Session purged immediately!
+            st, _, _ = req("GET", f"/brief/CORE/{LABEL}", token=guest_tok)
+            assert st == 401
+            st, _, _ = req(
+                "POST", "/mcp", token=rotated_tok,
+                headers={"Accept": "application/json, text/event-stream", "Mcp-Session-Id": sid},
+                body={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            )
+            assert st == 404  # Purged session cannot be reused even with fresh token.
+
+            # New session purged when member is disabled; rotate-token on DISABLED returns 409.
+            st, _init_hdrs2, _ = req(
+                "POST", "/mcp", token=rotated_tok,
+                headers={"Accept": "application/json, text/event-stream"},
+                body={"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {"protocolVersion": VERSION}},
+            )
+            assert st == 200 and len(server.sessions) == 1
+            st, _, _ = req("PATCH", "/admin/members/guest-1", body={"status": "DISABLED"})
+            assert st == 200 and len(server.sessions) == 0
+            st, _, body = req("POST", "/admin/members/guest-1/rotate-token")
+            assert st == 409 and body["error"]["code"] == "CONFLICT"
+
+            # Last-admin protection blocks disabling or demoting sole active org_admin in store.
+            st, _, body = req("PATCH", "/admin/members/acme-admin", body={"status": "DISABLED"})
+            assert st == 409 and body["error"]["code"] == "CONFLICT"
+            st, _, body = req("PATCH", "/admin/members/acme-admin", body={"role": "viewer"})
+            assert st == 409 and body["error"]["code"] == "CONFLICT"
+
+            # Corrupt beta-org does not disrupt acme-org's /admin/* calls!
+            beta_file = store.root_dir / "orgs" / "beta-org" / "auth" / "memberships.json"
+            beta_file.write_text("{corrupt", encoding="utf-8")
+            st, _, body = req("GET", "/admin/members", token=beta_admin_tok)
+            assert st == 500 and body["error"]["code"] == "INTEGRITY_ERROR"
+            st, _, _ = req("GET", "/admin/members", token=acme_admin_tok)
+            assert st == 200
+
+            # Bounded newest-first audit log & usage.jsonl contain zero raw tokens or hashes.
+            st, _, audit = req("GET", "/admin/audit?limit=3&offset=0")
+            assert st == 200 and len(audit["events"]) == 3 and audit["truncated"] is True
+            assert audit["events"][0]["action"] == "member_disabled"
+            raw_usage = usage_log.read_text(encoding="utf-8")
+            raw_audit = (store.root_dir / "orgs" / "acme-org" / "auth" / "audit.jsonl").read_text(encoding="utf-8")
+            for secret_val in (acme_admin_tok, beta_admin_tok, guest_tok, rotated_tok, mgr_tok, "scrypt_hash_hex"):
+                assert secret_val not in raw_usage
+                assert secret_val not in raw_audit
+                assert secret_val not in json.dumps(audit)
+            assert any(json.loads(line).get("endpoint") == "/admin" for line in raw_usage.splitlines())
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def test_env_org_admin_uninitialized_org_returns_404(store) -> None:
+    from shadow_orbit.v0_http_server import (
+        HttpAuthPrincipal,
+        HttpServerConfig,
+        create_server,
+    )
+
+    admin_tok = "env-admin-token"
+    config = HttpServerConfig(
+        principals=(HttpAuthPrincipal("env-admin", "ghost-org", admin_tok, None, role="org_admin"),),
+        allowed_origins=frozenset({"https://app.example.com"}),
+    )
+    with create_server(store, config, port=0) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        try:
+            for method, path, body in (
+                ("PATCH", "/admin/members/nobody", json.dumps({"status": "DISABLED"})),
+                ("POST", "/admin/members/nobody/rotate-token", None),
+            ):
+                hdrs = {"Authorization": f"Bearer {admin_tok}"}
+                if body is not None:
+                    hdrs["Content-Type"] = "application/json"
+                conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                try:
+                    conn.request(method, path, body=body, headers=hdrs)
+                    res = conn.getresponse()
+                    payload = json.loads(res.read())
+                    assert res.status == 404 and payload["error"]["code"] == "NOT_FOUND"
+                finally:
+                    conn.close()
         finally:
             server.shutdown()
             worker.join(timeout=5)
