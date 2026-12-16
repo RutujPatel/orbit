@@ -1100,7 +1100,10 @@ def test_admin_api_rbac_isolation_session_purge_and_secret_hygiene(store, tmp_pa
                         '{"organization_key":"beta-org"}'
                     ).encode("ascii")
                 )
-                raw_resp = raw_sock.recv(4096).decode("ascii", errors="replace")
+                raw_chunks = []
+                while chunk := raw_sock.recv(4096):
+                    raw_chunks.append(chunk)
+                raw_resp = b"".join(raw_chunks).decode("ascii", errors="replace")
             assert "400" in raw_resp.splitlines()[0] and "INVALID_LENGTH" in raw_resp
 
             # Non-admin review_manager is also denied 403 on /admin/*.

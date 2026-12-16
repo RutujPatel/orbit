@@ -318,3 +318,69 @@ def test_orbit_users_cli_end_to_end(tmp_path: Path) -> None:
     assert added["token"] not in json.dumps(audit)
     assert rotated["token"] not in json.dumps(audit)
     assert "scrypt_hash_hex" not in json.dumps(audit)
+
+
+def test_optional_member_passwords_and_telemetry_enums(tmp_path: Path) -> None:
+    from shadow_orbit.v0_telemetry import _field
+
+    store = LocalAuthStore(tmp_path / "pw-store")
+    admin, _ = store.bootstrap_admin("acme-org", "alice")
+    # Existing members without password_auth stay valid and report has_password=False.
+    assert admin.has_password is False
+    assert admin.to_public_dict()["has_password"] is False
+    assert store.verify_member_password("acme-org", "alice", "long-enough-secret") is None
+
+    # Password policy: 12..256 printable UTF-8 chars, no control chars, no silent trim.
+    for bad in ("short", "x" * 257, "good-pass\nwith-nl", "good-pass\twith-tab", 12345):
+        with pytest.raises(AuthValidationError):
+            store.set_member_password("acme-org", "alice", bad, actor="alice")  # type: ignore[arg-type]
+
+    pw = "  café-passphrase-123  "
+    updated = store.set_member_password("acme-org", "alice", pw, actor="alice")
+    assert updated.has_password is True
+    assert updated.to_public_dict()["has_password"] is True
+    assert store.verify_member_password("acme-org", "alice", pw.strip()) is None
+    authed = store.verify_member_password("acme-org", "alice", pw)
+    assert authed is not None and authed.principal_id == "alice"
+    assert store.verify_member_password("other-org", "alice", pw) is None
+    assert store.verify_member_password("acme-org", "nobody", pw) is None
+    assert store.verify_member_password("acme-org", "alice", "wrong-password-123") is None
+
+    # Zero plaintext/salt/hash in public view or audit log.
+    audit = store.list_audit("acme-org", limit=10)
+    audit_dump = json.dumps(audit)
+    assert pw not in audit_dump
+    assert "salt_hex" not in audit_dump and "hash_hex" not in audit_dump
+    assert audit["events"][0]["action"] == "password_updated"
+    assert audit["events"][0]["changes"] == {"password_updated": True}
+    assert "hash_hex" not in json.dumps(updated.to_public_dict())
+
+    # Disabled member fails password verification immediately.
+    store.create_member("acme-org", "bob", "viewer", actor="alice")
+    store.set_member_password("acme-org", "bob", "bob-passphrase-123", actor="alice")
+    store.update_member("acme-org", "bob", status="DISABLED", actor="alice")
+    assert store.verify_member_password("acme-org", "bob", "bob-passphrase-123") is None
+
+    # Malformed password_auth fails schema validation with AuthIntegrityError even with valid SHA-256.
+    mpath = tmp_path / "pw-store" / "orgs" / "acme-org" / "auth" / "memberships.json"
+    env = json.loads(mpath.read_text(encoding="utf-8"))
+    env["members"]["alice"]["password_auth"]["scrypt_n"] = 3  # not power of 2
+    body = {k: env[k] for k in ("schema_version", "organization_key", "members")}
+    env["content_sha256"] = _sha256_canonical(body)
+    mpath.write_text(json.dumps(env), encoding="utf-8")
+    with pytest.raises(AuthIntegrityError, match="password_auth"):
+        store.list_members("acme-org")
+
+    # v0_telemetry.py _ENUMS accept OAuth endpoints and uppercase error codes.
+    assert _field("endpoint", "/.well-known") == "/.well-known"
+    assert _field("endpoint", "/oauth") == "/oauth"
+    for code in (
+        "CSRF_FAILED",
+        "INVALID_CLIENT",
+        "INVALID_GRANT",
+        "INVALID_REDIRECT_URI",
+        "INVALID_SCOPE",
+        "INVALID_TARGET",
+        "UNSUPPORTED_GRANT_TYPE",
+    ):
+        assert _field("error_code", code) == code

@@ -373,3 +373,25 @@ provider calls. `--force` attempts collection again subject to immutable
 snapshot and fixture checks. A changed capture requires a fresh label.
 
 Use the cron or systemd example on the Docker host. [Scheduler examples](../../deploy/orbit-sync.cron.example)
+
+## 9. Enable MCP OAuth 2.1 browser sign-in (optional)
+
+OAuth 2.1 is disabled by default so static-token (`orb_v1.` / `ORBIT_AUTH_PRINCIPALS_JSON`) deployments stay unchanged. To let MCP clients sign in via browser instead of copying static tokens:
+
+1. Set `ORBIT_OAUTH_ISSUER="https://orbit.example.com"` (or pass `--oauth-issuer`) in the server environment. HTTPS is required outside loopback hosts (`localhost`, `127.0.0.1`, `::1`). Keep `ORBIT_ALLOWED_ORIGINS` unchanged for `/mcp` and `/admin/*`; `/oauth/authorize` and `/oauth/logout` enforce same-origin checks against the configured issuer plus CSRF tokens. `deploy/Caddyfile.example` already proxies `/.well-known/*` and `/oauth/*` with `HSTS`, `nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
+2. Set a browser login password (12–256 printable characters, interactive prompt or `--password-stdin`; no `--password` argv flag) for each authorized member. Setting or resetting a password immediately revokes that member's browser sessions and active OAuth grants while leaving headless `orb_v1.` tokens intact:
+
+```bash
+python3 scripts/orbit_users.py --store-dir "$ORBIT_PILOT_DIR/store" \
+  set-password --org "$ORBIT_PILOT_ORG" --principal-id alice
+```
+
+3. Clients supporting RFC 7591 Dynamic Client Registration register automatically at `POST /oauth/register` (rate-limited at 10/hr/IP, capped at 256 dynamic clients, zero outbound CIMD fetches). To pre-register a client outside the DCR cap, or revoke a member's OAuth grants during incident response:
+
+```bash
+python3 scripts/orbit_users.py --store-dir "$ORBIT_PILOT_DIR/store" \
+  register-client --client-name "Desktop Client" --redirect-uri "http://127.0.0.1/callback"
+
+python3 scripts/orbit_users.py --store-dir "$ORBIT_PILOT_DIR/store" \
+  revoke-grants --org "$ORBIT_PILOT_ORG" --principal-id alice
+```
