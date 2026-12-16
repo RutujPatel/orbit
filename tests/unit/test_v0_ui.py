@@ -136,9 +136,18 @@ def test_stdio_resources_list_and_read(tmp_path: Path) -> None:
 
 
 def test_telemetry_enums_and_strict_csp() -> None:
+    from shadow_orbit.v0_ui import APP_JS
+
     assert _field("endpoint", "/app") == "/app"
     assert _field("rpc_method", "resources/list") == "resources/list"
     assert _field("rpc_method", "resources/read") == "resources/read"
     csp = build_csp_header(strict_app=True)
     assert csp == APP_STRICT_CSP
     assert "'unsafe-inline'" not in csp and "unsafe-eval" not in csp
+
+    # Static scan of the full /app/app.js bundle forbids untrusted DOM sinks, web storage, and external URLs.
+    for pat in FORBIDDEN_UI_PATTERNS + (r"https?://",):
+        assert re.search(pat, APP_JS) is None, f"Forbidden pattern {pat!r} found in APP_JS"
+    assert "X-Orbit-CSRF" in APP_JS
+    assert "confirmed_by_human" in APP_JS
+    assert "idempotency_key" in APP_JS

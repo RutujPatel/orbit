@@ -380,29 +380,683 @@ def read_mcp_ui_resource(uri: str) -> dict[str, Any] | None:
 APP_CSS = (
     ":root{color-scheme:light dark;--bg:#f8fafc;--surface:#ffffff;--fg:#0f172a;--muted:#475569;"
     "--border:#cbd5e1;--accent:#1d4ed8;--accent-fg:#ffffff;--warn-bg:#fef3c7;--warn-fg:#92400e;"
-    "--err-bg:#fee2e2;--err-fg:#991b1b;--ok-bg:#dcfce7;--ok-fg:#166534}"
+    "--err-bg:#fee2e2;--err-fg:#991b1b;--ok-bg:#dcfce7;--ok-fg:#166534;--chip:#e2e8f0}"
     "@media(prefers-color-scheme:dark){:root{--bg:#0f172a;--surface:#1e293b;--fg:#f1f5f9;"
     "--muted:#94a3b8;--border:#334155;--accent:#60a5fa;--accent-fg:#0f172a;--warn-bg:#451a03;"
-    "--warn-fg:#fde68a;--err-bg:#450a0a;--err-fg:#fecaca;--ok-bg:#052e16;--ok-fg:#bbf7d0}}"
+    "--warn-fg:#fde68a;--err-bg:#450a0a;--err-fg:#fecaca;--ok-bg:#052e16;--ok-fg:#bbf7d0;--chip:#334155}}"
     "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);"
     "font:14px/1.5 system-ui,-apple-system,sans-serif}"
-    "main{max-width:1080px;margin:0 auto;padding:20px 16px}"
+    "header.topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;"
+    "padding:12px 20px;background:var(--surface);border-bottom:1px solid var(--border)}"
+    ".brand{font-weight:700;font-size:15px}.user-meta{color:var(--muted);font-size:13px;display:flex;align-items:center;gap:10px}"
+    "nav.tabs{display:flex;flex-wrap:wrap;gap:6px;padding:10px 20px;background:var(--surface);border-bottom:1px solid var(--border)}"
+    "nav.tabs button[aria-selected='true']{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}"
+    "main{max-width:1120px;margin:0 auto;padding:18px 16px}"
     ".card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:16px;margin:12px 0}"
+    ".row{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}.row>*{flex:1 1 180px}.row>button{flex:0 0 auto}"
     ".login-wrap{max-width:420px;margin:56px auto;padding:0 16px}"
-    "label{display:block;margin-top:12px;font-weight:600;font-size:13px}"
+    "label{display:block;margin-top:10px;font-weight:600;font-size:13px}"
+    "label.inline{display:flex;align-items:center;gap:8px;font-weight:500}"
+    "label.inline input[type='checkbox']{width:auto;margin:0}"
     "input,select,textarea{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;"
     "background:var(--surface);color:var(--fg);font:inherit;margin-top:4px}"
-    "button{cursor:pointer;padding:8px 14px;border-radius:6px;border:1px solid var(--border);"
-    "background:var(--surface);color:var(--fg);font:inherit;font-weight:600}"
+    "textarea{min-height:76px;resize:vertical}"
+    "button{cursor:pointer;padding:7px 13px;border-radius:6px;border:1px solid var(--border);"
+    "background:var(--surface);color:var(--fg);font:inherit;font-weight:600;font-size:13px}"
     "button.primary{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}"
+    "button.danger{color:var(--err-fg);border-color:var(--err-fg)}"
     "button:disabled{opacity:.55;cursor:not-allowed}"
     ".banner{padding:10px 12px;border-radius:8px;margin:10px 0;font-size:13px}"
     ".banner.warn{background:var(--warn-bg);color:var(--warn-fg)}"
     ".banner.err{background:var(--err-bg);color:var(--err-fg)}"
     ".banner.ok{background:var(--ok-bg);color:var(--ok-fg)}"
+    ".table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px;margin:8px 0}"
+    "th,td{text-align:left;padding:8px;border-bottom:1px solid var(--border);vertical-align:top}"
+    "th{color:var(--muted);font-weight:600}.tag{display:inline-block;padding:2px 7px;border-radius:999px;"
+    "background:var(--chip);font-weight:700;font-size:12px}.muted{color:var(--muted);font-size:12px}"
+    ".actions{display:flex;flex-wrap:wrap;gap:6px}a{color:var(--accent)}"
+    ".modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.55);display:flex;"
+    "align-items:center;justify-content:center;padding:16px;z-index:50}"
+    ".modal{background:var(--surface);border:1px solid var(--border);border-radius:12px;"
+    "max-width:560px;width:100%;max-height:88vh;overflow-y:auto;padding:18px}"
+    "pre.preview{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;"
+    "font-size:12px;white-space:pre-wrap;word-break:break-word;margin:10px 0}"
+    "code.token-box{display:block;padding:10px;border-radius:8px;background:var(--bg);"
+    "border:1px solid var(--border);word-break:break-all;font-size:12px;margin:10px 0}"
+    "@media(max-width:720px){header.topbar,nav.tabs{padding:10px 12px}.row>*{flex:1 1 100%}}"
 )
 
-APP_JS = "(function(){})();\n"
+APP_JS = r"""
+(function(){
+  "use strict";
+  const csrfMeta = document.querySelector("meta[name='orbit-csrf']");
+  const CSRF = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
+  const appRoot = document.getElementById("app-root");
+  const TAG_MAP = {
+    OVERDUE_HIGH_PRIORITY: "Past due",
+    BLOCKED_WORK: "Blocked",
+    STALLED_WORK: "Stuck",
+    CROSS_SOURCE_MISMATCH: "Mismatch",
+    INSUFFICIENT_EVIDENCE: "Unverified",
+    CLOSED_WITH_LATER_CODE_ACTIVITY: "Note"
+  };
+  const state = {
+    me: null,
+    projects: [],
+    projectKey: "ALL",
+    reviewLabel: "",
+    tab: "brief",
+    flash: null
+  };
+
+  function el(tag, attrs, ...children){
+    const node = document.createElement(tag);
+    if(attrs){
+      for(const [k, v] of Object.entries(attrs)){
+        if(v === null || v === undefined || v === false) continue;
+        if(k === "className") node.className = String(v);
+        else if(k === "checked") node.checked = Boolean(v);
+        else if(k === "disabled") node.disabled = Boolean(v);
+        else if(k === "value") node.value = String(v);
+        else if(k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+        else if(k === "href"){
+          try {
+            const u = new URL(String(v));
+            if(u.protocol === "https:" || u.protocol === "http:"){
+              node.setAttribute("href", u.toString());
+              node.setAttribute("rel", "noopener noreferrer");
+              node.setAttribute("target", "_blank");
+            }
+          } catch(_e) {}
+        } else node.setAttribute(k, String(v));
+      }
+    }
+    for(const c of children){
+      if(c === null || c === undefined || c === false) continue;
+      node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+    }
+    return node;
+  }
+
+  function clear(node){
+    while(node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function randomKey(){
+    if(window.crypto && typeof window.crypto.randomUUID === "function"){
+      return "ui_" + window.crypto.randomUUID();
+    }
+    return "ui_" + String(Date.now()) + "_" + String(Math.floor(Math.random() * 1e9));
+  }
+
+  function tagLabel(f){
+    const code = f.finding_type || f.rule_id || f.category || "";
+    return TAG_MAP[code] || (f.status_label ? String(f.status_label) : "Warning");
+  }
+
+  function canWrite(){
+    return Boolean(state.me && state.me.role !== "viewer");
+  }
+
+  function isAdmin(){
+    return Boolean(state.me && state.me.role === "org_admin");
+  }
+
+  async function api(method, url, body){
+    const opts = {method: method, credentials: "same-origin", headers: {}};
+    if(method !== "GET"){
+      opts.headers["X-Orbit-CSRF"] = CSRF;
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body === undefined ? {} : body);
+    }
+    let resp;
+    try {
+      resp = await window.fetch(url, opts);
+    } catch(_e) {
+      return {ok: false, status: 0, code: "NETWORK_ERROR", message: "Unable to reach ORBIT server."};
+    }
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch(_e) {
+      data = null;
+    }
+    if(resp.ok){
+      return {ok: true, status: resp.status, data: data};
+    }
+    const errObj = data && data.error ? data.error : {};
+    return {
+      ok: false,
+      status: resp.status,
+      code: errObj.code || "HTTP_ERROR",
+      message: errObj.message || ("Request failed (" + String(resp.status) + ").")
+    };
+  }
+
+  function renderErrorBanner(target, res){
+    if(res.status === 401){
+      target.appendChild(el("div", {className: "banner err", role: "alert"},
+        el("strong", null, "Session expired. "),
+        "Please ",
+        el("a", {href: "/app/login"}, "sign in again"),
+        "."
+      ));
+      return;
+    }
+    if(res.status === 403){
+      target.appendChild(el("div", {className: "banner err", role: "alert"},
+        el("strong", null, "Access denied: "),
+        res.message
+      ));
+      return;
+    }
+    target.appendChild(el("div", {className: "banner err", role: "alert"}, res.message));
+  }
+
+  function renderWarnings(target, d){
+    if(d.scope_warning) target.appendChild(el("div", {className: "banner warn", role: "status"}, String(d.scope_warning)));
+    if(Array.isArray(d.omitted_projects) && d.omitted_projects.length){
+      target.appendChild(el("div", {className: "banner warn", role: "status"}, "Omitted projects: " + d.omitted_projects.join(", ")));
+    }
+    const cov = d.source_coverage || {};
+    const gaps = [];
+    for(const k of ["jira_status", "github_status"]){
+      if(cov[k] && cov[k] !== "COMPLETE") gaps.push(k.replace("_status", "") + ": " + String(cov[k]).toLowerCase());
+    }
+    if(gaps.length){
+      target.appendChild(el("div", {className: "banner warn", role: "status"}, "Partial source coverage (" + gaps.join("; ") + ")."));
+    }
+    if(d.truncation && d.truncation.any_truncated){
+      target.appendChild(el("div", {className: "banner warn", role: "status"}, "Results were shortened to fit display limits."));
+    }
+    if(typeof d.unreadable_snapshot_count === "number" && d.unreadable_snapshot_count > 0){
+      target.appendChild(el("div", {className: "banner warn", role: "status"}, String(d.unreadable_snapshot_count) + " snapshot(s) could not be read."));
+    }
+  }
+
+  function openModal(title, bodyBuilder){
+    const backdrop = el("div", {className: "modal-backdrop", role: "dialog", "aria-modal": "true"});
+    function close(){
+      if(backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+    }
+    const card = el("div", {className: "modal"}, el("h2", null, title));
+    bodyBuilder(card, close);
+    backdrop.appendChild(card);
+    backdrop.addEventListener("click", function(ev){ if(ev.target === backdrop) close(); });
+    document.body.appendChild(backdrop);
+    return close;
+  }
+
+  function openConfirmWriteModal(title, method, url, basePayload, onSuccess){
+    const idemKey = randomKey();
+    const payload = Object.assign({}, basePayload, {
+      idempotency_key: idemKey,
+      confirmed_by_human: true
+    });
+    openModal(title, function(card, close){
+      const errSlot = el("div", null);
+      const box = el("input", {type: "checkbox"});
+      const btn = el("button", {type: "button", className: "primary", disabled: true}, "Confirm & Record");
+      box.addEventListener("change", function(){ btn.disabled = !box.checked; });
+      btn.addEventListener("click", async function(){
+        btn.disabled = true;
+        clear(errSlot);
+        const res = await api(method, url, payload);
+        if(!res.ok){
+          renderErrorBanner(errSlot, res);
+          btn.disabled = !box.checked;
+          return;
+        }
+        state.flash = {cls: "ok", text: "Recorded successfully."};
+        close();
+        if(onSuccess) onSuccess(res.data);
+      });
+      card.appendChild(el("p", {className: "muted"}, "Review the exact change below before recording."));
+      card.appendChild(el("pre", {className: "preview"}, JSON.stringify(payload, null, 2)));
+      card.appendChild(el("label", {className: "inline"}, box, "I confirm this human-reviewed change."));
+      card.appendChild(errSlot);
+      card.appendChild(el("div", {className: "actions"}, btn, el("button", {type: "button", onClick: close}, "Cancel")));
+    });
+  }
+
+  function openTokenModal(tokenValue){
+    let ephemeral = tokenValue;
+    openModal("One-Time Bearer Token", function(card, close){
+      const note = el("p", {className: "muted"}, "Copy this token now. It is shown only once and is not stored in the browser.");
+      const box = el("code", {className: "token-box"}, ephemeral);
+      const copyBtn = el("button", {type: "button", className: "primary", onClick: async function(){
+        try {
+          if(navigator.clipboard && navigator.clipboard.writeText){
+            await navigator.clipboard.writeText(ephemeral);
+            copyBtn.textContent = "Copied";
+          }
+        } catch(_e) {}
+      }}, "Copy token");
+      const doneBtn = el("button", {type: "button", onClick: function(){
+        ephemeral = "";
+        box.textContent = "";
+        close();
+      }}, "Done");
+      card.appendChild(note);
+      card.appendChild(box);
+      card.appendChild(el("div", {className: "actions"}, copyBtn, doneBtn));
+    });
+  }
+
+  function openEvidenceModal(projectKey, reviewLabel, findingId){
+    openModal("Finding Evidence", function(card, close){
+      const slot = el("div", null, el("p", {className: "muted"}, "Loading evidence..."));
+      card.appendChild(slot);
+      card.appendChild(el("div", {className: "actions"}, el("button", {type: "button", onClick: close}, "Close")));
+      const qs = new URLSearchParams({project_key: projectKey, review_label: reviewLabel, finding_id: findingId});
+      api("GET", "/app/api/evidence?" + qs.toString()).then(function(res){
+        clear(slot);
+        if(!res.ok){ renderErrorBanner(slot, res); return; }
+        const d = res.data && res.data.data ? res.data.data : {};
+        renderWarnings(slot, d);
+        slot.appendChild(el("p", null, el("strong", null, d.title || d.finding_id || findingId)));
+        if(d.explanation || d.plain_summary) slot.appendChild(el("p", null, String(d.explanation || d.plain_summary)));
+        const records = Array.isArray(d.evidence) ? d.evidence : (Array.isArray(d.records) ? d.records : []);
+        if(records.length){
+          const ul = el("ul", null);
+          for(const rec of records.slice(0, 50)){
+            const label = rec.label || rec.record_locator || rec.summary || rec.entity_id || "Record";
+            const url = rec.source_url || rec.url;
+            ul.appendChild(el("li", null, url ? el("a", {href: url}, label) : el("span", null, label)));
+          }
+          slot.appendChild(ul);
+        } else {
+          slot.appendChild(el("p", {className: "muted"}, "No linked supporting records returned."));
+        }
+        if(canWrite()){
+          const dispSel = el("select", null,
+            el("option", {value: "ACKNOWLEDGED"}, "Acknowledged"),
+            el("option", {value: "RESOLVED"}, "Resolved"),
+            el("option", {value: "DEFERRED"}, "Deferred"),
+            el("option", {value: "FALSE_POSITIVE"}, "Not an issue")
+          );
+          const ratInput = el("textarea", {placeholder: "Short rationale"});
+          slot.appendChild(el("label", null, "Record disposition", dispSel));
+          slot.appendChild(el("label", null, "Rationale", ratInput));
+          slot.appendChild(el("button", {type: "button", className: "primary", onClick: function(){
+            openConfirmWriteModal("Confirm Finding Disposition", "POST", "/app/api/dispositions", {
+              project_key: projectKey,
+              review_label: reviewLabel,
+              finding_id: findingId,
+              disposition: dispSel.value,
+              rationale: ratInput.value || null,
+              recorded_by: state.me.principal_id
+            }, function(){ close(); renderCurrentTab(); });
+          }}, "Preview disposition"));
+        }
+      });
+    });
+  }
+
+  function renderHeaderAndNav(){
+    const top = el("header", {className: "topbar"},
+      el("div", {className: "brand"}, "ORBIT Executive Workspace"),
+      el("div", {className: "user-meta"},
+        el("span", null, state.me.organization_key + " / " + state.me.principal_id + " (" + state.me.role + ")"),
+        el("form", {method: "post", action: "/app/logout"},
+          el("input", {type: "hidden", name: "csrf_token", value: CSRF}),
+          el("button", {type: "submit"}, "Sign out")
+        )
+      )
+    );
+    const tabs = [["brief", "Brief"], ["diff", "Period Diff"], ["actions", "Commitments & Decisions"]];
+    if(isAdmin()) tabs.push(["admin", "Team & Sharing"]);
+    const nav = el("nav", {className: "tabs", role: "tablist"});
+    for(const [id, label] of tabs){
+      nav.appendChild(el("button", {
+        type: "button",
+        role: "tab",
+        "aria-selected": state.tab === id ? "true" : "false",
+        onClick: function(){ state.tab = id; state.flash = null; renderShell(); }
+      }, label));
+    }
+    return [top, nav];
+  }
+
+  async function renderBriefView(main){
+    const controls = el("section", {className: "card"});
+    const projSel = el("select", null, el("option", {value: "ALL"}, "All accessible projects"));
+    for(const p of state.projects){
+      projSel.appendChild(el("option", {value: p.project_key}, p.project_key + (p.snapshot_count === 0 ? " (no reviews synced)" : "")));
+    }
+    projSel.value = state.projectKey;
+    const labelIn = el("input", {type: "text", value: state.reviewLabel, placeholder: "Latest review"});
+    const goBtn = el("button", {type: "button", className: "primary", onClick: function(){
+      state.projectKey = projSel.value;
+      state.reviewLabel = labelIn.value.trim();
+      renderBriefView(main);
+    }}, "Load brief");
+    controls.appendChild(el("div", {className: "row"},
+      el("label", null, "Project scope", projSel),
+      el("label", null, "Review label (optional)", labelIn),
+      goBtn
+    ));
+    clear(main);
+    main.appendChild(controls);
+    const body = el("section", {className: "card"}, el("p", {className: "muted"}, "Loading review brief..."));
+    main.appendChild(body);
+    if(!state.projects.length){
+      clear(body);
+      body.appendChild(el("p", null, "No accessible projects assigned yet."));
+      return;
+    }
+    const qs = new URLSearchParams({project_key: state.projectKey});
+    if(state.reviewLabel) qs.set("review_label", state.reviewLabel);
+    const res = await api("GET", "/app/api/brief?" + qs.toString());
+    clear(body);
+    if(!res.ok){ renderErrorBanner(body, res); return; }
+    const d = res.data && res.data.data ? res.data.data : {};
+    const scope = (Array.isArray(d.projects_included) && d.projects_included.length === 1) ? d.projects_included[0] : state.projectKey;
+    const label = d.review_label || (d.review && d.review.review_label) || "Latest";
+    body.appendChild(el("h1", null, scope + " \u00b7 " + label));
+    renderWarnings(body, d);
+    const findings = Array.isArray(d.findings) ? d.findings : [];
+    const comms = Array.isArray(d.commitments) ? d.commitments : [];
+    const lead = findings.length
+      ? String(findings.length) + " attention item(s) and " + String(comms.length) + " commitment(s)."
+      : "No open findings in this review.";
+    body.appendChild(el("p", null, el("strong", null, "Bottom line: "), lead));
+    if(findings.length){
+      const tbody = el("tbody", null);
+      for(const f of findings.slice(0, 100)){
+        const pk = f.project_key || (Array.isArray(d.projects_included) && d.projects_included.length === 1 ? d.projects_included[0] : "");
+        const fid = f.finding_id || "";
+        const evBtn = (pk && fid && label)
+          ? el("button", {type: "button", onClick: function(){ openEvidenceModal(pk, label, fid); }}, "Evidence")
+          : null;
+        tbody.appendChild(el("tr", null,
+          el("td", null, el("span", {className: "tag"}, tagLabel(f))),
+          el("td", null, f.title || f.summary || fid || "Item"),
+          el("td", null, f.owner || f.assignee || ""),
+          el("td", null, evBtn)
+        ));
+      }
+      body.appendChild(el("div", {className: "table-wrap"}, el("table", null,
+        el("thead", null, el("tr", null, el("th", null, "Status"), el("th", null, "Item"), el("th", null, "Owner"), el("th", null, "Details"))),
+        tbody
+      )));
+    } else {
+      body.appendChild(el("p", {className: "muted"}, "No open findings in this review."));
+    }
+    const cutoff = (d.source_coverage && d.source_coverage.source_cutoff_at) || (d.review && d.review.source_cutoff_at) || "";
+    if(cutoff) body.appendChild(el("p", {className: "muted"}, "Snapshot cutoff: " + cutoff + " (chat, email, and CI/CD outside Jira/GitHub are not included)."));
+  }
+
+  function renderDiffView(main){
+    clear(main);
+    const projSel = el("select", null, el("option", {value: "ALL"}, "All accessible projects"));
+    for(const p of state.projects) projSel.appendChild(el("option", {value: p.project_key}, p.project_key));
+    const priorIn = el("input", {type: "text", placeholder: "e.g. 2026-W05"});
+    const currIn = el("input", {type: "text", placeholder: "e.g. 2026-W06"});
+    const out = el("section", {className: "card"}, el("p", {className: "muted"}, "Enter two review labels to compare changes."));
+    const goBtn = el("button", {type: "button", className: "primary", onClick: async function(){
+      if(!priorIn.value.trim() || !currIn.value.trim()){
+        clear(out);
+        out.appendChild(el("div", {className: "banner warn"}, "Both prior and current review labels are required."));
+        return;
+      }
+      clear(out);
+      out.appendChild(el("p", {className: "muted"}, "Loading diff..."));
+      const qs = new URLSearchParams({
+        project_key: projSel.value,
+        prior_review_label: priorIn.value.trim(),
+        current_review_label: currIn.value.trim()
+      });
+      const res = await api("GET", "/app/api/diff?" + qs.toString());
+      clear(out);
+      if(!res.ok){ renderErrorBanner(out, res); return; }
+      const d = res.data && res.data.data ? res.data.data : {};
+      renderWarnings(out, d);
+      const groups = [
+        ["New items", d.new_findings || d.newly_appeared_findings],
+        ["Still open", d.persisting_findings],
+        ["Resolved", d.resolved_findings],
+        ["Unverified", d.unable_to_reassess_findings]
+      ];
+      let any = false;
+      for(const [title, list] of groups){
+        if(!Array.isArray(list) || !list.length) continue;
+        any = true;
+        out.appendChild(el("h2", null, title + " (" + String(list.length) + ")"));
+        const ul = el("ul", null);
+        for(const f of list.slice(0, 50)){
+          ul.appendChild(el("li", null, el("span", {className: "tag"}, title === "Resolved" ? "Resolved" : (title === "Unverified" ? "Unverified" : tagLabel(f))), " ", f.title || f.summary || f.finding_id || String(f)));
+        }
+        out.appendChild(ul);
+      }
+      if(!any) out.appendChild(el("p", {className: "muted"}, "No finding changes between these reviews."));
+    }}, "Compare");
+    main.appendChild(el("section", {className: "card"},
+      el("div", {className: "row"},
+        el("label", null, "Project", projSel),
+        el("label", null, "Prior review", priorIn),
+        el("label", null, "Current review", currIn),
+        goBtn
+      )
+    ));
+    main.appendChild(out);
+  }
+
+  function renderActionsView(main){
+    clear(main);
+    if(!canWrite()){
+      main.appendChild(el("section", {className: "card"},
+        el("p", {className: "muted"}, "Read-only viewer role: write actions are disabled.")
+      ));
+      return;
+    }
+    const projOpts = function(){
+      const s = el("select", null);
+      for(const p of state.projects) s.appendChild(el("option", {value: p.project_key}, p.project_key));
+      return s;
+    };
+    const decProj = projOpts();
+    const decLabel = el("input", {type: "text", placeholder: "e.g. 2026-W06"});
+    const decStmt = el("textarea", {placeholder: "Decision statement"});
+    main.appendChild(el("section", {className: "card"},
+      el("h2", null, "Record Review Decision"),
+      el("div", {className: "row"}, el("label", null, "Project", decProj), el("label", null, "Review label", decLabel)),
+      el("label", null, "Decision statement", decStmt),
+      el("p", null, el("button", {type: "button", className: "primary", onClick: function(){
+        openConfirmWriteModal("Confirm Decision", "POST", "/app/api/decisions", {
+          project_key: decProj.value,
+          review_label: decLabel.value.trim(),
+          decision_statement: decStmt.value.trim(),
+          recorded_by: state.me.principal_id
+        }, function(){ renderShell(); });
+      }}, "Preview decision"))
+    ));
+
+    const comProj = projOpts();
+    const comLabel = el("input", {type: "text", placeholder: "e.g. 2026-W06"});
+    const comSum = el("input", {type: "text", placeholder: "Commitment summary"});
+    const comOwner = el("input", {type: "text", placeholder: "Owner"});
+    const comDue = el("input", {type: "text", placeholder: "2026-04-01T00:00:00Z"});
+    main.appendChild(el("section", {className: "card"},
+      el("h2", null, "Create Commitment"),
+      el("div", {className: "row"}, el("label", null, "Project", comProj), el("label", null, "Review label", comLabel)),
+      el("label", null, "Summary", comSum),
+      el("div", {className: "row"}, el("label", null, "Owner", comOwner), el("label", null, "Due (ISO UTC)", comDue)),
+      el("p", null, el("button", {type: "button", className: "primary", onClick: function(){
+        openConfirmWriteModal("Confirm Commitment", "POST", "/app/api/commitments", {
+          project_key: comProj.value,
+          origin_review_label: comLabel.value.trim(),
+          summary: comSum.value.trim(),
+          owner: comOwner.value.trim(),
+          due_at: comDue.value.trim(),
+          recorded_by: state.me.principal_id
+        }, function(){ renderShell(); });
+      }}, "Preview commitment"))
+    ));
+
+    const updProj = projOpts();
+    const updId = el("input", {type: "text", placeholder: "Commitment ID"});
+    const updStatus = el("select", null,
+      el("option", {value: "OPEN"}, "Open"),
+      el("option", {value: "COMPLETED"}, "Completed"),
+      el("option", {value: "CANCELLED"}, "Cancelled")
+    );
+    main.appendChild(el("section", {className: "card"},
+      el("h2", null, "Update Commitment Status"),
+      el("div", {className: "row"}, el("label", null, "Project", updProj), el("label", null, "Commitment ID", updId), el("label", null, "New status", updStatus)),
+      el("p", null, el("button", {type: "button", className: "primary", onClick: function(){
+        const cid = encodeURIComponent(updId.value.trim());
+        openConfirmWriteModal("Confirm Status Update", "PATCH", "/app/api/commitments/" + cid, {
+          project_key: updProj.value,
+          new_status: updStatus.value,
+          recorded_by: state.me.principal_id
+        }, function(){ renderShell(); });
+      }}, "Preview status update"))
+    ));
+  }
+
+  async function renderAdminView(main){
+    clear(main);
+    const slot = el("section", {className: "card"}, el("p", {className: "muted"}, "Loading members..."));
+    main.appendChild(slot);
+    const res = await api("GET", "/app/api/admin/members");
+    clear(slot);
+    if(!res.ok){ renderErrorBanner(slot, res); return; }
+    const members = res.data && Array.isArray(res.data.members) ? res.data.members : [];
+    const tbody = el("tbody", null);
+    for(const m of members){
+      const scope = m.allowed_project_keys === null ? "ALL_IN_ORG" : (m.allowed_project_keys.join(", ") || "(none)");
+      const actions = el("div", {className: "actions"},
+        el("button", {type: "button", onClick: function(){
+          openModal("Rotate Token: " + m.principal_id, function(card, close){
+            const err = el("div", null);
+            const btn = el("button", {type: "button", className: "primary", onClick: async function(){
+              btn.disabled = true;
+              const r = await api("POST", "/app/api/admin/members/" + encodeURIComponent(m.principal_id) + "/rotate-token", {});
+              if(!r.ok){ renderErrorBanner(err, r); btn.disabled = false; return; }
+              close();
+              if(r.data && r.data.token) openTokenModal(r.data.token);
+            }}, "Rotate now");
+            card.appendChild(el("p", {className: "muted"}, "Revokes prior Bearer tokens immediately."));
+            card.appendChild(err);
+            card.appendChild(el("div", {className: "actions"}, btn, el("button", {type: "button", onClick: close}, "Cancel")));
+          });
+        }}, "Rotate token"),
+        el("button", {type: "button", onClick: function(){
+          openModal("Set Password: " + m.principal_id, function(card, close){
+            const pwIn = el("input", {type: "password", placeholder: "12 to 256 printable characters"});
+            const err = el("div", null);
+            const btn = el("button", {type: "button", className: "primary", onClick: async function(){
+              btn.disabled = true;
+              const r = await api("POST", "/app/api/admin/members/" + encodeURIComponent(m.principal_id) + "/password", {password: pwIn.value});
+              if(!r.ok){ renderErrorBanner(err, r); btn.disabled = false; return; }
+              pwIn.value = "";
+              state.flash = {cls: "ok", text: "Password updated."};
+              close();
+              renderAdminView(main);
+            }}, "Save password");
+            card.appendChild(el("label", null, "New password", pwIn));
+            card.appendChild(err);
+            card.appendChild(el("div", {className: "actions"}, btn, el("button", {type: "button", onClick: close}, "Cancel")));
+          });
+        }}, "Set password"),
+        el("button", {type: "button", className: m.status === "ACTIVE" ? "danger" : "primary", onClick: async function(){
+          const next = m.status === "ACTIVE" ? "DISABLED" : "ACTIVE";
+          const r = await api("PATCH", "/app/api/admin/members/" + encodeURIComponent(m.principal_id), {status: next});
+          if(!r.ok){ state.flash = {cls: "err", text: r.message}; renderShell(); return; }
+          state.flash = {cls: "ok", text: m.principal_id + " set to " + next + "."};
+          renderShell();
+        }}, m.status === "ACTIVE" ? "Disable" : "Enable")
+      );
+      tbody.appendChild(el("tr", null,
+        el("td", null, m.principal_id),
+        el("td", null, m.role),
+        el("td", null, scope),
+        el("td", null, m.status),
+        el("td", null, m.has_password ? "Set" : "None"),
+        el("td", null, actions)
+      ));
+    }
+    slot.appendChild(el("h2", null, "Team & Project Sharing"));
+    slot.appendChild(el("div", {className: "table-wrap"}, el("table", null,
+      el("thead", null, el("tr", null, el("th", null, "Member"), el("th", null, "Role"), el("th", null, "Projects"), el("th", null, "Status"), el("th", null, "Password"), el("th", null, "Actions"))),
+      tbody
+    )));
+
+    const newPid = el("input", {type: "text", placeholder: "principal-id"});
+    const newRole = el("select", null, el("option", {value: "viewer"}, "viewer"), el("option", {value: "review_manager"}, "review_manager"), el("option", {value: "org_admin"}, "org_admin"));
+    const newProj = el("input", {type: "text", placeholder: "Comma-separated or blank for ALL"});
+    const createBtn = el("button", {type: "button", className: "primary", onClick: async function(){
+      const rawP = newProj.value.trim();
+      const keys = rawP ? rawP.split(",").map(function(s){ return s.trim(); }).filter(Boolean) : null;
+      const r = await api("POST", "/app/api/admin/members", {principal_id: newPid.value.trim(), role: newRole.value, allowed_project_keys: keys});
+      if(!r.ok){ state.flash = {cls: "err", text: r.message}; renderShell(); return; }
+      if(r.data && r.data.token) openTokenModal(r.data.token);
+      renderAdminView(main);
+    }}, "Add member");
+    main.appendChild(el("section", {className: "card"},
+      el("h2", null, "Add Member"),
+      el("div", {className: "row"}, el("label", null, "Principal ID", newPid), el("label", null, "Role", newRole), el("label", null, "Projects", newProj), createBtn)
+    ));
+
+    const auditSlot = el("section", {className: "card"}, el("p", {className: "muted"}, "Loading audit log..."));
+    main.appendChild(auditSlot);
+    const ares = await api("GET", "/app/api/admin/audit?limit=20&offset=0");
+    clear(auditSlot);
+    if(!ares.ok){ renderErrorBanner(auditSlot, ares); return; }
+    const events = ares.data && Array.isArray(ares.data.events) ? ares.data.events : [];
+    auditSlot.appendChild(el("h2", null, "Recent Auth Audit"));
+    if(!events.length){
+      auditSlot.appendChild(el("p", {className: "muted"}, "No audit events recorded."));
+    } else {
+      const ul = el("ul", null);
+      for(const ev of events){
+        ul.appendChild(el("li", null, (ev.timestamp || "") + " \u00b7 " + (ev.action || "") + " \u00b7 " + (ev.target_principal_id || "") + " (by " + (ev.actor_principal_id || "") + ")"));
+      }
+      auditSlot.appendChild(ul);
+    }
+  }
+
+  function renderCurrentTab(){
+    const main = document.getElementById("main-view");
+    if(!main) return;
+    if(state.tab === "diff") renderDiffView(main);
+    else if(state.tab === "actions") renderActionsView(main);
+    else if(state.tab === "admin" && isAdmin()) renderAdminView(main);
+    else renderBriefView(main);
+  }
+
+  function renderShell(){
+    clear(appRoot);
+    for(const part of renderHeaderAndNav()) appRoot.appendChild(part);
+    const main = el("main", {id: "main-view"});
+    if(state.flash){
+      appRoot.appendChild(el("div", {className: "banner " + state.flash.cls, role: "status"}, state.flash.text));
+    }
+    appRoot.appendChild(main);
+    renderCurrentTab();
+  }
+
+  async function boot(){
+    const meRes = await api("GET", "/app/api/me");
+    if(!meRes.ok){
+      clear(appRoot);
+      const m = el("main", null);
+      renderErrorBanner(m, meRes);
+      appRoot.appendChild(m);
+      return;
+    }
+    state.me = meRes.data && meRes.data.data ? meRes.data.data : null;
+    const pRes = await api("GET", "/app/api/projects");
+    if(pRes.ok && pRes.data && pRes.data.data && Array.isArray(pRes.data.data.projects)){
+      state.projects = pRes.data.data.projects;
+    }
+    renderShell();
+  }
+
+  boot();
+})();
+"""
 
 
 def _send_static_asset(handler: Any, content_type: str, text: str) -> None:
