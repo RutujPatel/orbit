@@ -8,7 +8,15 @@ from http import HTTPStatus
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from shadow_orbit.v0_auth import AuthIntegrityError
+from shadow_orbit.v0_auth import (
+    _UNSET,
+    DEFAULT_AUDIT_LIMIT,
+    MAX_AUDIT_LIMIT,
+    AuthIntegrityError,
+    AuthStoreError,
+    AuthValidationError,
+    validate_principal_id,
+)
 from shadow_orbit.v0_oauth import OAuthIssuer, validate_redirect_uri
 from shadow_orbit.v0_tools import OrbitV0Toolkit
 
@@ -1069,19 +1077,211 @@ def _handle_app_api_patch(handler: Any, issuer: OAuthIssuer, path: str) -> None:
     handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
 
 
+def _require_admin_member(handler: Any, member: Any) -> bool:
+    if member.role != "org_admin":
+        handler._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Admin role required.")
+        return False
+    return True
+
+
 def _handle_app_admin_get(handler: Any, member: Any, path: str, query: str) -> None:
-    del member, path, query
+    if not _require_admin_member(handler, member):
+        return
+    org = member.organization_key
+    if path == "/app/api/admin/members":
+        params = _parse_single_query(handler, query, frozenset({"organization_key"}))
+        if params is None:
+            return
+        if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
+            return
+        try:
+            members = handler.server.auth_store.list_members(org)
+        except AuthStoreError as exc:
+            handler._admin_error(exc)
+            return
+        handler._send_admin_json(HTTPStatus.OK, {
+            "organization_key": org,
+            "members": [m.to_public_dict() for m in members],
+        })
+        return
+    if path == "/app/api/admin/audit":
+        params = _parse_single_query(handler, query, frozenset({"limit", "offset", "organization_key"}))
+        if params is None:
+            return
+        if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
+            return
+        try:
+            limit = int(params["limit"]) if "limit" in params else DEFAULT_AUDIT_LIMIT
+            offset = int(params["offset"]) if "offset" in params else 0
+            if limit < 1 or limit > MAX_AUDIT_LIMIT or offset < 0:
+                raise AuthValidationError(f"limit must be 1..{MAX_AUDIT_LIMIT} and offset >= 0.")
+            page = handler.server.auth_store.list_audit(org, limit=limit, offset=offset)
+        except ValueError as exc:
+            if isinstance(exc, AuthStoreError):
+                handler._admin_error(exc)
+            else:
+                handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "limit and offset must be integers.")
+            return
+        handler._send_admin_json(HTTPStatus.OK, page)
+        return
     handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
 
 
 def _handle_app_admin_post(handler: Any, member: Any, path: str) -> None:
-    del member, path
+    if not _require_admin_member(handler, member):
+        return
+    org = member.organization_key
+    if path == "/app/api/admin/members":
+        ok, data = handler._read_json_body(require_object=True)
+        if not ok:
+            return
+        allowed = {"principal_id", "role", "allowed_project_keys", "display_name", "organization_key"}
+        if set(data) - allowed:
+            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unexpected field in member payload.")
+            return
+        if "organization_key" in data and not _check_api_org(handler, member, data["organization_key"]):
+            return
+        if "principal_id" not in data or "role" not in data:
+            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "principal_id and role are required.")
+            return
+        if handler._payload_contains_credential(data):
+            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Request rejected.")
+            return
+        try:
+            created, raw_token = handler.server.auth_store.create_member(
+                org,
+                data["principal_id"],
+                data["role"],
+                allowed_project_keys=data.get("allowed_project_keys"),
+                display_name=data.get("display_name"),
+                actor=member.principal_id,
+            )
+        except AuthStoreError as exc:
+            handler._admin_error(exc)
+            return
+        handler._send_admin_json(
+            HTTPStatus.CREATED,
+            {"member": created.to_public_dict(), "token": raw_token},
+            skip_keys=frozenset({"token"}),
+        )
+        return
+
+    parts = path.split("/")
+    if len(parts) == 7 and parts[1:5] == ["app", "api", "admin", "members"] and parts[6] == "password":
+        try:
+            target_pid = validate_principal_id(unquote(parts[5], errors="strict"))
+        except (UnicodeDecodeError, AuthValidationError):
+            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Invalid principal_id.")
+            return
+        ok, data = handler._read_json_body(require_object=True)
+        if not ok:
+            return
+        if set(data) - {"password", "organization_key"} or "password" not in data:
+            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "password is required.")
+            return
+        if "organization_key" in data and not _check_api_org(handler, member, data["organization_key"]):
+            return
+        if isinstance(data["password"], str) and data["password"]:
+            handler._sensitive_values.append(data["password"])
+        try:
+            updated = handler.server.auth_store.set_member_password(
+                org,
+                target_pid,
+                data["password"],
+                actor=member.principal_id,
+            )
+        except AuthStoreError as exc:
+            handler._admin_error(exc)
+            return
+        handler.server.purge_principal_sessions(org, target_pid)
+        try:
+            handler.server.oauth_store.revoke_member_grants(org, target_pid)
+        except AuthIntegrityError as exc:
+            handler._admin_error(exc)
+            return
+        handler._send_admin_json(HTTPStatus.OK, {"member": updated.to_public_dict(), "password_updated": True})
+        return
+
+    if len(parts) == 7 and parts[1:5] == ["app", "api", "admin", "members"] and parts[6] == "rotate-token":
+        try:
+            target_pid = validate_principal_id(unquote(parts[5], errors="strict"))
+        except (UnicodeDecodeError, AuthValidationError):
+            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Invalid principal_id.")
+            return
+        ok, data = handler._read_json_body(allow_empty=True, require_object=True)
+        if not ok:
+            return
+        if set(data) - {"organization_key"}:
+            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unexpected field in rotate-token payload.")
+            return
+        if "organization_key" in data and not _check_api_org(handler, member, data["organization_key"]):
+            return
+        try:
+            updated, raw_token = handler.server.auth_store.rotate_token(
+                org,
+                target_pid,
+                actor=member.principal_id,
+            )
+        except AuthStoreError as exc:
+            handler._admin_error(exc)
+            return
+        handler.server.purge_principal_sessions(org, target_pid)
+        handler._send_admin_json(
+            HTTPStatus.OK,
+            {"member": updated.to_public_dict(), "token": raw_token},
+            skip_keys=frozenset({"token"}),
+        )
+        return
+
     handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
 
 
 def _handle_app_admin_patch(handler: Any, member: Any, path: str) -> None:
-    del member, path
-    handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+    if not _require_admin_member(handler, member):
+        return
+    parts = path.split("/")
+    if not (len(parts) == 6 and parts[1:5] == ["app", "api", "admin", "members"]):
+        handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+        return
+    try:
+        target_pid = validate_principal_id(unquote(parts[5], errors="strict"))
+    except (UnicodeDecodeError, AuthValidationError):
+        handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Invalid principal_id.")
+        return
+    ok, data = handler._read_json_body(require_object=True)
+    if not ok:
+        return
+    allowed = {"role", "allowed_project_keys", "status", "display_name", "organization_key"}
+    if set(data) - allowed:
+        handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unexpected field in update payload.")
+        return
+    if "organization_key" in data and not _check_api_org(handler, member, data["organization_key"]):
+        return
+    if handler._payload_contains_credential(data):
+        handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Request rejected.")
+        return
+    try:
+        updated, changes = handler.server.auth_store.update_member(
+            member.organization_key,
+            target_pid,
+            role=data.get("role", _UNSET),
+            allowed_project_keys=data.get("allowed_project_keys", _UNSET),
+            status=data.get("status", _UNSET),
+            display_name=data.get("display_name", _UNSET),
+            actor=member.principal_id,
+        )
+    except AuthStoreError as exc:
+        handler._admin_error(exc)
+        return
+    if {"status", "role", "allowed_project_keys"} & set(changes):
+        handler.server.purge_principal_sessions(member.organization_key, target_pid)
+    if changes.get("status", {}).get("to") == "DISABLED":
+        try:
+            handler.server.oauth_store.revoke_member_grants(member.organization_key, target_pid)
+        except AuthIntegrityError as exc:
+            handler._admin_error(exc)
+            return
+    handler._send_admin_json(HTTPStatus.OK, {"member": updated.to_public_dict(), "changes": changes})
 
 
 def _is_safe_http_url(url: str) -> bool:
