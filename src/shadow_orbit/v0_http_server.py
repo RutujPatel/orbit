@@ -19,15 +19,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from shadow_orbit.v0_auth import (
+    _UNSET,
+    DEFAULT_AUDIT_LIMIT,
+    MAX_AUDIT_LIMIT,
     VALID_ROLES,
+    AuthConflictError,
     AuthIntegrityError,
+    AuthNotFoundError,
+    AuthStoreError,
     AuthValidationError,
     FailedAuthLimiter,
     LocalAuthStore,
     parse_store_token,
+    validate_principal_id,
 )
 from shadow_orbit.v0_mcp_server import (
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -478,7 +485,9 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             return
         path = getattr(self, "path", "").partition("?")[0]
         endpoint = "/brief" if path.startswith("/brief/") else path
-        if endpoint not in {"/healthz", "/mcp", "/brief"}:
+        if endpoint == "/admin" or endpoint.startswith("/admin/"):
+            endpoint = "/admin"
+        if endpoint not in {"/healthz", "/mcp", "/brief", "/admin"}:
             endpoint = "/other"
         error = None
         if isinstance(payload, dict):
@@ -624,8 +633,234 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.BAD_REQUEST, _jsonrpc_error(None, -32700, "Invalid JSON request body."))
             return False, None
 
+    def _admin_principal(self) -> HttpAuthPrincipal | None:
+        principal = self._principal()
+        if principal is None:
+            return None
+        if principal.role != "org_admin":
+            self._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Admin role required.")
+            return None
+        return principal
+
+    def _read_admin_json(self, *, allow_empty: bool = False) -> tuple[bool, dict[str, Any]]:
+        if self.headers.get_all("Transfer-Encoding"):
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_LENGTH", "A single Content-Length is required.")
+            return False, {}
+        lengths = self.headers.get_all("Content-Length", [])
+        if allow_empty and (not lengths or (len(lengths) == 1 and lengths[0].strip() in {"", "0"})):
+            return True, {}
+        types = self.headers.get_all("Content-Type", [])
+        if len(types) != 1 or self.headers.get_content_type() != "application/json":
+            self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json.")
+            return False, {}
+        length_text = lengths[0] if len(lengths) == 1 else ""
+        if not (length_text.isascii() and length_text.isdecimal()):
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_LENGTH", "A single Content-Length is required.")
+            return False, {}
+        digits = length_text.lstrip("0") or "0"
+        maximum = self.server.config.max_body_bytes
+        if len(digits) > len(str(maximum)) or int(digits) > maximum:
+            self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "BODY_TOO_LARGE", "Request body exceeds the limit.")
+            return False, {}
+        length = int(digits)
+        try:
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise ValueError("Incomplete JSON body.")
+            parsed = json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (OSError, ValueError, RecursionError):
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Invalid JSON request body.")
+            return False, {}
+        if not isinstance(parsed, dict):
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Request body must be a JSON object.")
+            return False, {}
+        return True, parsed
+
+    def _admin_error(self, exc: AuthStoreError) -> None:
+        if isinstance(exc, AuthIntegrityError):
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "Authentication store could not be verified.")
+        elif isinstance(exc, AuthNotFoundError):
+            self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Member not found.")
+        elif isinstance(exc, AuthConflictError):
+            msg = "Request rejected." if self._contains_credential(str(exc)) else str(exc)
+            self._error(HTTPStatus.CONFLICT, "CONFLICT", msg)
+        else:
+            msg = "Request rejected." if self._contains_credential(str(exc)) else str(exc)
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", msg)
+
+    def _check_admin_org(self, principal: HttpAuthPrincipal, supplied: Any) -> bool:
+        if supplied != principal.organization_key:
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Organization key does not match authenticated tenant.")
+            return False
+        return True
+
+    def _admin_get(self, path: str, query: str) -> None:
+        principal = self._admin_principal()
+        if principal is None:
+            return
+        org = principal.organization_key
+        params = parse_qs(query, keep_blank_values=True)
+        if path == "/admin/members":
+            if any(k != "organization_key" for k in params):
+                self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unsupported query parameter.")
+                return
+            if "organization_key" in params:
+                vals = params["organization_key"]
+                if len(vals) != 1 or not self._check_admin_org(principal, vals[0]):
+                    return
+            try:
+                members = self.server.auth_store.list_members(org)
+            except AuthStoreError as exc:
+                self._admin_error(exc)
+                return
+            self._send(HTTPStatus.OK, {
+                "organization_key": org,
+                "members": [member.to_public_dict() for member in members],
+            })
+            return
+        if path == "/admin/audit":
+            if any(k not in {"limit", "offset", "organization_key"} for k in params):
+                self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unsupported query parameter.")
+                return
+            if "organization_key" in params:
+                vals = params["organization_key"]
+                if len(vals) != 1 or not self._check_admin_org(principal, vals[0]):
+                    return
+            try:
+                limit_vals = params.get("limit")
+                offset_vals = params.get("offset")
+                if (limit_vals is not None and len(limit_vals) != 1) or (offset_vals is not None and len(offset_vals) != 1):
+                    raise AuthValidationError("Duplicate query parameter.")
+                limit = int(limit_vals[0]) if limit_vals is not None else DEFAULT_AUDIT_LIMIT
+                offset = int(offset_vals[0]) if offset_vals is not None else 0
+                if limit < 1 or limit > MAX_AUDIT_LIMIT or offset < 0:
+                    raise AuthValidationError(f"limit must be 1..{MAX_AUDIT_LIMIT} and offset >= 0.")
+                page = self.server.auth_store.list_audit(org, limit=limit, offset=offset)
+            except ValueError as exc:
+                if isinstance(exc, AuthStoreError):
+                    self._admin_error(exc)
+                else:
+                    self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "limit and offset must be integers.")
+                return
+            self._send(HTTPStatus.OK, page)
+            return
+        self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+
+    def _admin_post(self, path: str) -> None:
+        principal = self._admin_principal()
+        if principal is None:
+            return
+        org = principal.organization_key
+        if path == "/admin/members":
+            ok, data = self._read_admin_json()
+            if not ok:
+                return
+            allowed = {"principal_id", "role", "allowed_project_keys", "display_name", "organization_key"}
+            if set(data) - allowed:
+                self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unexpected field in member payload.")
+                return
+            if "organization_key" in data and not self._check_admin_org(principal, data["organization_key"]):
+                return
+            if "principal_id" not in data or "role" not in data:
+                self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "principal_id and role are required.")
+                return
+            try:
+                member, raw_token = self.server.auth_store.create_member(
+                    org,
+                    data["principal_id"],
+                    data["role"],
+                    allowed_project_keys=data.get("allowed_project_keys"),
+                    display_name=data.get("display_name"),
+                    actor=principal.principal_id,
+                )
+            except AuthStoreError as exc:
+                self._admin_error(exc)
+                return
+            # Intentional one-time raw token response; never logged to usage.jsonl or audit.jsonl.
+            self._send(HTTPStatus.CREATED, {"member": member.to_public_dict(), "token": raw_token})
+            return
+
+        parts = path.split("/")
+        if len(parts) == 5 and parts[1] == "admin" and parts[2] == "members" and parts[4] == "rotate-token":
+            try:
+                target_pid = validate_principal_id(unquote(parts[3], errors="strict"))
+            except (UnicodeDecodeError, AuthValidationError):
+                self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Invalid principal_id.")
+                return
+            ok, data = self._read_admin_json(allow_empty=True)
+            if not ok:
+                return
+            if set(data) - {"organization_key"}:
+                self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unexpected field in rotate-token payload.")
+                return
+            if "organization_key" in data and not self._check_admin_org(principal, data["organization_key"]):
+                return
+            try:
+                member, raw_token = self.server.auth_store.rotate_token(
+                    org,
+                    target_pid,
+                    actor=principal.principal_id,
+                )
+            except AuthStoreError as exc:
+                self._admin_error(exc)
+                return
+            self.server.purge_principal_sessions(org, target_pid)
+            self._send(HTTPStatus.OK, {"member": member.to_public_dict(), "token": raw_token})
+            return
+        self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+
+    def _admin_patch(self, path: str) -> None:
+        principal = self._admin_principal()
+        if principal is None:
+            return
+        parts = path.split("/")
+        if not (len(parts) == 4 and parts[1] == "admin" and parts[2] == "members"):
+            self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+            return
+        try:
+            target_pid = validate_principal_id(unquote(parts[3], errors="strict"))
+        except (UnicodeDecodeError, AuthValidationError):
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Invalid principal_id.")
+            return
+        ok, data = self._read_admin_json()
+        if not ok:
+            return
+        allowed = {"role", "allowed_project_keys", "status", "display_name", "organization_key"}
+        if set(data) - allowed:
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unexpected field in update payload.")
+            return
+        if "organization_key" in data and not self._check_admin_org(principal, data["organization_key"]):
+            return
+        try:
+            member, changes = self.server.auth_store.update_member(
+                principal.organization_key,
+                target_pid,
+                role=data.get("role", _UNSET),
+                allowed_project_keys=data.get("allowed_project_keys", _UNSET),
+                status=data.get("status", _UNSET),
+                display_name=data.get("display_name", _UNSET),
+                actor=principal.principal_id,
+            )
+        except AuthStoreError as exc:
+            self._admin_error(exc)
+            return
+        if {"status", "role", "allowed_project_keys"} & set(changes):
+            self.server.purge_principal_sessions(principal.organization_key, target_pid)
+        self._send(HTTPStatus.OK, {"member": member.to_public_dict(), "changes": changes})
+
+    def do_PATCH(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/admin/"):
+            self._admin_patch(path)
+            return
+        self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+
     def do_POST(self) -> None:
-        if self.path.split("?", 1)[0] != "/mcp":
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/admin/"):
+            self._admin_post(path)
+            return
+        if path != "/mcp":
             self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
             return
         principal = self._principal()
@@ -729,10 +964,13 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         return any(principal.token in value for principal in self.server.config.principals)
 
     def do_GET(self) -> None:
-        path = self.path.split("?", 1)[0]
+        path, _, query = self.path.partition("?")
         if path == "/healthz":
             if self._check_origin():
                 self._send(HTTPStatus.OK, {"status": "ok", "service": "orbit-v0-mcp"})
+            return
+        if path.startswith("/admin/"):
+            self._admin_get(path, query)
             return
         if path != "/mcp" and not path.startswith("/brief/"):
             self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")

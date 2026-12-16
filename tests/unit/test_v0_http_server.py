@@ -983,3 +983,166 @@ def test_store_only_startup_in_main(store):
     finally:
         proc.send_signal(signal.SIGTERM)
         proc.wait(timeout=5)
+
+
+def test_admin_api_rbac_isolation_session_purge_and_secret_hygiene(store, tmp_path):
+    from shadow_orbit.v0_auth import LocalAuthStore
+    from shadow_orbit.v0_http_server import HttpServerConfig, create_server
+
+    usage_log = tmp_path / "usage.jsonl"
+    auth_store = LocalAuthStore(store.root_dir)
+    _, acme_admin_tok = auth_store.bootstrap_admin("acme-org", "acme-admin")
+    _, beta_admin_tok = auth_store.bootstrap_admin("beta-org", "beta-admin")
+    _, beta_member_tok = auth_store.create_member(
+        "beta-org", "beta-user", "viewer", allowed_project_keys=["CORE"], actor="beta-admin",
+    )
+
+    config = HttpServerConfig(
+        principals=(),
+        allow_empty_principals=True,
+        allowed_origins=frozenset({"https://app.example.com"}),
+        max_body_bytes=1024,
+        usage_log_path=usage_log,
+    )
+    with create_server(store, config, port=0) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+
+        def req(method, path, *, token=acme_admin_tok, body=None, headers=None):
+            hdrs = {"Authorization": f"Bearer {token}"}
+            if body is not None:
+                hdrs["Content-Type"] = "application/json"
+                if isinstance(body, dict):
+                    body = json.dumps(body)
+            hdrs.update(headers or {})
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                conn.request(method, path, body=body, headers=hdrs)
+                res = conn.getresponse()
+                raw = res.read()
+                payload = json.loads(raw) if raw and res.getheader("Content-Type", "").startswith("application/json") else raw
+                return res.status, {k.lower(): v for k, v in res.getheaders()}, payload
+            finally:
+                conn.close()
+
+        try:
+            # Origin allowlist enforced on /admin/*.
+            st, _, body = req("GET", "/admin/members", headers={"Origin": "https://evil.example.com"})
+            assert st == 403 and body["error"]["code"] == "ORIGIN_DENIED"
+
+            # Content-Type and body size caps enforced on /admin/*.
+            st, _, _ = req("POST", "/admin/members", body="not-json", headers={"Content-Type": "text/plain"})
+            assert st == 415
+            st, _, _ = req("POST", "/admin/members", body=json.dumps({"pad": "x" * 1200}))
+            assert st == 413
+
+            # Create a scoped viewer in acme-org; token returned ONCE with security headers.
+            st, hdrs, created = req("POST", "/admin/members", body={
+                "principal_id": "guest-1",
+                "role": "viewer",
+                "allowed_project_keys": ["CORE"],
+                "display_name": "Guest One",
+            })
+            assert st == 201
+            assert hdrs["cache-control"] == "no-store"
+            assert hdrs["x-content-type-options"] == "nosniff"
+            assert hdrs["x-request-id"].startswith("req_")
+            guest_tok = created["token"]
+            assert guest_tok.startswith("orb_v1.acme-org.")
+
+            # Duplicate create returns 409 CONFLICT.
+            st, _, body = req("POST", "/admin/members", body={"principal_id": "guest-1", "role": "viewer"})
+            assert st == 409 and body["error"]["code"] == "CONFLICT"
+
+            # Non-admin (viewer) denied on every /admin/* endpoint.
+            for m, p in (
+                ("GET", "/admin/members"),
+                ("POST", "/admin/members"),
+                ("PATCH", "/admin/members/guest-1"),
+                ("POST", "/admin/members/guest-1/rotate-token"),
+                ("GET", "/admin/audit"),
+            ):
+                st, _, body = req(m, p, token=guest_tok)
+                assert st == 403 and body["error"]["code"] == "ACCESS_DENIED"
+
+            # Cross-org isolation: acme-admin cannot access or mutate beta-org members or audit.
+            st, _, body = req("GET", "/admin/members?organization_key=beta-org")
+            assert st == 400 and body["error"]["code"] == "INVALID_INPUT"
+            st, _, body = req("GET", "/admin/audit?organization_key=beta-org")
+            assert st == 400 and body["error"]["code"] == "INVALID_INPUT"
+            st, _, body = req("PATCH", "/admin/members/beta-user", body={"status": "DISABLED"})
+            assert st == 404 and body["error"]["code"] == "NOT_FOUND"
+            st, _, body = req("POST", "/admin/members/beta-user/rotate-token")
+            assert st == 404 and body["error"]["code"] == "NOT_FOUND"
+            st, _, acme_list = req("GET", "/admin/members")
+            assert st == 200 and [m["principal_id"] for m in acme_list["members"]] == ["acme-admin", "guest-1"]
+            assert guest_tok not in json.dumps(acme_list)
+            assert "scrypt_hash_hex" not in json.dumps(acme_list)
+            # Confirm beta-user is untouched and still active.
+            assert auth_store.get_member("beta-org", "beta-user").status == "ACTIVE"
+            assert beta_member_tok.startswith("orb_v1.beta-org.")
+
+            # Create an MCP session for guest-1, then rotate-token purges session immediately.
+            st, init_hdrs, _ = req(
+                "POST", "/mcp", token=guest_tok,
+                headers={"Accept": "application/json, text/event-stream"},
+                body={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": VERSION}},
+            )
+            assert st == 200
+            sid = init_hdrs["mcp-session-id"]
+            assert len(server.sessions) == 1
+
+            st, _, rot = req("POST", "/admin/members/guest-1/rotate-token")
+            assert st == 200
+            rotated_tok = rot["token"]
+            assert rotated_tok != guest_tok
+            assert len(server.sessions) == 0  # Session purged immediately!
+            st, _, _ = req("GET", f"/brief/CORE/{LABEL}", token=guest_tok)
+            assert st == 401
+            st, _, _ = req(
+                "POST", "/mcp", token=rotated_tok,
+                headers={"Accept": "application/json, text/event-stream", "Mcp-Session-Id": sid},
+                body={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            )
+            assert st == 404  # Purged session cannot be reused even with fresh token.
+
+            # New session purged when member is disabled; rotate-token on DISABLED returns 409.
+            st, _init_hdrs2, _ = req(
+                "POST", "/mcp", token=rotated_tok,
+                headers={"Accept": "application/json, text/event-stream"},
+                body={"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {"protocolVersion": VERSION}},
+            )
+            assert st == 200 and len(server.sessions) == 1
+            st, _, _ = req("PATCH", "/admin/members/guest-1", body={"status": "DISABLED"})
+            assert st == 200 and len(server.sessions) == 0
+            st, _, body = req("POST", "/admin/members/guest-1/rotate-token")
+            assert st == 409 and body["error"]["code"] == "CONFLICT"
+
+            # Last-admin protection blocks disabling or demoting sole active org_admin in store.
+            st, _, body = req("PATCH", "/admin/members/acme-admin", body={"status": "DISABLED"})
+            assert st == 409 and body["error"]["code"] == "CONFLICT"
+            st, _, body = req("PATCH", "/admin/members/acme-admin", body={"role": "viewer"})
+            assert st == 409 and body["error"]["code"] == "CONFLICT"
+
+            # Corrupt beta-org does not disrupt acme-org's /admin/* calls!
+            beta_file = store.root_dir / "orgs" / "beta-org" / "auth" / "memberships.json"
+            beta_file.write_text("{corrupt", encoding="utf-8")
+            st, _, body = req("GET", "/admin/members", token=beta_admin_tok)
+            assert st == 500 and body["error"]["code"] == "INTEGRITY_ERROR"
+            st, _, _ = req("GET", "/admin/members", token=acme_admin_tok)
+            assert st == 200
+
+            # Bounded newest-first audit log & usage.jsonl contain zero raw tokens or hashes.
+            st, _, audit = req("GET", "/admin/audit?limit=3&offset=0")
+            assert st == 200 and len(audit["events"]) == 3 and audit["truncated"] is True
+            assert audit["events"][0]["action"] == "member_disabled"
+            raw_usage = usage_log.read_text(encoding="utf-8")
+            raw_audit = (store.root_dir / "orgs" / "acme-org" / "auth" / "audit.jsonl").read_text(encoding="utf-8")
+            for secret_val in (acme_admin_tok, beta_admin_tok, guest_tok, rotated_tok, "scrypt_hash_hex"):
+                assert secret_val not in raw_usage
+                assert secret_val not in raw_audit
+                assert secret_val not in json.dumps(audit)
+            assert any(json.loads(line).get("endpoint") == "/admin" for line in raw_usage.splitlines())
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)

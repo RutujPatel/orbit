@@ -40,7 +40,7 @@ _SYNC_FIELDS = (
 _COMMON = ("ok", "error_code", "latency_ms")
 _ENUMS = {
     "method": ({"GET", "POST", "DELETE", "PUT", "PATCH", "OPTIONS", "HEAD"}, "unknown"),
-    "endpoint": ({"/healthz", "/mcp", "/brief"}, "/other"),
+    "endpoint": ({"/healthz", "/mcp", "/brief", "/admin"}, "/other"),
     "rpc_method": (
         {"initialize", "ping", "tools/list", "tools/call", "notifications/initialized"},
         "unknown",
@@ -67,6 +67,7 @@ _ENUMS = {
             "NOT_FOUND",
             "ORIGIN_DENIED",
             "PARSE_ERROR",
+            "RATE_LIMITED",
             "SESSION_NOT_FOUND",
             "SNAPSHOT_NOT_FOUND",
             "SYNC_FAILED",
