@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import hmac
+import html
 from http import HTTPStatus
 from typing import Any
+from urllib.parse import urlsplit
+
+from shadow_orbit.v0_auth import AuthIntegrityError
+from shadow_orbit.v0_oauth import OAuthIssuer, validate_redirect_uri
 
 MCP_APP_MIME_TYPE = "text/html;profile=mcp-app"
 MCP_UI_EXTENSION_ID = "io.modelcontextprotocol/ui"
@@ -351,12 +357,360 @@ def list_mcp_ui_resources() -> list[dict[str, Any]]:
 
 
 def read_mcp_ui_resource(uri: str) -> dict[str, Any] | None:
-    html = _MCP_UI_HTML_BY_URI.get(uri)
-    if html is None:
+    html_text = _MCP_UI_HTML_BY_URI.get(uri)
+    if html_text is None:
         return None
     return {
         "uri": uri,
         "mimeType": MCP_APP_MIME_TYPE,
-        "text": html,
+        "text": html_text,
         "_meta": {"ui": {"csp": {"connectDomains": [], "resourceDomains": []}}},
     }
+
+
+APP_CSS = (
+    ":root{color-scheme:light dark;--bg:#f8fafc;--surface:#ffffff;--fg:#0f172a;--muted:#475569;"
+    "--border:#cbd5e1;--accent:#1d4ed8;--accent-fg:#ffffff;--warn-bg:#fef3c7;--warn-fg:#92400e;"
+    "--err-bg:#fee2e2;--err-fg:#991b1b;--ok-bg:#dcfce7;--ok-fg:#166534}"
+    "@media(prefers-color-scheme:dark){:root{--bg:#0f172a;--surface:#1e293b;--fg:#f1f5f9;"
+    "--muted:#94a3b8;--border:#334155;--accent:#60a5fa;--accent-fg:#0f172a;--warn-bg:#451a03;"
+    "--warn-fg:#fde68a;--err-bg:#450a0a;--err-fg:#fecaca;--ok-bg:#052e16;--ok-fg:#bbf7d0}}"
+    "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);"
+    "font:14px/1.5 system-ui,-apple-system,sans-serif}"
+    "main{max-width:1080px;margin:0 auto;padding:20px 16px}"
+    ".card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:16px;margin:12px 0}"
+    ".login-wrap{max-width:420px;margin:56px auto;padding:0 16px}"
+    "label{display:block;margin-top:12px;font-weight:600;font-size:13px}"
+    "input,select,textarea{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;"
+    "background:var(--surface);color:var(--fg);font:inherit;margin-top:4px}"
+    "button{cursor:pointer;padding:8px 14px;border-radius:6px;border:1px solid var(--border);"
+    "background:var(--surface);color:var(--fg);font:inherit;font-weight:600}"
+    "button.primary{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}"
+    "button:disabled{opacity:.55;cursor:not-allowed}"
+    ".banner{padding:10px 12px;border-radius:8px;margin:10px 0;font-size:13px}"
+    ".banner.warn{background:var(--warn-bg);color:var(--warn-fg)}"
+    ".banner.err{background:var(--err-bg);color:var(--err-fg)}"
+    ".banner.ok{background:var(--ok-bg);color:var(--ok-fg)}"
+)
+
+APP_JS = "(function(){})();\n"
+
+
+def _send_static_asset(handler: Any, content_type: str, text: str) -> None:
+    content = text.encode("utf-8")
+    handler.close_connection = True
+    handler._log_response(HTTPStatus.OK, None)
+    handler.send_response(HTTPStatus.OK)
+    handler.send_header("X-Request-Id", handler.request_id)
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Pragma", "no-cache")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("X-Frame-Options", "DENY")
+    handler.send_header("Referrer-Policy", "no-referrer")
+    handler.send_header("Content-Security-Policy", APP_STRICT_CSP)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(content)))
+    handler.end_headers()
+    handler.wfile.write(content)
+
+
+def _redirect(
+    handler: Any,
+    status: HTTPStatus,
+    location: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> None:
+    handler.close_connection = True
+    handler._log_response(status, None)
+    handler.send_response(status)
+    handler.send_header("X-Request-Id", handler.request_id)
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Pragma", "no-cache")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("X-Frame-Options", "DENY")
+    handler.send_header("Referrer-Policy", "no-referrer")
+    handler.send_header("Content-Security-Policy", APP_STRICT_CSP)
+    handler.send_header("Location", location)
+    handler.send_header("Content-Length", "0")
+    for key, value in (headers or {}).items():
+        handler.send_header(key, value)
+    handler.end_headers()
+
+
+def _render_app_login_html(
+    csrf_token: str,
+    *,
+    error_msg: str | None = None,
+) -> str:
+    err_block = (
+        f"<div class='banner err' role='alert'><strong>{html.escape(error_msg, quote=True)}</strong></div>"
+        if error_msg
+        else ""
+    )
+    esc_csrf = html.escape(csrf_token, quote=True)
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Sign in · ORBIT Workspace</title>"
+        "<link rel='stylesheet' href='/app/app.css'></head><body>"
+        "<main class='login-wrap'><section class='card'>"
+        f"<h1>Sign in to ORBIT</h1>{err_block}"
+        "<form method='post' action='/app/login'>"
+        f"<input type='hidden' name='csrf_token' value='{esc_csrf}'>"
+        "<label>Organization<input type='text' name='organization_key' required autocomplete='organization'></label>"
+        "<label>Principal ID<input type='text' name='principal_id' required autocomplete='username'></label>"
+        "<label>Password<input type='password' name='password' required autocomplete='current-password'></label>"
+        "<p><button type='submit' class='primary'>Sign in</button></p>"
+        "</form></section></main></body></html>"
+    )
+
+
+def _render_app_shell_html(csrf_token: str) -> str:
+    esc_csrf = html.escape(csrf_token, quote=True)
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<meta name='orbit-csrf' content='{esc_csrf}'>"
+        "<title>ORBIT Executive Workspace</title>"
+        "<link rel='stylesheet' href='/app/app.css'>"
+        "<script src='/app/app.js' defer></script></head>"
+        "<body><div id='app-root'><main><p>Loading ORBIT workspace...</p></main></div></body></html>"
+    )
+
+
+def _check_api_same_origin(handler: Any, issuer: OAuthIssuer) -> bool:
+    return bool(handler._check_browser_same_origin(issuer))
+
+
+def _verify_header_csrf(handler: Any, sess: Any) -> bool:
+    supplied = handler.headers.get_all("X-Orbit-CSRF", [])
+    if len(supplied) != 1 or not supplied[0]:
+        return False
+    return hmac.compare_digest(supplied[0].encode("utf-8"), sess.csrf_token.encode("utf-8"))
+
+
+def _resolve_live_app_session(
+    handler: Any,
+    issuer: OAuthIssuer,
+    *,
+    is_api: bool,
+) -> tuple[str | None, Any | None, Any | None]:
+    """Re-resolve browser session member live from LocalAuthStore on every /app request."""
+    raw_sid = handler._read_session_cookie(issuer)
+    sess = handler.server.browser_sessions.get(raw_sid)
+    if sess is None or not sess.authenticated or not sess.organization_key or not sess.principal_id:
+        if is_api:
+            handler._error(HTTPStatus.UNAUTHORIZED, "UNAUTHORIZED", "Authentication required.")
+        else:
+            _redirect(handler, HTTPStatus.FOUND, "/app/login")
+        return None, None, None
+    try:
+        member = handler.server.auth_store.load_member_for_env_check(
+            sess.organization_key,
+            sess.principal_id,
+        )
+    except AuthIntegrityError:
+        handler._error(
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            "INTEGRITY_ERROR",
+            "Authentication store could not be verified.",
+        )
+        return None, None, None
+    if member is None or member.status != "ACTIVE":
+        handler.server.browser_sessions.delete(raw_sid)
+        clear_hdr = {"Set-Cookie": handler._clear_session_cookie_header(issuer)}
+        if is_api:
+            handler._error(HTTPStatus.UNAUTHORIZED, "UNAUTHORIZED", "Session is no longer active.", **clear_hdr)
+        else:
+            _redirect(handler, HTTPStatus.FOUND, "/app/login", headers=clear_hdr)
+        return None, None, None
+    handler._sensitive_values.append(sess.csrf_token)
+    for key in ("principal_id", "organization_key"):
+        val = getattr(member, key)
+        if not handler._contains_credential(val):
+            handler.usage[key] = val
+    return raw_sid, sess, member
+
+
+def _require_app_issuer(handler: Any) -> OAuthIssuer | None:
+    issuer: OAuthIssuer | None = handler.server.config.oauth_issuer
+    if issuer is None:
+        handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+        return None
+    return issuer
+
+
+def handle_app_get(handler: Any, path: str, query: str) -> None:
+    issuer = _require_app_issuer(handler)
+    if issuer is None:
+        return
+    if path == "/app/app.css":
+        _send_static_asset(handler, "text/css; charset=utf-8", APP_CSS)
+        return
+    if path == "/app/app.js":
+        _send_static_asset(handler, "application/javascript; charset=utf-8", APP_JS)
+        return
+    if path == "/app/login":
+        raw_sid = handler._read_session_cookie(issuer)
+        sess = handler.server.browser_sessions.get(raw_sid)
+        if sess is not None and sess.authenticated and sess.organization_key and sess.principal_id:
+            try:
+                member = handler.server.auth_store.load_member_for_env_check(
+                    sess.organization_key,
+                    sess.principal_id,
+                )
+            except AuthIntegrityError:
+                handler._error(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "INTEGRITY_ERROR",
+                    "Authentication store could not be verified.",
+                )
+                return
+            if member is not None and member.status == "ACTIVE":
+                _redirect(handler, HTTPStatus.FOUND, "/app")
+                return
+            handler.server.browser_sessions.delete(raw_sid)
+            sess = None
+        hdrs = None
+        if sess is None:
+            raw_sid, sess = handler.server.browser_sessions.create_pre_login()
+            hdrs = {"Set-Cookie": handler._set_session_cookie_header(issuer, raw_sid)}
+        send_html_response(
+            handler,
+            HTTPStatus.OK,
+            _render_app_login_html(sess.csrf_token),
+            headers=hdrs,
+            strict_app=True,
+        )
+        return
+    if path == "/app":
+        _raw_sid, sess, _member = _resolve_live_app_session(handler, issuer, is_api=False)
+        if sess is None:
+            return
+        send_html_response(
+            handler,
+            HTTPStatus.OK,
+            _render_app_shell_html(sess.csrf_token),
+            strict_app=True,
+        )
+        return
+    if path.startswith("/app/api/"):
+        _handle_app_api_get(handler, issuer, path, query)
+        return
+    handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+
+
+def handle_app_post(handler: Any, path: str) -> None:
+    issuer = _require_app_issuer(handler)
+    if issuer is None:
+        return
+    if path == "/app/login":
+        ok, form, _ = handler._read_form_body(max_bytes=16_384)
+        if not ok:
+            return
+        raw_sid, sess = handler._verify_csrf_and_origin(issuer, form)
+        if sess is None:
+            return
+        org = form.get("organization_key", "")
+        pid = form.get("principal_id", "")
+        password = form.get("password", "")
+        if password:
+            handler._sensitive_values.append(password)
+        client_key = handler._client_key()
+        cred_key = f"{org}:{pid}" if org and pid else None
+        wait = handler.server.auth_limiter.retry_after(client_key, cred_key)
+        if wait is not None:
+            send_html_response(
+                handler,
+                HTTPStatus.TOO_MANY_REQUESTS,
+                _render_app_login_html(sess.csrf_token, error_msg="Too many login attempts. Please wait and try again."),
+                headers={"Retry-After": str(wait)},
+                strict_app=True,
+                error_code="RATE_LIMITED",
+            )
+            return
+        try:
+            member = handler.server.auth_store.verify_member_password(org, pid, password)
+        except AuthIntegrityError:
+            handler._error(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "INTEGRITY_ERROR",
+                "Authentication store could not be verified.",
+            )
+            return
+        if member is None:
+            handler.server.auth_limiter.record_failure(client_key, cred_key)
+            send_html_response(
+                handler,
+                HTTPStatus.UNAUTHORIZED,
+                _render_app_login_html(sess.csrf_token, error_msg="Invalid credentials."),
+                strict_app=True,
+                error_code="UNAUTHORIZED",
+            )
+            return
+        new_sid, _new_sess = handler.server.browser_sessions.promote_after_login(
+            raw_sid,
+            member.organization_key,
+            member.principal_id,
+        )
+        # Strict redirect to /app only (never trust any next= redirect param).
+        _redirect(
+            handler,
+            HTTPStatus.SEE_OTHER,
+            "/app",
+            headers={"Set-Cookie": handler._set_session_cookie_header(issuer, new_sid)},
+        )
+        return
+    if path == "/app/logout":
+        ok, form, _ = handler._read_form_body(max_bytes=16_384)
+        if not ok:
+            return
+        raw_sid, sess = handler._verify_csrf_and_origin(issuer, form)
+        if sess is None:
+            return
+        handler.server.browser_sessions.delete(raw_sid)
+        _redirect(
+            handler,
+            HTTPStatus.SEE_OTHER,
+            "/app/login",
+            headers={"Set-Cookie": handler._clear_session_cookie_header(issuer)},
+        )
+        return
+    if path.startswith("/app/api/"):
+        _handle_app_api_post(handler, issuer, path)
+        return
+    handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+
+
+def handle_app_patch(handler: Any, path: str) -> None:
+    issuer = _require_app_issuer(handler)
+    if issuer is None:
+        return
+    if path.startswith("/app/api/"):
+        _handle_app_api_patch(handler, issuer, path)
+        return
+    handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+
+
+def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str) -> None:
+    del issuer, path, query
+    handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+
+
+def _handle_app_api_post(handler: Any, issuer: OAuthIssuer, path: str) -> None:
+    del issuer, path
+    handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+
+
+def _handle_app_api_patch(handler: Any, issuer: OAuthIssuer, path: str) -> None:
+    del issuer, path
+    handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+
+
+def _is_safe_http_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(validate_redirect_uri(url))
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"}

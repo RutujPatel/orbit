@@ -84,6 +84,12 @@ from shadow_orbit.v0_tools import (
     OrbitV0Toolkit,
     _is_portfolio_project_key,
 )
+from shadow_orbit.v0_ui import (
+    handle_app_get,
+    handle_app_patch,
+    handle_app_post,
+    send_html_response,
+)
 
 _WRITE_TOOLS: frozenset[str] = frozenset(
     schema["name"]
@@ -571,7 +577,9 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             endpoint = "/.well-known"
         elif endpoint == "/oauth" or endpoint.startswith("/oauth/"):
             endpoint = "/oauth"
-        if endpoint not in {"/healthz", "/mcp", "/brief", "/admin", "/.well-known", "/oauth"}:
+        elif endpoint == "/app" or endpoint.startswith("/app/"):
+            endpoint = "/app"
+        if endpoint not in {"/healthz", "/mcp", "/brief", "/admin", "/.well-known", "/oauth", "/app"}:
             endpoint = "/other"
         code: Any = None
         if isinstance(payload, dict):
@@ -869,28 +877,14 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         form_action_extra: str | None = None,
         error_code: str | None = None,
     ) -> None:
-        content = body_html.encode("utf-8")
-        form_action = f"'self' {form_action_extra}" if form_action_extra else "'self'"
-        csp = (
-            "default-src 'none'; style-src 'unsafe-inline'; "
-            f"base-uri 'none'; frame-ancestors 'none'; form-action {form_action}"
+        send_html_response(
+            self,
+            status,
+            body_html,
+            headers=headers,
+            form_action_extra=form_action_extra,
+            error_code=error_code,
         )
-        self.close_connection = True
-        self._log_response(status, {"error": error_code} if error_code else None)
-        self.send_response(status)
-        self.send_header("X-Request-Id", self.request_id)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Pragma", "no-cache")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", csp)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(content)))
-        for key, value in (headers or {}).items():
-            self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(content)
 
     def _render_oauth_error_html(self, status: HTTPStatus, message: str, *, error_code: str) -> None:
         esc = html.escape(message, quote=True)
@@ -1686,6 +1680,8 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                 return
             if "organization_key" in data and not self._check_admin_org(principal, data["organization_key"]):
                 return
+            if isinstance(data["password"], str) and data["password"]:
+                self._sensitive_values.append(data["password"])
             try:
                 member = self.server.auth_store.set_member_password(
                     org,
@@ -1789,12 +1785,18 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         if path.startswith("/admin/"):
             self._admin_patch(path)
             return
+        if path.startswith("/app/"):
+            handle_app_patch(self, path)
+            return
         self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
 
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
         if path.startswith("/admin/"):
             self._admin_post(path)
+            return
+        if path == "/app" or path.startswith("/app/"):
+            handle_app_post(self, path)
             return
         if path == "/oauth/register":
             self._oauth_register()
@@ -1950,6 +1952,9 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             return
         if path.startswith("/admin/"):
             self._admin_get(path, query)
+            return
+        if path == "/app" or path.startswith("/app/"):
+            handle_app_get(self, path, query)
             return
         if path == "/oauth/authorize":
             self._oauth_authorize_get(query)
