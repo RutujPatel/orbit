@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import html
 import json
 import math
 import os
@@ -15,11 +16,12 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 from typing import Any
-from urllib.parse import parse_qs, parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 from shadow_orbit.v0_auth import (
     _UNSET,
@@ -43,16 +45,30 @@ from shadow_orbit.v0_mcp_server import (
     handle_jsonrpc_message,
 )
 from shadow_orbit.v0_oauth import (
+    ACCESS_TOKEN_PREFIX,
     MAX_DCR_BODY_BYTES,
+    REFRESH_TOKEN_PREFIX,
     ROLE_MAX_SCOPES,
     AuthCodeStore,
+    BrowserSession,
     BrowserSessionStore,
     LocalOAuthStore,
+    OAuthClientRecord,
+    OAuthCodeReplayError,
     OAuthIssuer,
     OAuthProtocolError,
     authorization_server_metadata,
+    intersect_project_keys,
+    parse_oauth_token,
+    parse_requested_scopes,
     protected_resource_metadata,
+    redirect_uri_matches,
+    redirect_uri_origin,
+    resolve_effective_scopes,
+    scopes_for_consent,
+    validate_code_challenge,
     validate_oauth_issuer,
+    validate_redirect_uri,
 )
 from shadow_orbit.v0_review import render_v0_review_markdown
 from shadow_orbit.v0_store import (
@@ -412,6 +428,44 @@ class _OrbitHTTPServer(ThreadingHTTPServer):
             return (None, limited) if limited is not None else self._fail_unauthorized(client_key)
 
         try:
+            parsed_oauth = parse_oauth_token(candidate, expected_prefix=ACCESS_TOKEN_PREFIX)
+        except AuthValidationError:
+            limited = self._check_rate_limit(client_key)
+            return (None, limited) if limited is not None else self._fail_unauthorized(client_key)
+
+        if parsed_oauth is not None:
+            org, token_id, _secret = parsed_oauth
+            cred_key = f"{org}:{token_id}"
+            limited = self._check_rate_limit(client_key, cred_key)
+            if limited is not None:
+                return None, limited
+            try:
+                verified = self.oauth_store.verify_access_token(candidate, org, token_id)
+                if verified is None:
+                    return self._fail_unauthorized(client_key, cred_key)
+                member = self.auth_store.load_member_for_env_check(org, verified.principal_id)
+            except AuthIntegrityError:
+                return self._integrity_auth_error()
+            if member is None or member.status != "ACTIVE":
+                return self._fail_unauthorized(client_key, cred_key)
+            effective_scopes = resolve_effective_scopes(member.role, verified.scopes)
+            effective_projects = intersect_project_keys(
+                member.allowed_project_keys,
+                verified.consented_project_keys,
+            )
+            return (
+                HttpAuthPrincipal(
+                    member.principal_id,
+                    member.organization_key,
+                    candidate,
+                    effective_projects,
+                    role=member.role,
+                    scopes=effective_scopes,
+                ),
+                None,
+            )
+
+        try:
             parsed = parse_store_token(candidate)
         except AuthValidationError:
             limited = self._check_rate_limit(client_key)
@@ -695,23 +749,32 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             return False, {}
         return True, parsed
 
-    def _read_form_body(self, *, max_bytes: int | None = None) -> tuple[bool, dict[str, str]]:
+    def _read_form_body(
+        self,
+        *,
+        max_bytes: int | None = None,
+        allow_multi: frozenset[str] = frozenset(),
+    ) -> tuple[bool, dict[str, str], dict[str, list[str]]]:
         ok, raw = self._read_raw_body(expected_type="application/x-www-form-urlencoded", max_bytes=max_bytes)
         if not ok:
-            return False, {}
+            return False, {}, {}
         try:
             decoded = raw.decode("utf-8")
             pairs = parse_qsl(decoded, keep_blank_values=True, strict_parsing=False)
         except (UnicodeDecodeError, ValueError):
             self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Invalid form request body.")
-            return False, {}
+            return False, {}, {}
         form: dict[str, str] = {}
+        multi: dict[str, list[str]] = {}
         for key, value in pairs:
+            if key in allow_multi:
+                multi.setdefault(key, []).append(value)
+                continue
             if key in form:
                 self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Duplicate form parameter.")
-                return False, {}
+                return False, {}, {}
             form[key] = value
-        return True, form
+        return True, form, multi
 
     def _read_request(self) -> tuple[bool, Any]:
         return self._read_json_body(jsonrpc_parse_error=True)
@@ -722,6 +785,655 @@ class _OrbitHandler(BaseHTTPRequestHandler):
     def _oauth_json_error(self, status: HTTPStatus, error: str, description: str, **headers: str) -> None:
         hdrs = {"Pragma": "no-cache", **headers}
         self._send(status, {"error": error, "error_description": description}, headers=hdrs)
+
+    @staticmethod
+    def _session_cookie_name(issuer: OAuthIssuer) -> str:
+        return "__Host-orbit_session" if issuer.is_https else "orbit_session"
+
+    def _set_session_cookie_header(self, issuer: OAuthIssuer, raw_sid: str) -> str:
+        base = f"{self._session_cookie_name(issuer)}={raw_sid}; HttpOnly; SameSite=Lax; Path=/"
+        return f"{base}; Secure" if issuer.is_https else base
+
+    def _clear_session_cookie_header(self, issuer: OAuthIssuer) -> str:
+        base = f"{self._session_cookie_name(issuer)}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+        return f"{base}; Secure" if issuer.is_https else base
+
+    def _read_session_cookie(self, issuer: OAuthIssuer) -> str | None:
+        raw_cookies = self.headers.get_all("Cookie", [])
+        if not raw_cookies:
+            return None
+        target = self._session_cookie_name(issuer)
+        for header in raw_cookies:
+            jar = SimpleCookie()
+            try:
+                jar.load(header)
+            except CookieError:
+                continue
+            morsel = jar.get(target)
+            if morsel is not None and morsel.value:
+                return morsel.value
+        return None
+
+    def _check_browser_same_origin(self, issuer: OAuthIssuer) -> bool:
+        origins = self.headers.get_all("Origin", [])
+        if origins:
+            return len(origins) == 1 and origins[0] == issuer.origin
+        referers = self.headers.get_all("Referer", [])
+        if len(referers) == 1:
+            parts = urlsplit(referers[0])
+            origin_tuple = _origin_host(f"{parts.scheme}://{parts.netloc}")
+            if origin_tuple is not None and f"{parts.scheme}://{parts.netloc}" == issuer.origin:
+                return True
+        return False
+
+    def _send_html(
+        self,
+        status: HTTPStatus,
+        body_html: str,
+        *,
+        headers: dict[str, str] | None = None,
+        form_action_extra: str | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        content = body_html.encode("utf-8")
+        form_action = f"'self' {form_action_extra}" if form_action_extra else "'self'"
+        csp = (
+            "default-src 'none'; style-src 'unsafe-inline'; "
+            f"base-uri 'none'; frame-ancestors 'none'; form-action {form_action}"
+        )
+        self.close_connection = True
+        self._log_response(status, {"error": error_code} if error_code else None)
+        self.send_response(status)
+        self.send_header("X-Request-Id", self.request_id)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", csp)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _render_oauth_error_html(self, status: HTTPStatus, message: str, *, error_code: str) -> None:
+        esc = html.escape(message, quote=True)
+        page = (
+            "<!doctype html><html><head><meta charset='utf-8'><title>ORBIT Authorization Error</title>"
+            "<style>body{font-family:system-ui,sans-serif;max-width:440px;margin:48px auto;padding:0 16px}</style>"
+            f"</head><body><h1>Authorization failed</h1><p>{esc}</p></body></html>"
+        )
+        self._send_html(status, page, error_code=error_code)
+
+    @staticmethod
+    def _hidden_oauth_inputs(params: dict[str, str], csrf_token: str) -> str:
+        fields = [
+            f"<input type='hidden' name='{html.escape(k, quote=True)}' value='{html.escape(v, quote=True)}'>"
+            for k, v in params.items()
+        ]
+        fields.append(
+            f"<input type='hidden' name='csrf_token' value='{html.escape(csrf_token, quote=True)}'>"
+        )
+        return "".join(fields)
+
+    def _render_login_html(
+        self,
+        oauth_params: dict[str, str],
+        csrf_token: str,
+        *,
+        status: HTTPStatus = HTTPStatus.OK,
+        error_msg: str | None = None,
+        set_cookie: str | None = None,
+        retry_after: int | None = None,
+    ) -> None:
+        hidden = self._hidden_oauth_inputs(oauth_params, csrf_token)
+        err_html = f"<p role='alert'><strong>{html.escape(error_msg, quote=True)}</strong></p>" if error_msg else ""
+        page = (
+            "<!doctype html><html><head><meta charset='utf-8'><title>Sign in to ORBIT</title>"
+            "<style>body{font-family:system-ui,sans-serif;max-width:420px;margin:48px auto;padding:0 16px}"
+            "label{display:block;margin-top:12px}input[type=text],input[type=password]{width:100%;padding:8px}"
+            "button{margin-top:16px;padding:8px 16px}</style></head><body>"
+            f"<h1>Sign in to ORBIT</h1>{err_html}"
+            "<form method='post' action='/oauth/authorize'>"
+            f"{hidden}<input type='hidden' name='action' value='login'>"
+            "<label>Organization <input type='text' name='organization_key' required autocomplete='organization'></label>"
+            "<label>Principal ID <input type='text' name='principal_id' required autocomplete='username'></label>"
+            "<label>Password <input type='password' name='password' required autocomplete='current-password'></label>"
+            "<button type='submit'>Sign in</button></form></body></html>"
+        )
+        hdrs: dict[str, str] = {}
+        if set_cookie:
+            hdrs["Set-Cookie"] = set_cookie
+        if retry_after is not None:
+            hdrs["Retry-After"] = str(retry_after)
+        self._send_html(
+            status,
+            page,
+            headers=hdrs,
+            error_code="RATE_LIMITED" if status == HTTPStatus.TOO_MANY_REQUESTS else ("UNAUTHORIZED" if error_msg else None),
+        )
+
+    def _render_consent_html(
+        self,
+        client: OAuthClientRecord,
+        oauth_params: dict[str, str],
+        csrf_token: str,
+        *,
+        org: str,
+        principal_id: str,
+        visible_scopes: tuple[str, ...],
+        available_projects: list[str],
+        set_cookie: str | None = None,
+    ) -> None:
+        hidden = self._hidden_oauth_inputs(oauth_params, csrf_token)
+        esc_client = html.escape(client.client_name or client.client_id, quote=True)
+        redir_origin = redirect_uri_origin(oauth_params["redirect_uri"])
+        esc_origin = html.escape(redir_origin, quote=True)
+        esc_user = html.escape(f"{org}/{principal_id}", quote=True)
+        scope_items = "".join(
+            "<label><input type='checkbox' name='scope_choice' "
+            f"value='{html.escape(scope, quote=True)}' checked> {html.escape(scope, quote=True)}</label>"
+            for scope in visible_scopes
+        )
+        project_items = "".join(
+            "<label><input type='checkbox' name='project_choice' "
+            f"value='{html.escape(proj, quote=True)}' checked> {html.escape(proj, quote=True)}</label>"
+            for proj in available_projects
+        )
+        project_block = (
+            "<fieldset><legend>Projects</legend><input type='hidden' name='project_narrowed' value='1'>"
+            f"{project_items}</fieldset>"
+            if available_projects
+            else ""
+        )
+        page = (
+            "<!doctype html><html><head><meta charset='utf-8'><title>Authorize ORBIT Access</title>"
+            "<style>body{font-family:system-ui,sans-serif;max-width:480px;margin:48px auto;padding:0 16px}"
+            "fieldset{margin-top:12px}label{display:block;margin:4px 0}button{margin:16px 8px 0 0;padding:8px 16px}</style>"
+            f"</head><body><h1>Authorize {esc_client}</h1>"
+            f"<p>Signed in as <strong>{esc_user}</strong>. Redirects to <code>{esc_origin}</code>.</p>"
+            "<form method='post' action='/oauth/authorize'>"
+            f"{hidden}<fieldset><legend>Permissions</legend>{scope_items}</fieldset>{project_block}"
+            "<button type='submit' name='action' value='approve'>Allow</button>"
+            "<button type='submit' name='action' value='deny'>Deny</button></form>"
+            "<form method='post' action='/oauth/logout'>"
+            f"<input type='hidden' name='csrf_token' value='{html.escape(csrf_token, quote=True)}'>"
+            "<button type='submit'>Sign out</button></form></body></html>"
+        )
+        hdrs = {"Set-Cookie": set_cookie} if set_cookie else None
+        self._send_html(HTTPStatus.OK, page, headers=hdrs, form_action_extra=redir_origin)
+
+    def _validate_authorize_params(
+        self,
+        issuer: OAuthIssuer,
+        params: dict[str, str],
+    ) -> tuple[OAuthClientRecord, dict[str, str], tuple[str, ...] | None, str] | None:
+        client_id = params.get("client_id", "")
+        client = self.server.oauth_store.get_client(client_id)
+        if client is None:
+            self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, "Unknown or invalid client_id.", error_code="INVALID_CLIENT")
+            return None
+        redirect_uri = params.get("redirect_uri", "")
+        try:
+            clean_redir = validate_redirect_uri(redirect_uri)
+        except OAuthProtocolError:
+            self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, "Invalid redirect_uri.", error_code="INVALID_REDIRECT_URI")
+            return None
+        if not redirect_uri_matches(client.redirect_uris, clean_redir):
+            self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, "Unregistered redirect_uri.", error_code="INVALID_REDIRECT_URI")
+            return None
+        if params.get("response_type") != "code":
+            self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, "Only response_type=code is supported.", error_code="INVALID_REQUEST")
+            return None
+        try:
+            challenge = validate_code_challenge(params.get("code_challenge_method"), params.get("code_challenge"))
+        except OAuthProtocolError as exc:
+            self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, exc.description, error_code="INVALID_REQUEST")
+            return None
+        resource = params.get("resource")
+        if resource and resource != issuer.resource:
+            self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, "Resource indicator does not match this server.", error_code="INVALID_TARGET")
+            return None
+        try:
+            requested_scopes = parse_requested_scopes(params.get("scope"))
+        except OAuthProtocolError as exc:
+            self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, exc.description, error_code="INVALID_SCOPE")
+            return None
+        state = params.get("state")
+        if state is not None and (len(state) > 1024 or any(ord(ch) < 32 for ch in state)):
+            self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, "Invalid state parameter.", error_code="INVALID_REQUEST")
+            return None
+        kept = {
+            "client_id": client.client_id,
+            "redirect_uri": clean_redir,
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "resource": issuer.resource,
+        }
+        if params.get("scope"):
+            kept["scope"] = params["scope"]
+        if state is not None:
+            kept["state"] = state
+        return client, kept, requested_scopes, challenge
+
+    def _redirect_oauth_callback(self, redirect_uri: str, query_params: dict[str, str]) -> None:
+        sep = "&" if "?" in redirect_uri else "?"
+        location = f"{redirect_uri}{sep}{urlencode(query_params)}"
+        origin = redirect_uri_origin(redirect_uri)
+        csp = (
+            "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+            f"form-action 'self' {origin}"
+        )
+        self.close_connection = True
+        self._log_response(HTTPStatus.SEE_OTHER, None)
+        self.send_response(HTTPStatus.SEE_OTHER)
+        self.send_header("X-Request-Id", self.request_id)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", csp)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _available_projects_for_member(self, org: str, allowed_keys: frozenset[str] | None) -> list[str]:
+        if allowed_keys is not None:
+            return sorted(allowed_keys)
+        try:
+            return sorted(self.server.store.list_projects(org))
+        except (OSError, OrbitStoreError):
+            return []
+
+    def _oauth_authorize_get(self, query: str) -> None:
+        issuer = self.server.config.oauth_issuer
+        if issuer is None:
+            self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+            return
+        raw_params = parse_qs(query, keep_blank_values=True)
+        if any(len(vals) != 1 for vals in raw_params.values()):
+            self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, "Duplicate authorization parameter.", error_code="INVALID_REQUEST")
+            return
+        params = {k: v[0] for k, v in raw_params.items()}
+        try:
+            validated = self._validate_authorize_params(issuer, params)
+        except AuthIntegrityError:
+            self._render_oauth_error_html(HTTPStatus.INTERNAL_SERVER_ERROR, "OAuth store could not be verified.", error_code="INTEGRITY_ERROR")
+            return
+        if validated is None:
+            return
+        client, kept, requested_scopes, _challenge = validated
+        raw_sid = self._read_session_cookie(issuer)
+        sess = self.server.browser_sessions.get(raw_sid)
+        if sess is not None and sess.authenticated and sess.organization_key and sess.principal_id:
+            try:
+                member = self.server.auth_store.load_member_for_env_check(sess.organization_key, sess.principal_id)
+            except AuthIntegrityError:
+                self._render_oauth_error_html(HTTPStatus.INTERNAL_SERVER_ERROR, "Authentication store could not be verified.", error_code="INTEGRITY_ERROR")
+                return
+            if member is not None and member.status == "ACTIVE":
+                visible = scopes_for_consent(member.role, requested_scopes)
+                projects = self._available_projects_for_member(member.organization_key, member.allowed_project_keys)
+                self._render_consent_html(
+                    client,
+                    kept,
+                    sess.csrf_token,
+                    org=member.organization_key,
+                    principal_id=member.principal_id,
+                    visible_scopes=visible,
+                    available_projects=projects,
+                )
+                return
+            self.server.browser_sessions.delete(raw_sid)
+            sess = None
+        if sess is None:
+            raw_sid, sess = self.server.browser_sessions.create_pre_login()
+            cookie_hdr = self._set_session_cookie_header(issuer, raw_sid)
+        else:
+            cookie_hdr = None
+        self._render_login_html(kept, sess.csrf_token, set_cookie=cookie_hdr)
+
+    def _oauth_authorize_post(self) -> None:
+        issuer = self.server.config.oauth_issuer
+        if issuer is None:
+            self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+            return
+        ok, form, multi = self._read_form_body(
+            max_bytes=MAX_DCR_BODY_BYTES,
+            allow_multi=frozenset({"scope_choice", "project_choice"}),
+        )
+        if not ok:
+            return
+        if not self._check_browser_same_origin(issuer):
+            self._render_oauth_error_html(HTTPStatus.FORBIDDEN, "Origin verification failed.", error_code="ORIGIN_DENIED")
+            return
+        raw_sid = self._read_session_cookie(issuer)
+        sess: BrowserSession | None = self.server.browser_sessions.get(raw_sid)
+        supplied_csrf = form.get("csrf_token", "")
+        if sess is None or not supplied_csrf or not hmac.compare_digest(supplied_csrf, sess.csrf_token):
+            self._render_oauth_error_html(HTTPStatus.FORBIDDEN, "Invalid or missing CSRF token.", error_code="CSRF_FAILED")
+            return
+        try:
+            validated = self._validate_authorize_params(issuer, form)
+        except AuthIntegrityError:
+            self._render_oauth_error_html(HTTPStatus.INTERNAL_SERVER_ERROR, "OAuth store could not be verified.", error_code="INTEGRITY_ERROR")
+            return
+        if validated is None:
+            return
+        client, kept, requested_scopes, challenge = validated
+        action = form.get("action", "")
+        if action == "login":
+            org = form.get("organization_key", "")
+            pid = form.get("principal_id", "")
+            password = form.get("password", "")
+            client_key = self._client_key()
+            cred_key = f"{org}:{pid}" if org and pid else None
+            wait = self.server.auth_limiter.retry_after(client_key, cred_key)
+            if wait is not None:
+                self._render_login_html(
+                    kept,
+                    sess.csrf_token,
+                    status=HTTPStatus.TOO_MANY_REQUESTS,
+                    error_msg="Too many login attempts. Please wait and try again.",
+                    retry_after=wait,
+                )
+                return
+            try:
+                member = self.server.auth_store.verify_member_password(org, pid, password)
+            except AuthIntegrityError:
+                self._render_oauth_error_html(HTTPStatus.INTERNAL_SERVER_ERROR, "Authentication store could not be verified.", error_code="INTEGRITY_ERROR")
+                return
+            if member is None:
+                self.server.auth_limiter.record_failure(client_key, cred_key)
+                self._render_login_html(
+                    kept,
+                    sess.csrf_token,
+                    status=HTTPStatus.UNAUTHORIZED,
+                    error_msg="Invalid credentials.",
+                )
+                return
+            # Rotate session ID on login success (session fixation defense).
+            new_sid, new_sess = self.server.browser_sessions.promote_after_login(
+                raw_sid,
+                member.organization_key,
+                member.principal_id,
+            )
+            visible = scopes_for_consent(member.role, requested_scopes)
+            projects = self._available_projects_for_member(member.organization_key, member.allowed_project_keys)
+            self._render_consent_html(
+                client,
+                kept,
+                new_sess.csrf_token,
+                org=member.organization_key,
+                principal_id=member.principal_id,
+                visible_scopes=visible,
+                available_projects=projects,
+                set_cookie=self._set_session_cookie_header(issuer, new_sid),
+            )
+            return
+
+        if not sess.authenticated or not sess.organization_key or not sess.principal_id:
+            self._render_login_html(
+                kept,
+                sess.csrf_token,
+                status=HTTPStatus.UNAUTHORIZED,
+                error_msg="Please sign in to continue.",
+            )
+            return
+        try:
+            member = self.server.auth_store.load_member_for_env_check(sess.organization_key, sess.principal_id)
+        except AuthIntegrityError:
+            self._render_oauth_error_html(HTTPStatus.INTERNAL_SERVER_ERROR, "Authentication store could not be verified.", error_code="INTEGRITY_ERROR")
+            return
+        if member is None or member.status != "ACTIVE":
+            self.server.browser_sessions.delete(raw_sid)
+            self._render_oauth_error_html(HTTPStatus.UNAUTHORIZED, "Session is no longer active.", error_code="UNAUTHORIZED")
+            return
+        if action == "deny":
+            cb = {"error": "access_denied"}
+            if "state" in kept:
+                cb["state"] = kept["state"]
+            self._redirect_oauth_callback(kept["redirect_uri"], cb)
+            return
+        if action != "approve":
+            self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, "Unsupported consent action.", error_code="INVALID_REQUEST")
+            return
+
+        visible = scopes_for_consent(member.role, requested_scopes)
+        chosen_scopes = [s for s in multi.get("scope_choice", []) if s in visible]
+        if not chosen_scopes:
+            self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, "Select at least one permission.", error_code="INVALID_SCOPE")
+            return
+        issue_refresh = (requested_scopes is None) or ("offline_access" in requested_scopes)
+        granted = set(chosen_scopes)
+        if issue_refresh:
+            granted.add("offline_access")
+        consented_projects: frozenset[str] | None = member.allowed_project_keys
+        if form.get("project_narrowed") == "1":
+            available = set(self._available_projects_for_member(member.organization_key, member.allowed_project_keys))
+            selected = set(multi.get("project_choice", []))
+            if not selected.issubset(available):
+                self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, "Invalid project selection.", error_code="INVALID_INPUT")
+                return
+            if member.allowed_project_keys is None and selected == available:
+                consented_projects = None
+            else:
+                consented_projects = frozenset(selected)
+        code = self.server.auth_codes.issue(
+            client_id=client.client_id,
+            redirect_uri=kept["redirect_uri"],
+            code_challenge=challenge,
+            resource=issuer.resource,
+            organization_key=member.organization_key,
+            principal_id=member.principal_id,
+            scopes=frozenset(granted),
+            consented_project_keys=consented_projects,
+            issue_refresh=issue_refresh,
+        )
+        cb = {"code": code}
+        if "state" in kept:
+            cb["state"] = kept["state"]
+        self._redirect_oauth_callback(kept["redirect_uri"], cb)
+
+    def _oauth_logout(self) -> None:
+        issuer = self.server.config.oauth_issuer
+        if issuer is None:
+            self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+            return
+        ok, form, _ = self._read_form_body(max_bytes=MAX_DCR_BODY_BYTES)
+        if not ok:
+            return
+        if not self._check_browser_same_origin(issuer):
+            self._render_oauth_error_html(HTTPStatus.FORBIDDEN, "Origin verification failed.", error_code="ORIGIN_DENIED")
+            return
+        raw_sid = self._read_session_cookie(issuer)
+        sess = self.server.browser_sessions.get(raw_sid)
+        supplied_csrf = form.get("csrf_token", "")
+        if sess is None or not supplied_csrf or not hmac.compare_digest(supplied_csrf, sess.csrf_token):
+            self._render_oauth_error_html(HTTPStatus.FORBIDDEN, "Invalid or missing CSRF token.", error_code="CSRF_FAILED")
+            return
+        self.server.browser_sessions.delete(raw_sid)
+        self._send_html(
+            HTTPStatus.OK,
+            "<!doctype html><html><head><meta charset='utf-8'><title>Signed out</title></head>"
+            "<body><h1>Signed out</h1><p>Your ORBIT browser session has been ended.</p></body></html>",
+            headers={"Set-Cookie": self._clear_session_cookie_header(issuer)},
+        )
+
+    def _oauth_token(self) -> None:
+        issuer = self.server.config.oauth_issuer
+        if issuer is None:
+            self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+            return
+        ok, form, _ = self._read_form_body(max_bytes=MAX_DCR_BODY_BYTES)
+        if not ok:
+            return
+        client_key = self._client_key()
+        client_id = form.get("client_id", "")
+        try:
+            client = self.server.oauth_store.get_client(client_id)
+        except AuthIntegrityError:
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.")
+            return
+        if client is None:
+            limited = self.server._check_rate_limit(client_key)
+            if limited is not None:
+                self._error(*limited[:3], **limited[3])
+                return
+            self.server.auth_limiter.record_failure(client_key)
+            self._oauth_json_error(HTTPStatus.UNAUTHORIZED, "invalid_client", "Unknown client_id.")
+            return
+        grant_type = form.get("grant_type", "")
+        resource = form.get("resource")
+        if resource and resource != issuer.resource:
+            self._oauth_json_error(HTTPStatus.BAD_REQUEST, "invalid_target", "Resource indicator mismatch.")
+            return
+        if grant_type == "authorization_code":
+            limited = self.server._check_rate_limit(client_key)
+            if limited is not None:
+                self._error(*limited[:3], **limited[3])
+                return
+            code = form.get("code", "")
+            redirect_uri = form.get("redirect_uri", "")
+            verifier = form.get("code_verifier", "")
+            try:
+                rec = self.server.auth_codes.redeem(
+                    code,
+                    client_id=client.client_id,
+                    redirect_uri=redirect_uri,
+                    code_verifier=verifier,
+                    resource=resource or None,
+                )
+            except OAuthCodeReplayError as replay:
+                if replay.family_id:
+                    try:
+                        self.server.oauth_store.revoke_family(replay.organization_key, replay.family_id)
+                    except AuthIntegrityError:
+                        self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.")
+                        return
+                self.server.auth_limiter.record_failure(client_key)
+                self._oauth_json_error(HTTPStatus.BAD_REQUEST, replay.error, replay.description)
+                return
+            except OAuthProtocolError as exc:
+                self.server.auth_limiter.record_failure(client_key)
+                self._oauth_json_error(HTTPStatus(exc.status), exc.error, exc.description)
+                return
+            try:
+                member = self.server.auth_store.load_member_for_env_check(rec.organization_key, rec.principal_id)
+                if member is None or member.status != "ACTIVE":
+                    self._oauth_json_error(HTTPStatus.BAD_REQUEST, "invalid_grant", "Member is no longer active.")
+                    return
+                effective_scopes = resolve_effective_scopes(member.role, rec.scopes)
+                pair = self.server.oauth_store.issue_grant_pair(
+                    organization_key=rec.organization_key,
+                    principal_id=rec.principal_id,
+                    client_id=client.client_id,
+                    scopes=effective_scopes,
+                    consented_project_keys=rec.consented_project_keys,
+                    resource=rec.resource,
+                    issue_refresh=rec.issue_refresh,
+                )
+            except AuthIntegrityError:
+                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.")
+                return
+            self.server.auth_codes.attach_family(rec.code_hash, pair.family_id)
+            self.usage["principal_id"] = rec.principal_id
+            self.usage["organization_key"] = rec.organization_key
+            payload: dict[str, Any] = {
+                "access_token": pair.access_token,
+                "token_type": "Bearer",
+                "expires_in": pair.expires_in,
+                "scope": pair.scope,
+            }
+            if pair.refresh_token is not None:
+                payload["refresh_token"] = pair.refresh_token
+            self._send(HTTPStatus.OK, payload, headers={"Pragma": "no-cache"})
+            return
+
+        if grant_type == "refresh_token":
+            raw_rt = form.get("refresh_token", "")
+            try:
+                parsed_rt = parse_oauth_token(raw_rt, expected_prefix=REFRESH_TOKEN_PREFIX)
+            except AuthValidationError:
+                parsed_rt = None
+            if parsed_rt is None:
+                limited = self.server._check_rate_limit(client_key)
+                if limited is not None:
+                    self._error(*limited[:3], **limited[3])
+                    return
+                self.server.auth_limiter.record_failure(client_key)
+                self._oauth_json_error(HTTPStatus.BAD_REQUEST, "invalid_grant", "Invalid refresh token.")
+                return
+            org, token_id, _secret = parsed_rt
+            cred_key = f"{org}:{token_id}"
+            limited = self.server._check_rate_limit(client_key, cred_key)
+            if limited is not None:
+                self._error(*limited[:3], **limited[3])
+                return
+
+            def _live_scopes(o: str, p: str, granted: frozenset[str]) -> frozenset[str] | None:
+                member = self.server.auth_store.load_member_for_env_check(o, p)
+                if member is None or member.status != "ACTIVE":
+                    return None
+                return resolve_effective_scopes(member.role, granted)
+
+            try:
+                pair = self.server.oauth_store.rotate_refresh_token(
+                    raw_rt,
+                    org,
+                    token_id,
+                    client_id=client.client_id,
+                    resource=resource or None,
+                    live_scopes_fn=_live_scopes,
+                )
+            except AuthIntegrityError:
+                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.")
+                return
+            except OAuthProtocolError as exc:
+                self.server.auth_limiter.record_failure(client_key, cred_key)
+                self._oauth_json_error(HTTPStatus(exc.status), exc.error, exc.description)
+                return
+            payload = {
+                "access_token": pair.access_token,
+                "refresh_token": pair.refresh_token,
+                "token_type": "Bearer",
+                "expires_in": pair.expires_in,
+                "scope": pair.scope,
+            }
+            self._send(HTTPStatus.OK, payload, headers={"Pragma": "no-cache"})
+            return
+
+        self._oauth_json_error(HTTPStatus.BAD_REQUEST, "unsupported_grant_type", "Unsupported grant_type.")
+
+    def _oauth_revoke(self) -> None:
+        if self.server.config.oauth_issuer is None:
+            self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+            return
+        ok, form, _ = self._read_form_body(max_bytes=MAX_DCR_BODY_BYTES)
+        if not ok:
+            return
+        raw_token = form.get("token", "")
+        client_id = form.get("client_id", "")
+        parsed = None
+        for prefix in (ACCESS_TOKEN_PREFIX, REFRESH_TOKEN_PREFIX):
+            try:
+                parsed = parse_oauth_token(raw_token, expected_prefix=prefix)
+            except AuthValidationError:
+                parsed = None
+            if parsed is not None:
+                break
+        if parsed is not None and client_id:
+            org, token_id, _secret = parsed
+            try:
+                self.server.oauth_store.revoke_token(raw_token, org, token_id, client_id=client_id)
+            except AuthIntegrityError:
+                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.")
+                return
+        self._send(HTTPStatus.OK, {}, headers={"Pragma": "no-cache"})
 
     def _oauth_register(self) -> None:
         if self.server.config.oauth_issuer is None:
@@ -751,6 +1463,14 @@ class _OrbitHandler(BaseHTTPRequestHandler):
     def _admin_principal(self) -> HttpAuthPrincipal | None:
         principal = self._principal()
         if principal is None:
+            return None
+        if principal.scopes is not None and not principal.has_scope("orbit:admin"):
+            self._error(
+                HTTPStatus.FORBIDDEN,
+                "ACCESS_DENIED",
+                "Insufficient scope.",
+                **{"WWW-Authenticate": 'Bearer error="insufficient_scope", scope="orbit:admin"'},
+            )
             return None
         if principal.role != "org_admin":
             self._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Admin role required.")
@@ -1055,11 +1775,31 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         if path == "/oauth/register":
             self._oauth_register()
             return
+        if path == "/oauth/authorize":
+            self._oauth_authorize_post()
+            return
+        if path == "/oauth/logout":
+            self._oauth_logout()
+            return
+        if path == "/oauth/token":
+            self._oauth_token()
+            return
+        if path == "/oauth/revoke":
+            self._oauth_revoke()
+            return
         if path != "/mcp":
             self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
             return
         principal = self._principal()
         if principal is None:
+            return
+        if not principal.has_scope("orbit:read"):
+            self._error(
+                HTTPStatus.FORBIDDEN,
+                "ACCESS_DENIED",
+                "Insufficient scope.",
+                **{"WWW-Authenticate": 'Bearer error="insufficient_scope", scope="orbit:read"'},
+            )
             return
         valid, session = self._session(principal)
         if not valid:
@@ -1130,12 +1870,13 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                     and not principal.can_access(None)
                 ):
                     return _tool_access_error(message["id"], "ACCESS_DENIED", "Project access denied.")
-                if tool_name in _WRITE_TOOLS and principal.role == "viewer":
-                    return _tool_access_error(
-                        message["id"],
-                        "ACCESS_DENIED",
-                        f"Role 'viewer' cannot invoke write tool '{tool_name}'.",
+                if tool_name in _WRITE_TOOLS and (principal.role == "viewer" or not principal.has_scope("orbit:write")):
+                    msg = (
+                        f"Role 'viewer' cannot invoke write tool '{tool_name}'."
+                        if principal.role == "viewer"
+                        else f"Token lacks 'orbit:write' scope for write tool '{tool_name}'."
                     )
+                    return _tool_access_error(message["id"], "ACCESS_DENIED", msg)
         toolkit = OrbitV0Toolkit(
             _PrincipalStore(self.server.store, principal),
             default_organization_key=principal.organization_key,
@@ -1182,11 +1923,22 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         if path.startswith("/admin/"):
             self._admin_get(path, query)
             return
+        if path == "/oauth/authorize":
+            self._oauth_authorize_get(query)
+            return
         if path != "/mcp" and not path.startswith("/brief/"):
             self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
             return
         principal = self._principal()
         if principal is None:
+            return
+        if not principal.has_scope("orbit:read"):
+            self._error(
+                HTTPStatus.FORBIDDEN,
+                "ACCESS_DENIED",
+                "Insufficient scope.",
+                **{"WWW-Authenticate": 'Bearer error="insufficient_scope", scope="orbit:read"'},
+            )
             return
         if path == "/mcp":
             valid, _ = self._session(principal)
