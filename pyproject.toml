@@ -29,6 +29,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 markers = [
     "external_network: tests that perform live network calls to external services",
+    "local_private_data: tests that require local private/uncommitted data files outside Git",
 ]
 addopts = [
     "-ra",

@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -30,16 +30,19 @@ import pytest
 from qualification.config import (
     FROZEN_ALLOWLIST_PATH,
     FROZEN_ALLOWLIST_SHA256,
+    GATE2_ENDPOINT_INVENTORY_PATH,
     GATE2_RAW_CAPTURE_PATH,
     GATE2_SOURCE_MANIFEST_PATH,
-    GATE2_ENDPOINT_INVENTORY_PATH,
-    GATE2_SYNTHETIC_DIR,
+    GATE2_SYNTHETIC_INVENTORY_PATH,
     GATE2_SYNTHETIC_MANIFEST_PATH,
     GATE2_SYNTHETIC_RAW_CAPTURE_PATH,
-    GATE2_SYNTHETIC_INVENTORY_PATH,
+)
+from qualification.extraction.jira_extractor import (
+    ExtractionReceipt,
+    clear_runtime_sessions,
+    save_gate2_raw_artifacts,
 )
 from qualification.policy import (
-    PROVENANCE_LIVE_PENDING,
     PROVENANCE_LIVE_VERIFIED,
     PROVENANCE_REPLAY,
     PROVENANCE_SYNTHETIC,
@@ -52,13 +55,12 @@ from qualification.policy import (
     compute_sha256_file,
     verify_extraction_provenance,
 )
-from qualification.projection.jira_projection import load_frozen_allowlist, project_gate2_raw_rest
-from qualification.extraction.jira_extractor import (
-    ExtractionReceipt,
-    register_runtime_session,
-    clear_runtime_sessions,
-    save_gate2_raw_artifacts,
+from qualification.projection.jira_projection import (
+    load_frozen_allowlist,
+    project_gate2_raw_rest,
 )
+
+pytestmark = pytest.mark.local_private_data
 
 
 # ── 1. Synthetic Capture Cannot Be Verified Live REST ────────────────────────
@@ -342,11 +344,11 @@ def test_valid_extraction_evidence_progresses_to_verified_state(tmp_path):
     """Verify that a compliant receipt, exact scope, valid transport headers, and execution witness progress to LIVE_REST_CAPTURE_VERIFIED."""
     allowlist = load_frozen_allowlist()
 
-    base_time = datetime(2026, 9, 16, 11, 0, 0, tzinfo=timezone.utc)
+    base_time = datetime(2026, 9, 16, 11, 0, 0, tzinfo=UTC)
     txs = []
     idx = 0
     # Pass A
-    for key in sorted(list(allowlist)):
+    for key in sorted(allowlist):
         tx_time = base_time + timedelta(seconds=idx)
         trace_id = hashlib.sha256(f"atl-trace-a-{key}-{idx}".encode()).hexdigest()[:32]
         txs.append({
@@ -366,7 +368,7 @@ def test_valid_extraction_evidence_progresses_to_verified_state(tmp_path):
         idx += 1
 
     # Pass B
-    for key in sorted(list(allowlist)):
+    for key in sorted(allowlist):
         tx_time = base_time + timedelta(seconds=idx)
         trace_id = hashlib.sha256(f"atl-trace-b-{key}-{idx}".encode()).hexdigest()[:32]
         txs.append({
@@ -470,7 +472,7 @@ def test_adversarial_offline_fabrication_cannot_bypass_live_provenance(tmp_path)
 
     # Step 1: Fabricate 115 issues matching the exact allowlist keys
     fake_issues = []
-    for k in sorted(list(allowlist)):
+    for k in sorted(allowlist):
         fake_issues.append({
             "id": f"offline-{k}",
             "key": k,
@@ -486,7 +488,7 @@ def test_adversarial_offline_fabrication_cannot_bypass_live_provenance(tmp_path)
 
     # Step 2: Fabricate 230 dummy transactions (simulating offline forgery without live Atlassian headers)
     fake_txs = []
-    for k in sorted(list(allowlist)):
+    for k in sorted(allowlist):
         fake_txs.append({"method": "GET", "endpoint": f"/rest/api/3/issue/{k}", "status_code": 200, "response_bytes": 1000, "latency_ms": 10.0, "request_timestamp": "2026-09-16T11:00:00+00:00"})
         fake_txs.append({"method": "GET", "endpoint": f"/rest/api/3/issue/{k}", "status_code": 200, "response_bytes": 1000, "latency_ms": 10.0, "request_timestamp": "2026-09-16T11:01:00+00:00"})
 
@@ -565,11 +567,11 @@ def test_execution_witness_tampering_fails_closed(tmp_path):
     """Verify that tampering with or forging the execution witness fails closed."""
     allowlist = load_frozen_allowlist()
 
-    base_time = datetime(2026, 9, 16, 11, 0, 0, tzinfo=timezone.utc)
+    base_time = datetime(2026, 9, 16, 11, 0, 0, tzinfo=UTC)
     txs = []
     idx = 0
     for pass_name in ("a", "b"):
-        for key in sorted(list(allowlist)):
+        for key in sorted(allowlist):
             tx_time = base_time + timedelta(seconds=idx)
             trace_id = hashlib.sha256(f"atl-trace-{pass_name}-{key}-{idx}".encode()).hexdigest()[:32]
             txs.append({
@@ -655,12 +657,12 @@ def test_duplicate_trace_ids_fail_closed(tmp_path):
     """Verify that replaying or repeating trace IDs fails closed."""
     allowlist = load_frozen_allowlist()
 
-    base_time = datetime(2026, 9, 16, 11, 0, 0, tzinfo=timezone.utc)
+    base_time = datetime(2026, 9, 16, 11, 0, 0, tzinfo=UTC)
     constant_trace_id = "0123456789abcdef0123456789abcdef"
     txs = []
     idx = 0
     for pass_name in ("a", "b"):
-        for key in sorted(list(allowlist)):
+        for key in sorted(allowlist):
             tx_time = base_time + timedelta(seconds=idx)
             txs.append({
                 "request_timestamp": tx_time.isoformat(),
@@ -744,15 +746,15 @@ def test_inventory_missing_key_coverage_fails_closed(tmp_path):
     """Verify that missing two-pass coverage for an authorized key fails closed."""
     allowlist = load_frozen_allowlist()
 
-    base_time = datetime(2026, 9, 16, 11, 0, 0, tzinfo=timezone.utc)
+    base_time = datetime(2026, 9, 16, 11, 0, 0, tzinfo=UTC)
     txs = []
     idx = 0
-    first_key = sorted(list(allowlist))[0]
-    second_key = sorted(list(allowlist))[1]
+    first_key = min(allowlist)
+    second_key = sorted(allowlist)[1]
 
     # Omit first_key from Pass B, but add an extra request for second_key so total is 230
     for pass_name in ("a", "b"):
-        for key in sorted(list(allowlist)):
+        for key in sorted(allowlist):
             if pass_name == "b" and key == first_key:
                 # Substitute with an extra request for second_key instead of first_key
                 target_key = second_key
@@ -829,11 +831,11 @@ def test_non_monotonic_transaction_timestamps_fail_closed(tmp_path):
     """Verify that transaction timestamps traveling backwards in time fail closed."""
     allowlist = load_frozen_allowlist()
 
-    base_time = datetime(2026, 9, 16, 11, 0, 0, tzinfo=timezone.utc)
+    base_time = datetime(2026, 9, 16, 11, 0, 0, tzinfo=UTC)
     txs = []
     idx = 0
     for pass_name in ("a", "b"):
-        for key in sorted(list(allowlist)):
+        for key in sorted(allowlist):
             # Invert timestamp for one request
             offset = idx if idx != 50 else (idx - 10)
             tx_time = base_time + timedelta(seconds=offset)
@@ -940,7 +942,7 @@ def test_adversarial_forged_telemetry_cannot_bypass_provenance(tmp_path):
 
     # Step 1: Fabricate 115 authorized issues
     fake_issues = []
-    for k in sorted(list(allowlist)):
+    for k in sorted(allowlist):
         fake_issues.append({
             "id": f"forged-id-{k}",
             "key": k,
@@ -952,11 +954,11 @@ def test_adversarial_forged_telemetry_cannot_bypass_provenance(tmp_path):
         })
 
     # Step 2: Fabricate 230 transactions with valid Atlassian Edge headers
-    base_time = datetime(2026, 9, 16, 11, 0, 0, tzinfo=timezone.utc)
+    base_time = datetime(2026, 9, 16, 11, 0, 0, tzinfo=UTC)
     fake_txs = []
     idx = 0
     for pass_name in ("a", "b"):
-        for k in sorted(list(allowlist)):
+        for k in sorted(allowlist):
             tx_time = base_time + timedelta(seconds=idx)
             trace_id = hashlib.sha256(f"forged-trace-{pass_name}-{k}-{idx}".encode()).hexdigest()[:32]
             fake_txs.append({

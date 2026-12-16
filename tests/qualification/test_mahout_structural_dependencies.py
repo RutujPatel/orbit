@@ -14,7 +14,7 @@ Verifies:
 from __future__ import annotations
 
 import json
-from pathlib import Path
+
 import pytest
 
 from qualification.config import FROZEN_ENGINE_COMMIT
@@ -22,7 +22,6 @@ from qualification.mahout.structural_dependencies import (
     DESTINATION_410_ALLOWLIST_PATH,
     DESTINATION_410_MANIFEST_PATH,
     DESTINATION_412_ALLOWLIST_PATH,
-    DESTINATION_412_MANIFEST_PATH,
     PRIMARY_400_SHA256,
     PRIMARY_ALLOWLIST_PATH,
     STRUCTURAL_DEP_MANIFEST_PATH,
@@ -31,6 +30,7 @@ from qualification.mahout.structural_dependencies import (
 from qualification.policy import compute_sha256_file
 
 
+@pytest.mark.local_private_data
 def test_structural_dependency_allowlist_invariants() -> None:
     """Verifies set inclusion, cardinality, and hash preservation of allowlists."""
     assert PRIMARY_ALLOWLIST_PATH.exists()
@@ -72,6 +72,7 @@ def test_structural_dependency_allowlist_invariants() -> None:
     assert k412 == sorted(k412, key=key_num)
 
 
+@pytest.mark.local_private_data
 def test_structural_dependency_manifest_schema_and_roles() -> None:
     """Verifies that the structural dependency manifest strictly follows governance schema."""
     assert STRUCTURAL_DEP_MANIFEST_PATH.exists()
@@ -109,6 +110,7 @@ def test_structural_dependency_manifest_schema_and_roles() -> None:
         assert d["whether_the_parent_itself_was_part_of_the_original_400"] is False
 
 
+@pytest.mark.local_private_data
 def test_downstream_manifest_role_distinction() -> None:
     """Verifies that downstream seed manifest explicitly distinguishes primary_seed vs structural_dependency."""
     assert DESTINATION_410_MANIFEST_PATH.exists()
@@ -142,6 +144,7 @@ def test_downstream_manifest_role_distinction() -> None:
         assert "dependent_subtasks" in it["metadata"]
 
 
+@pytest.mark.local_private_data
 def test_subtask_parent_coverage_and_census() -> None:
     """Verifies that parent relationships for all 31 selected subtasks reconcile with audit findings."""
     assert SUBTASK_AUDIT_PATH.exists()
@@ -172,7 +175,7 @@ def test_independent_source_derived_mongodb_subtask_parent_closure() -> None:
         from pymongo import MongoClient
         client = MongoClient("mongodb://localhost:27017/", serverSelectionTimeoutMS=2000)
         client.admin.command("ping")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         pytest.skip(f"MongoDB not reachable for independent source validation: {exc}")
 
     coll = client["JiraReposAnon"]["Apache"]
@@ -205,11 +208,11 @@ def test_independent_source_derived_mongodb_subtask_parent_closure() -> None:
 
     # 2. Independent verification of in-seed pairs
     assert len(in_seed_parents) == 2
-    assert set(pk for sk, pk in in_seed_parents) == {"MAHOUT-1371", "MAHOUT-1855"}
+    assert {pk for _sk, pk in in_seed_parents} == {"MAHOUT-1371", "MAHOUT-1855"}
 
     # 3. Independent verification of outside-seed parent cardinality
     assert len(outside_seed_parents) == 29
-    unique_outside_parents = set(pk for sk, pk in outside_seed_parents)
+    unique_outside_parents = {pk for _sk, pk in outside_seed_parents}
     assert len(unique_outside_parents) == 12, f"Expected 12 unique parent keys in Mongo, found {len(unique_outside_parents)}"
 
     # 4. Independent verification of 410 coverage (27 of 29)

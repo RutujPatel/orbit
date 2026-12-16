@@ -24,10 +24,9 @@ Safety Invariants:
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -47,10 +46,7 @@ from qualification.mahout.evidence_bridge import (
     extract_mahout_structural_relationships,
 )
 from qualification.mahout.ingestion import (
-    DEFAULT_PRIORITY_MAPPING,
-    DEFAULT_RAW_CAPTURE_PATH,
     DEFAULT_STATUS_MAPPING,
-    DESTINATION_410_ALLOWLIST_PATH,
     DESTINATION_412_ALLOWLIST_PATH,
     PRIMARY_ALLOWLIST_PATH,
     TOTAL_MAHOUT_SOURCE_CONSIDERED,
@@ -65,28 +61,26 @@ from qualification.mahout.provenance import (
 )
 from qualification.mahout.runner import (
     DEFAULT_GOLDEN_PATH,
-    execute_pipeline_pass,
     run_mahout_qualification,
 )
-from qualification.policy import canonical_record_hash, compute_sha256_file
+from qualification.policy import canonical_record_hash
 from shadow_orbit.evaluation import (
     calculate_supporting_facts,
     evaluate_week_one_rules,
 )
 from shadow_orbit.evidence_assembly import validate_evidence_bundle
-from shadow_orbit.evidence_types import EvidenceObservation
 from shadow_orbit.messy_acceptance import build_messy_week_one_artifact
 from shadow_orbit.normalization import normalize_fixture
 from shadow_orbit.temporal import (
-    completed_during_period,
     elapsed_complete_days,
-    introduced_during_period,
     is_overdue,
     is_within_half_open_period,
     status_at_period_end,
 )
 from shadow_orbit.types import ReviewPeriod, SuppressedEvaluation
 from shadow_orbit.validation import validate_fixture
+
+pytestmark = pytest.mark.local_private_data
 
 
 # ── Shared Test Fixtures ──────────────────────────────────────────────
@@ -110,7 +104,7 @@ def primary_and_dependency_keys() -> tuple[set[str], set[str]]:
 
 def test_ingestion_corpus_accounting_invariants(mahout_raw_data):
     """Prove strict 4-category conservation across source selection boundary."""
-    docs, acct = mahout_raw_data
+    _docs, acct = mahout_raw_data
     assert acct.source_considered == TOTAL_MAHOUT_SOURCE_CONSIDERED  # 2,121
     assert acct.primary_selected == 400
     assert acct.structural_dependencies_included == 12
@@ -323,7 +317,7 @@ def test_temporal_status_at_period_end_reconstruction(mahout_raw_data):
 
     # MAHOUT-1648 transitioned Resolved -> Closed on 2015-04-13T09:57:38
     doc = docs_by_key["MAHOUT-1648"]
-    item_dict = project_single_mahout_record(doc)
+    project_single_mahout_record(doc)
 
     period = ReviewPeriod(
         label="2015-W15",
@@ -436,7 +430,7 @@ def test_finding_engine_deterministic_evaluation(mahout_raw_data):
     validated = validate_fixture(fixture_doc)
     normalized = normalize_fixture(validated)
 
-    matches, suppressed = evaluate_week_one_rules(normalized)
+    matches, _suppressed = evaluate_week_one_rules(normalized)
 
     assert len(matches) > 0
     for match in matches:

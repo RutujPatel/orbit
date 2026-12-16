@@ -29,26 +29,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 import pytest
 
 from qualification.config import (
-    Gate2JiraConfig,
+    FROZEN_ENGINE_COMMIT,
+    GATE2_ALLOWLIST_COUNT,
+    GATE2_ENDPOINT_INVENTORY_PATH,
+    GATE2_ENDPOINT_INVENTORY_SHA256,
     GATE2_RAW_CAPTURE_PATH,
     GATE2_RAW_CAPTURE_SHA256,
     GATE2_SOURCE_MANIFEST_PATH,
     GATE2_SOURCE_MANIFEST_SHA256,
-    GATE2_ENDPOINT_INVENTORY_PATH,
-    GATE2_ENDPOINT_INVENTORY_SHA256,
-    GATE2_ALLOWLIST_COUNT,
-    FROZEN_ENGINE_COMMIT,
     JIRA_CONTRACT_VERSION,
-    verify_and_compute_gate2_dataset_hashes,
+    Gate2JiraConfig,
     create_gate2_qualification_identity,
+    verify_and_compute_gate2_dataset_hashes,
 )
-from qualification.policy import compute_sha256_file, TaxonomyRegister
+from qualification.policy import TaxonomyRegister, compute_sha256_file
 from qualification.projection.jira_projection import project_gate2_raw_rest
-from shadow_orbit.validation import validate_fixture
-from shadow_orbit.normalization import normalize_fixture
-from shadow_orbit.jira_evidence_adapter import adapt_jira_evidence
+from shadow_orbit.evidence_assembly import (
+    assemble_evidence_bundle,
+    validate_evidence_bundle,
+)
 from shadow_orbit.evidence_types import SourceInstance
-from shadow_orbit.evidence_assembly import assemble_evidence_bundle, validate_evidence_bundle
+from shadow_orbit.jira_evidence_adapter import adapt_jira_evidence
+from shadow_orbit.normalization import normalize_fixture
+from shadow_orbit.validation import validate_fixture
+
+pytestmark = pytest.mark.local_private_data
 
 
 # ── 1. Provenance and Source Manifest ─────────────────────────────────────────
@@ -79,9 +84,12 @@ def test_gate2_provenance_and_source_manifest():
     # Provenance hardening proof: The unhardened incident manifest self-asserts
     # AUTHENTIC_RAW_REST_CAPTURE, BUT verify_extraction_provenance fails closed
     # because no genuine extraction receipt exists!
-    from qualification.policy import verify_extraction_provenance, ProvenanceReceiptError
-    from qualification.projection.jira_projection import load_frozen_allowlist
     from qualification.config import FROZEN_ALLOWLIST_SHA256
+    from qualification.policy import (
+        ProvenanceReceiptError,
+        verify_extraction_provenance,
+    )
+    from qualification.projection.jira_projection import load_frozen_allowlist
 
     allowlist = load_frozen_allowlist()
     with pytest.raises(ProvenanceReceiptError, match="extraction receipt"):
@@ -176,7 +184,7 @@ def test_gate2_raw_rest_capture_integrity():
 def test_gate2_reconciliation_accounting_balance():
     """Verify strict four-category reconciliation balance across jira_issue and jira_change."""
     config = Gate2JiraConfig()
-    fixture_doc, report, measurements, tax_report = project_gate2_raw_rest(
+    _fixture_doc, report, _measurements, _tax_report = project_gate2_raw_rest(
         raw_capture_path=GATE2_RAW_CAPTURE_PATH,
         config=config,
         expected_sha256=GATE2_RAW_CAPTURE_SHA256,
@@ -211,7 +219,7 @@ def test_gate2_reconciliation_accounting_balance():
 def test_gate2_behavioral_measurements_and_census():
     """Verify real-world source behavior metrics and transition distribution census."""
     config = Gate2JiraConfig()
-    fixture_doc, report, measurements, tax_report = project_gate2_raw_rest(
+    _fixture_doc, _report, measurements, _tax_report = project_gate2_raw_rest(
         raw_capture_path=GATE2_RAW_CAPTURE_PATH,
         config=config,
     )
@@ -247,7 +255,7 @@ def test_gate2_behavioral_measurements_and_census():
 def test_gate2_taxonomy_classification():
     """Verify 100% of limitations are captured in the taxonomy register with 0 engine defects."""
     tax_reg = TaxonomyRegister()
-    fixture_doc, report, measurements, tax_report = project_gate2_raw_rest(
+    _fixture_doc, _report, _measurements, tax_report = project_gate2_raw_rest(
         raw_capture_path=GATE2_RAW_CAPTURE_PATH,
         config=Gate2JiraConfig(),
         taxonomy_register=tax_reg,
@@ -277,7 +285,7 @@ def test_gate2_taxonomy_classification():
 def test_gate2_deterministic_fixture_structure():
     """Verify projected fixture strictly adheres to shadow-jira-fixture-v1 contract."""
     config = Gate2JiraConfig()
-    fixture_doc, report, measurements, tax_report = project_gate2_raw_rest(
+    fixture_doc, _report, _measurements, _tax_report = project_gate2_raw_rest(
         raw_capture_path=GATE2_RAW_CAPTURE_PATH,
         config=config,
     )

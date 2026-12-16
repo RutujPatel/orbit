@@ -3,29 +3,24 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+
 import pytest
-from datetime import datetime, timezone
 
 from qualification.config import (
-    GoGreenJiraConfig,
-    FROZEN_ALLOWLIST_PATH,
-    FROZEN_ALLOWLIST_SHA256,
     FROZEN_ALLOWLIST_COUNT,
+    FROZEN_ALLOWLIST_PATH,
+    GoGreenJiraConfig,
     create_populated_qualification_identity,
 )
 from qualification.policy import (
     canonical_record_hash,
-    redact_sensitive_text,
-    sanitize_source_excerpt,
 )
 from qualification.projection.jira_projection import (
     generate_jira_fixture_id,
     load_frozen_allowlist,
     parse_source_datetime_to_iso,
     project_single_work_item,
-    project_gogreen_jira,
 )
-from shadow_orbit.validation import validate_fixture
 
 
 def test_deterministic_fixture_id():
@@ -45,6 +40,7 @@ def test_canonical_record_hashing_nested_dicts_and_lists():
     assert len(hash1) == 64
 
 
+@pytest.mark.local_private_data
 def test_frozen_allowlist_loading_and_digest():
     allowlist = load_frozen_allowlist(FROZEN_ALLOWLIST_PATH)
     assert len(allowlist) == FROZEN_ALLOWLIST_COUNT
@@ -184,6 +180,7 @@ def test_missing_source_id_raises_value_error_without_fallback():
         project_single_work_item(record, config)
 
 
+@pytest.mark.local_private_data
 def test_populated_qualification_identity():
     config = GoGreenJiraConfig()
     identity = create_populated_qualification_identity(config, projection_revision="r2")

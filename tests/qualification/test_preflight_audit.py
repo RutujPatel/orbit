@@ -13,15 +13,16 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+
 import pytest
 
 from qualification.mahout.compatibility import (
     CompatibilityClassification,
-    MAHOUT_SOURCE_PRIORITIES,
     evaluate_compatibility,
 )
-from qualification.mahout.description_projection import project_source_description_to_adf
-
+from qualification.mahout.description_projection import (
+    project_source_description_to_adf,
+)
 
 _PRIVATE_MAHOUT_DIR = Path(
     os.environ.get("ORBIT_PRIVATE_DIR", "/home/tecblic/orbit-private")
@@ -58,6 +59,7 @@ def test_no_source_provenance_injected_into_description() -> None:
     assert project_source_description_to_adf("   ") is None
 
 
+@pytest.mark.local_private_data
 def test_all_selected_subtasks_have_explicitly_classified_parent_situation() -> None:
     """Verifies that all 31 selected Sub-tasks in the 400 seed have an explicit parent classification."""
     if not SUBTASK_AUDIT_JSON.exists():
@@ -82,6 +84,7 @@ def test_all_selected_subtasks_have_explicitly_classified_parent_situation() -> 
             assert "outside the 400 frozen seed" in r["consequence"]
 
 
+@pytest.mark.local_private_data
 def test_due_date_support_computed_by_selected_issue_type() -> None:
     """Verifies that due dates in the seed are audited by type and subtask due-date limitations cause zero loss."""
     if not DUE_DATE_AUDIT_JSON.exists():
@@ -131,6 +134,7 @@ def test_approximate_priority_mappings_remain_non_exact() -> None:
         assert p.requires_review is True
 
 
+@pytest.mark.local_private_data
 def test_workflow_readiness_cannot_be_marked_exact_from_status_existence_alone() -> None:
     """Verifies that workflow transition readiness is governed by empirical verification requirements."""
     if not CONFIG_JSON.exists():
