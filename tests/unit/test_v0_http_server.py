@@ -748,3 +748,238 @@ def test_viewer_role_reads_allowed_and_writes_denied(store, tmp_path):
         finally:
             server.shutdown()
             worker.join(timeout=5)
+
+
+def test_dynamic_store_auth_rescoping_superseding_and_approved_by_preserved(store):
+    from shadow_orbit.v0_auth import LocalAuthStore
+    from shadow_orbit.v0_http_server import (
+        HttpAuthPrincipal,
+        HttpServerConfig,
+        create_server,
+    )
+
+    auth_store = LocalAuthStore(store.root_dir)
+    _em, em_tok = auth_store.create_member(
+        "acme-org", "shared-em", "review_manager", allowed_project_keys=["CORE"], actor="cli:bootstrap",
+    )
+    _other_env_tok = "tok-unmigrated-env"
+    config = HttpServerConfig(principals=(
+        HttpAuthPrincipal("shared-em", "acme-org", "tok-stale-env", frozenset({"CORE", "OPS"})),
+        HttpAuthPrincipal("unmigrated-env", "acme-org", _other_env_tok, frozenset({"CORE"})),
+    ))
+    with create_server(store, config, port=0) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+
+        def req(method, path="/mcp", *, token=em_tok, body=None, headers=None):
+            hdrs = {"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {token}"}
+            if body is not None:
+                hdrs["Content-Type"] = "application/json"
+                body = json.dumps(body)
+            hdrs.update(headers or {})
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                conn.request(method, path, body=body, headers=hdrs)
+                res = conn.getresponse()
+                raw = res.read()
+                return res.status, {k.lower(): v for k, v in res.getheaders()}, raw
+            finally:
+                conn.close()
+
+        try:
+            # Store supersedes legacy env token for same (org, principal_id).
+            st, _, _ = req("GET", f"/brief/CORE/{LABEL}", token="tok-stale-env")
+            assert st == 401
+            # Unmigrated env principal still works seamlessly.
+            st, _, _ = req("GET", f"/brief/CORE/{LABEL}", token=_other_env_tok)
+            assert st == 200
+
+            # Record a decision as shared-em while review_manager on CORE.
+            st, _, raw = req("POST", body={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "record_review_decision",
+                    "arguments": {
+                        "project_key": "CORE",
+                        "review_label": LABEL,
+                        "decision_statement": "Freeze release scope",
+                        "recorded_by": "shared-em",
+                        "confirmed_by_human": True,
+                        "idempotency_key": "dec-4a-1",
+                    },
+                },
+            })
+            assert st == 200 and _result(json.loads(raw))["ok"] is True
+
+            # OPS denied before live grant update.
+            st, _, _ = req("GET", f"/brief/OPS/{LABEL}")
+            assert st == 403
+
+            # Live grant update: allow OPS only (drop CORE) — takes effect immediately!
+            auth_store.update_member(
+                "acme-org", "shared-em", allowed_project_keys=["OPS"], actor="cli:admin",
+            )
+            st, _, _ = req("GET", f"/brief/OPS/{LABEL}")
+            assert st == 200
+            st, _, _ = req("GET", f"/brief/CORE/{LABEL}")
+            assert st == 403
+
+            # Live role demotion: review_manager -> viewer blocks writes immediately.
+            auth_store.update_member("acme-org", "shared-em", role="viewer", actor="cli:admin")
+            st, _, raw = req("POST", body={
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "record_review_decision", "arguments": {"project_key": "OPS"}},
+            })
+            assert st == 200 and _result(json.loads(raw))["error"]["code"] == "ACCESS_DENIED"
+
+            # Disabling shared-em blocks auth immediately while preserving approved_by attribution.
+            auth_store.update_member("acme-org", "shared-em", status="DISABLED", actor="cli:admin")
+            st, _, _ = req("GET", f"/brief/OPS/{LABEL}")
+            assert st == 401
+            st, _, raw = req("POST", token=_other_env_tok, body={
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "get_review_summary", "arguments": {"project_key": "CORE"}},
+            })
+            assert st == 200
+            summary = _result(json.loads(raw))["data"]
+            recorded = [
+                row for row in summary["decisions"]
+                if row.get("decision_statement") == "Freeze release scope"
+            ]
+            assert len(recorded) == 1
+            assert recorded[0]["approved_by"] == "shared-em"
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def test_rate_limiter_fires_before_scrypt_and_corrupt_sibling_org_is_isolated(store, monkeypatch):
+    import hashlib
+
+    from shadow_orbit.v0_auth import (
+        FailedAuthLimiter,
+        LocalAuthStore,
+        parse_store_token,
+    )
+    from shadow_orbit.v0_http_server import (
+        HttpAuthPrincipal,
+        HttpServerConfig,
+        create_server,
+    )
+
+    auth_store = LocalAuthStore(store.root_dir)
+    _, acme_tok = auth_store.bootstrap_admin("acme-org", "acme-admin")
+    _, beta_tok = auth_store.bootstrap_admin("beta-org", "beta-admin")
+    org_b, cred_b, _ = parse_store_token(beta_tok)
+    bad_beta_tok = f"orb_v1.{org_b}.{cred_b}.{'x' * 43}"
+
+    # Corrupt beta-org memberships.json; acme-org stays completely healthy.
+    beta_file = store.root_dir / "orgs" / "beta-org" / "auth" / "memberships.json"
+    beta_data = json.loads(beta_file.read_text(encoding="utf-8"))
+    beta_data["members"]["beta-admin"]["role"] = "viewer"
+    beta_file.write_text(json.dumps(beta_data), encoding="utf-8")
+
+    # Separate credential bucket test against acme-org.
+    org_a, cred_a, _ = parse_store_token(acme_tok)
+    bad_acme_tok = f"orb_v1.{org_a}.{cred_a}.{'y' * 43}"
+
+    scrypt_calls = [0]
+    real_scrypt = hashlib.scrypt
+
+    def counting_scrypt(*args, **kwargs):
+        scrypt_calls[0] += 1
+        return real_scrypt(*args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "scrypt", counting_scrypt)
+
+    limiter = FailedAuthLimiter(ip_limit=50, credential_limit=2, clock=lambda: 100.0)
+    config = HttpServerConfig(principals=(
+        HttpAuthPrincipal("beta-env", "beta-org", "tok-beta-env"),
+        HttpAuthPrincipal("acme-env", "acme-org", "tok-acme-env"),
+    ))
+    with create_server(store, config, port=0, auth_limiter=limiter) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+
+        def req(path, token):
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                conn.request("GET", path, headers={"Authorization": f"Bearer {token}"})
+                res = conn.getresponse()
+                raw = res.read()
+                payload = (
+                    json.loads(raw)
+                    if res.getheader("Content-Type", "").startswith("application/json")
+                    else raw
+                )
+                return res.status, {k.lower(): v for k, v in res.getheaders()}, payload
+            finally:
+                conn.close()
+
+        try:
+            # Corrupt beta-org fails closed 500 INTEGRITY_ERROR on BOTH store and legacy env paths.
+            st, _, body = req(f"/brief/CORE/{LABEL}", beta_tok)
+            assert st == 500 and body["error"]["code"] == "INTEGRITY_ERROR"
+            st, _, body = req(f"/brief/CORE/{LABEL}", "tok-beta-env")
+            assert st == 500 and body["error"]["code"] == "INTEGRITY_ERROR"
+
+            # Healthy sibling org acme-org keeps serving normally (store + unmigrated env).
+            st, _, _ = req(f"/brief/CORE/{LABEL}", acme_tok)
+            assert st == 200
+            st, _, _ = req(f"/brief/CORE/{LABEL}", "tok-acme-env")
+            assert st == 200
+
+            # Malformed orb_v1. token fails 401 pre-disk with zero scrypt calls.
+            before = scrypt_calls[0]
+            st, _, _ = req(f"/brief/CORE/{LABEL}", "orb_v1.bad-token")
+            assert st == 401 and scrypt_calls[0] == before
+
+            # Two bad secrets run scrypt; third request is throttled 429 + Retry-After BEFORE scrypt.
+            assert req(f"/brief/CORE/{LABEL}", bad_acme_tok)[0] == 401
+            assert req(f"/brief/CORE/{LABEL}", bad_acme_tok)[0] == 401
+            calls_after_two = scrypt_calls[0]
+            assert calls_after_two == before + 2
+            st, hdrs, body = req(f"/brief/CORE/{LABEL}", bad_acme_tok)
+            assert st == 429 and body["error"]["code"] == "RATE_LIMITED"
+            assert int(hdrs["retry-after"]) >= 1
+            assert scrypt_calls[0] == calls_after_two
+
+            # Ensure bad_beta_tok wasn't used to skip corruption check.
+            st, _, body = req(f"/brief/CORE/{LABEL}", bad_beta_tok)
+            assert st == 500 and body["error"]["code"] == "INTEGRITY_ERROR"
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def test_store_only_startup_in_main(store):
+    from shadow_orbit.v0_auth import LocalAuthStore
+
+    auth_store = LocalAuthStore(store.root_dir)
+    _, admin_tok = auth_store.bootstrap_admin("acme-org", "boot-admin")
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in {"ORBIT_AUTH_TOKEN", "ORBIT_AUTH_PRINCIPALS_JSON", "ORBIT_ORGANIZATION_KEY"}
+    }
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "shadow_orbit.v0_http_server", "--store-dir", str(store.root_dir), "--port", "0"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        line = proc.stdout.readline().strip()
+        port = int(line.split(":")[1].split()[0])
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", f"/brief/CORE/{LABEL}", headers={"Authorization": f"Bearer {admin_tok}"})
+            res = conn.getresponse()
+            assert res.status == 200
+            res.read()
+        finally:
+            conn.close()
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=5)

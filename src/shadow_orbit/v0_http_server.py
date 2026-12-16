@@ -21,6 +21,14 @@ from threading import Lock
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from shadow_orbit.v0_auth import (
+    VALID_ROLES,
+    AuthIntegrityError,
+    AuthValidationError,
+    FailedAuthLimiter,
+    LocalAuthStore,
+    parse_store_token,
+)
 from shadow_orbit.v0_mcp_server import (
     SUPPORTED_PROTOCOL_VERSIONS,
     _jsonrpc_error,
@@ -42,7 +50,6 @@ from shadow_orbit.v0_tools import (
     _is_portfolio_project_key,
 )
 
-VALID_ROLES: frozenset[str] = frozenset({"org_admin", "review_manager", "viewer"})
 _WRITE_TOOLS: frozenset[str] = frozenset(
     schema["name"]
     for schema in TOOL_SCHEMAS
@@ -141,10 +148,14 @@ class HttpServerConfig:
     max_sessions: int = 256
     session_ttl_seconds: float = 86_400.0
     usage_log_path: Path | None = None
+    allow_empty_principals: bool = False
+    trust_proxy_headers: bool = False
 
     def __post_init__(self) -> None:
         principals = tuple(self.principals)
-        if not principals or not all(isinstance(value, HttpAuthPrincipal) for value in principals):
+        if (not principals and not self.allow_empty_principals) or not all(
+            isinstance(value, HttpAuthPrincipal) for value in principals
+        ):
             raise ValueError("At least one valid authentication principal is required.")
         if len({principal.token for principal in principals}) != len(principals):
             raise ValueError("Authentication credentials must be unique.")
@@ -168,6 +179,7 @@ class HttpServerConfig:
         environ: Mapping[str, str] | None = None,
         *,
         allowed_origins: str | None = None,
+        allow_empty_principals: bool = False,
     ) -> HttpServerConfig:
         env = os.environ if environ is None else environ
         try:
@@ -176,7 +188,7 @@ class HttpServerConfig:
                 if not isinstance(records, list):
                     raise ValueError("Expected a list of principals.")
                 principals = tuple(HttpAuthPrincipal(**row) for row in records)
-            else:
+            elif "ORBIT_AUTH_TOKEN" in env or not allow_empty_principals:
                 projects = env.get("ORBIT_ALLOWED_PROJECTS")
                 principals = (HttpAuthPrincipal(
                     env.get("ORBIT_PRINCIPAL_ID", "pilot-operator"),
@@ -184,13 +196,18 @@ class HttpServerConfig:
                     env.get("ORBIT_AUTH_TOKEN", ""),
                     _comma_separated(projects) if projects is not None else None,
                 ),)
+            else:
+                principals = ()
         except (TypeError, ValueError):
             raise ValueError("Invalid ORBIT authentication configuration.") from None
         origin_setting = allowed_origins if allowed_origins is not None else env.get("ORBIT_ALLOWED_ORIGINS")
+        trust_proxy = env.get("ORBIT_TRUST_PROXY", "").strip() == "1"
         return cls(
             principals=principals,
             usage_log_path=Path(env["ORBIT_USAGE_LOG_PATH"]) if env.get("ORBIT_USAGE_LOG_PATH") else None,
             allowed_origins=_comma_separated(origin_setting) if origin_setting is not None else None,
+            allow_empty_principals=allow_empty_principals,
+            trust_proxy_headers=trust_proxy,
         )
 
     def permits_origin(self, value: str) -> bool:
@@ -247,17 +264,29 @@ class _OrbitHTTPServer(ThreadingHTTPServer):
         config: HttpServerConfig,
         clock: Callable[[], float],
         usage_log_path: Path | None,
+        auth_limiter: FailedAuthLimiter | None = None,
     ) -> None:
         self.telemetry = TelemetryLogger(usage_log_path if usage_log_path is not None else config.usage_log_path)
+        self.store = store
+        self.auth_store = LocalAuthStore(store.root_dir)
         self.config = config
         self.clock = clock
+        self.auth_limiter = auth_limiter or FailedAuthLimiter(
+            clock=clock,
+            trust_proxy_headers=config.trust_proxy_headers,
+        )
         self.credentials = tuple((principal.token.encode("ascii"), principal)
                                  for principal in config.principals)
-        self.scoped_stores = {id(principal): _PrincipalStore(store, principal)
-                              for principal in config.principals}
         self.sessions: OrderedDict[str, _Session] = OrderedDict()
         self.session_lock = Lock()
         super().__init__(address, _OrbitHandler)
+
+    def purge_principal_sessions(self, organization_key: str, principal_id: str) -> None:
+        target = (principal_id, organization_key)
+        with self.session_lock:
+            stale = [sid for sid, sess in self.sessions.items() if sess.principal_identity == target]
+            for sid in stale:
+                del self.sessions[sid]
 
     def _purge_expired_sessions(self, now: float) -> None:
         # Caller holds session_lock. Least recently used sessions are first.
@@ -277,14 +306,130 @@ class _OrbitHTTPServer(ThreadingHTTPServer):
             self.sessions[session_id] = _Session(principal.identity, protocol, now)
             return session_id
 
-    def authenticate(self, authorization: list[str]) -> HttpAuthPrincipal | None:
+    def authenticate(
+        self,
+        authorization: list[str],
+        client_key: str = "unknown",
+    ) -> tuple[HttpAuthPrincipal | None, tuple[HTTPStatus, str, str, dict[str, str]] | None]:
         scheme, _, supplied = (authorization[0] if len(authorization) == 1 else "").partition(" ")
-        candidate = supplied.encode("utf-8") if scheme.lower() == "bearer" else b""
+        candidate = supplied if scheme.lower() == "bearer" else ""
+        if not candidate:
+            wait = self.auth_limiter.retry_after(client_key)
+            if wait is not None:
+                return None, (
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    "RATE_LIMITED",
+                    "Too many failed authentication attempts.",
+                    {"Retry-After": str(wait)},
+                )
+            self.auth_limiter.record_failure(client_key)
+            return None, (
+                HTTPStatus.UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "Authentication required.",
+                {"WWW-Authenticate": "Bearer"},
+            )
+
+        try:
+            parsed = parse_store_token(candidate)
+        except AuthValidationError:
+            wait = self.auth_limiter.retry_after(client_key)
+            if wait is not None:
+                return None, (
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    "RATE_LIMITED",
+                    "Too many failed authentication attempts.",
+                    {"Retry-After": str(wait)},
+                )
+            self.auth_limiter.record_failure(client_key)
+            return None, (
+                HTTPStatus.UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "Authentication required.",
+                {"WWW-Authenticate": "Bearer"},
+            )
+
+        if parsed is not None:
+            org, cred_id, secret = parsed
+            cred_key = f"{org}:{cred_id}"
+            wait = self.auth_limiter.retry_after(client_key, cred_key)
+            if wait is not None:
+                return None, (
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    "RATE_LIMITED",
+                    "Too many failed authentication attempts.",
+                    {"Retry-After": str(wait)},
+                )
+            try:
+                member = self.auth_store.authenticate_store_token(org, cred_id, secret)
+            except AuthIntegrityError:
+                return None, (
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "INTEGRITY_ERROR",
+                    "Authentication store could not be verified.",
+                    {},
+                )
+            if member is None:
+                self.auth_limiter.record_failure(client_key, cred_key)
+                return None, (
+                    HTTPStatus.UNAUTHORIZED,
+                    "UNAUTHORIZED",
+                    "Authentication required.",
+                    {"WWW-Authenticate": "Bearer"},
+                )
+            return (
+                HttpAuthPrincipal(
+                    member.principal_id,
+                    member.organization_key,
+                    candidate,
+                    member.allowed_project_keys,
+                    role=member.role,
+                ),
+                None,
+            )
+
+        wait = self.auth_limiter.retry_after(client_key)
+        if wait is not None:
+            return None, (
+                HTTPStatus.TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "Too many failed authentication attempts.",
+                {"Retry-After": str(wait)},
+            )
+        candidate_bytes = candidate.encode("utf-8")
         authenticated = None
         for token, principal in self.credentials:
-            if hmac.compare_digest(candidate, token):
+            if hmac.compare_digest(candidate_bytes, token):
                 authenticated = principal
-        return authenticated
+        if authenticated is None:
+            self.auth_limiter.record_failure(client_key)
+            return None, (
+                HTTPStatus.UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "Authentication required.",
+                {"WWW-Authenticate": "Bearer"},
+            )
+        try:
+            stored_member = self.auth_store.load_member_for_env_check(
+                authenticated.organization_key,
+                authenticated.principal_id,
+            )
+        except AuthIntegrityError:
+            return None, (
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "INTEGRITY_ERROR",
+                "Authentication store could not be verified.",
+                {},
+            )
+        if stored_member is not None:
+            self.auth_limiter.record_failure(client_key)
+            return None, (
+                HTTPStatus.UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "Authentication required.",
+                {"WWW-Authenticate": "Bearer"},
+            )
+        return authenticated, None
 
     def handle_error(self, request, client_address) -> None:
         # Avoid echoing request details, credentials, and caller-controlled data.
@@ -311,6 +456,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
     def handle_one_request(self) -> None:
         self.started = time.monotonic()
         self.request_id = "req_" + secrets.token_hex(8)
+        self._request_token: str | None = None
         self.usage = {"event_type": "http_request", "request_id": self.request_id}
         super().handle_one_request()
 
@@ -321,7 +467,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             validate_tenant_identifier(project, "project_key")
             known = principal.allowed_project_keys
             if known is None:
-                known = self.server.scoped_stores[id(principal)].list_projects(principal.organization_key)
+                known = _PrincipalStore(self.server.store, principal).list_projects(principal.organization_key)
             if project in known:
                 self.usage["project_key"] = project
         except (ValueError, OSError):
@@ -397,11 +543,25 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         self._send(status, {"error": {"code": code, "message": message}}, headers=headers)
 
     def _principal(self) -> HttpAuthPrincipal | None:
-        principal = self.server.authenticate(self.headers.get_all("Authorization", []))
+        peer_ip = self.client_address[0] if self.client_address else "unknown"
+        client_key = self.server.auth_limiter.client_ip(
+            peer_ip,
+            self.headers.get_all("X-Forwarded-For", []),
+        )
+        principal, err = self.server.authenticate(
+            self.headers.get_all("Authorization", []),
+            client_key=client_key,
+        )
         if principal is None:
-            self._error(HTTPStatus.UNAUTHORIZED, "UNAUTHORIZED", "Authentication required.",
-                        **{"WWW-Authenticate": "Bearer"})
+            status, code, message, headers = err or (
+                HTTPStatus.UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "Authentication required.",
+                {"WWW-Authenticate": "Bearer"},
+            )
+            self._error(status, code, message, **headers)
             return None
+        self._request_token = principal.token
         for key in ("principal_id", "organization_key"):
             value = getattr(principal, key)
             if not self._contains_credential(value):
@@ -547,7 +707,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                         f"Role 'viewer' cannot invoke write tool '{tool_name}'.",
                     )
         toolkit = OrbitV0Toolkit(
-            self.server.scoped_stores[id(principal)],
+            _PrincipalStore(self.server.store, principal),
             default_organization_key=principal.organization_key,
             authenticated_principal=principal.principal_id,
         )
@@ -564,6 +724,8 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         return response
 
     def _contains_credential(self, value: str) -> bool:
+        if self._request_token and self._request_token in value:
+            return True
         return any(principal.token in value for principal in self.server.config.principals)
 
     def do_GET(self) -> None:
@@ -598,7 +760,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Project access denied.")
             return
         self._usage_project(principal, project)
-        store = self.server.scoped_stores[id(principal)]
+        store = _PrincipalStore(self.server.store, principal)
         org = principal.organization_key
         try:
             snapshot = store.load_review_snapshot(org, project, label)
@@ -633,8 +795,9 @@ def create_server(
     port: int = 8080,
     clock: Callable[[], float] = time.monotonic,
     usage_log_path: Path | None = None,
+    auth_limiter: FailedAuthLimiter | None = None,
 ) -> ThreadingHTTPServer:
-    return _OrbitHTTPServer((host, port), store, config, clock, usage_log_path)
+    return _OrbitHTTPServer((host, port), store, config, clock, usage_log_path, auth_limiter=auth_limiter)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -648,9 +811,19 @@ def main(argv: list[str] | None = None) -> int:
     if not args.store_dir:
         parser.error("--store-dir or ORBIT_STORE_DIR is required.")
     try:
-        config = HttpServerConfig.from_env(allowed_origins=args.allowed_origins)
-        server = create_server(LocalOrbitStore(args.store_dir), config, host=args.host, port=args.port,
-                               usage_log_path=args.usage_log_path)
+        store = LocalOrbitStore(args.store_dir)
+        allow_empty = LocalAuthStore(store.root_dir).has_any_durable_auth()
+        config = HttpServerConfig.from_env(
+            allowed_origins=args.allowed_origins,
+            allow_empty_principals=allow_empty,
+        )
+        server = create_server(
+            store,
+            config,
+            host=args.host,
+            port=args.port,
+            usage_log_path=args.usage_log_path,
+        )
     except (OSError, ValueError, OverflowError):
         sys.stderr.write("Could not start ORBIT HTTP server. Check configuration and bind address.\n")
         return 2
