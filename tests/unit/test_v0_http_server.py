@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -1054,6 +1055,15 @@ def test_admin_api_rbac_isolation_session_purge_and_secret_hygiene(store, tmp_pa
             st, _, body = req("POST", "/admin/members", body={"principal_id": "guest-1", "role": "viewer"})
             assert st == 409 and body["error"]["code"] == "CONFLICT"
 
+            # Credential embedded in non-token field (display_name) is rejected and not persisted.
+            st, _, body = req("POST", "/admin/members", body={
+                "principal_id": "leaky-1",
+                "role": "viewer",
+                "display_name": f"note {acme_admin_tok}",
+            })
+            assert st == 400 and body["error"]["code"] == "INVALID_INPUT"
+            assert auth_store.get_member("acme-org", "leaky-1") is None
+
             # Non-admin (viewer) denied on every /admin/* endpoint.
             for m, p in (
                 ("GET", "/admin/members"),
@@ -1068,14 +1078,58 @@ def test_admin_api_rbac_isolation_session_purge_and_secret_hygiene(store, tmp_pa
             # Cross-org isolation: acme-admin cannot access or mutate beta-org members or audit.
             st, _, body = req("GET", "/admin/members?organization_key=beta-org")
             assert st == 400 and body["error"]["code"] == "INVALID_INPUT"
+            st, _, body = req("GET", "/admin/members?organization_key=acme-org&organization_key=beta-org")
+            assert st == 400 and body["error"]["code"] == "INVALID_INPUT"
             st, _, body = req("GET", "/admin/audit?organization_key=beta-org")
+            assert st == 400 and body["error"]["code"] == "INVALID_INPUT"
+            st, _, body = req("GET", "/admin/audit?organization_key=acme-org&organization_key=beta-org")
             assert st == 400 and body["error"]["code"] == "INVALID_INPUT"
             st, _, body = req("PATCH", "/admin/members/beta-user", body={"status": "DISABLED"})
             assert st == 404 and body["error"]["code"] == "NOT_FOUND"
             st, _, body = req("POST", "/admin/members/beta-user/rotate-token")
             assert st == 404 and body["error"]["code"] == "NOT_FOUND"
+
+            # Raw HTTP/1.0 rotate-token with body and missing Content-Length is rejected (400 INVALID_LENGTH).
+            with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as raw_sock:
+                raw_sock.sendall(
+                    (
+                        "POST /admin/members/guest-1/rotate-token HTTP/1.0\r\n"
+                        f"Authorization: Bearer {acme_admin_tok}\r\n"
+                        "Content-Type: application/json\r\n"
+                        "\r\n"
+                        '{"organization_key":"beta-org"}'
+                    ).encode("ascii")
+                )
+                raw_resp = raw_sock.recv(4096).decode("ascii", errors="replace")
+            assert "400" in raw_resp.splitlines()[0] and "INVALID_LENGTH" in raw_resp
+
+            # Non-admin review_manager is also denied 403 on /admin/*.
+            st, _, mgr_created = req("POST", "/admin/members", body={"principal_id": "mgr-1", "role": "review_manager"})
+            assert st == 201
+            mgr_tok = mgr_created["token"]
+            st, _, body = req("GET", "/admin/members", token=mgr_tok)
+            assert st == 403 and body["error"]["code"] == "ACCESS_DENIED"
+            st, mgr_init_hdrs, _ = req(
+                "POST", "/mcp", token=mgr_tok,
+                headers={"Accept": "application/json, text/event-stream"},
+                body={"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": VERSION}},
+            )
+            assert st == 200 and mgr_init_hdrs["mcp-session-id"] and len(server.sessions) == 1
+            # Role demotion purges sessions immediately.
+            st, _, _ = req("PATCH", "/admin/members/mgr-1", body={"role": "viewer"})
+            assert st == 200 and len(server.sessions) == 0
+            st, mgr_init_hdrs2, _ = req(
+                "POST", "/mcp", token=mgr_tok,
+                headers={"Accept": "application/json, text/event-stream"},
+                body={"jsonrpc": "2.0", "id": 11, "method": "initialize", "params": {"protocolVersion": VERSION}},
+            )
+            assert st == 200 and mgr_init_hdrs2["mcp-session-id"] and len(server.sessions) == 1
+            # Scope change purges sessions immediately.
+            st, _, _ = req("PATCH", "/admin/members/mgr-1", body={"allowed_project_keys": ["CORE"]})
+            assert st == 200 and len(server.sessions) == 0
+
             st, _, acme_list = req("GET", "/admin/members")
-            assert st == 200 and [m["principal_id"] for m in acme_list["members"]] == ["acme-admin", "guest-1"]
+            assert st == 200 and [m["principal_id"] for m in acme_list["members"]] == ["acme-admin", "guest-1", "mgr-1"]
             assert guest_tok not in json.dumps(acme_list)
             assert "scrypt_hash_hex" not in json.dumps(acme_list)
             # Confirm beta-user is untouched and still active.
@@ -1138,11 +1192,47 @@ def test_admin_api_rbac_isolation_session_purge_and_secret_hygiene(store, tmp_pa
             assert audit["events"][0]["action"] == "member_disabled"
             raw_usage = usage_log.read_text(encoding="utf-8")
             raw_audit = (store.root_dir / "orgs" / "acme-org" / "auth" / "audit.jsonl").read_text(encoding="utf-8")
-            for secret_val in (acme_admin_tok, beta_admin_tok, guest_tok, rotated_tok, "scrypt_hash_hex"):
+            for secret_val in (acme_admin_tok, beta_admin_tok, guest_tok, rotated_tok, mgr_tok, "scrypt_hash_hex"):
                 assert secret_val not in raw_usage
                 assert secret_val not in raw_audit
                 assert secret_val not in json.dumps(audit)
             assert any(json.loads(line).get("endpoint") == "/admin" for line in raw_usage.splitlines())
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def test_env_org_admin_uninitialized_org_returns_404(store) -> None:
+    from shadow_orbit.v0_http_server import (
+        HttpAuthPrincipal,
+        HttpServerConfig,
+        create_server,
+    )
+
+    admin_tok = "env-admin-token"
+    config = HttpServerConfig(
+        principals=(HttpAuthPrincipal("env-admin", "ghost-org", admin_tok, None, role="org_admin"),),
+        allowed_origins=frozenset({"https://app.example.com"}),
+    )
+    with create_server(store, config, port=0) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        try:
+            for method, path, body in (
+                ("PATCH", "/admin/members/nobody", json.dumps({"status": "DISABLED"})),
+                ("POST", "/admin/members/nobody/rotate-token", None),
+            ):
+                hdrs = {"Authorization": f"Bearer {admin_tok}"}
+                if body is not None:
+                    hdrs["Content-Type"] = "application/json"
+                conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                try:
+                    conn.request(method, path, body=body, headers=hdrs)
+                    res = conn.getresponse()
+                    payload = json.loads(res.read())
+                    assert res.status == 404 and payload["error"]["code"] == "NOT_FOUND"
+                finally:
+                    conn.close()
         finally:
             server.shutdown()
             worker.join(timeout=5)

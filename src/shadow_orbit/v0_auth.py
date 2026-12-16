@@ -326,6 +326,9 @@ class LocalAuthStore:
     @contextmanager
     def _org_lock(self, organization_key: str, *, create_dir: bool = True):
         auth_dir = self._auth_dir(organization_key, create=create_dir)
+        if not create_dir and not auth_dir.exists():
+            yield None
+            return
         key = auth_dir.resolve()
         with _AUTH_LOCKS_GUARD:
             thread_lock = _AUTH_LOCKS.get(key)
@@ -345,7 +348,8 @@ class LocalAuthStore:
     def _validate_members_map(self, organization_key: str, envelope: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(envelope, dict):
             raise AuthIntegrityError("memberships.json must be a JSON object.")
-        if envelope.get("schema_version") != MEMBERSHIP_SCHEMA_VERSION:
+        version = envelope.get("schema_version")
+        if type(version) is not int or version != MEMBERSHIP_SCHEMA_VERSION:
             raise AuthIntegrityError("Unsupported memberships.json schema_version.")
         if envelope.get("organization_key") != organization_key:
             raise AuthIntegrityError("memberships.json organization_key mismatch.")
@@ -354,7 +358,7 @@ class LocalAuthStore:
         if not isinstance(recorded_sha, str) or not isinstance(members, dict):
             raise AuthIntegrityError("memberships.json missing integrity fields.")
         body = {
-            "schema_version": envelope["schema_version"],
+            "schema_version": version,
             "organization_key": envelope["organization_key"],
             "members": members,
         }
@@ -367,13 +371,25 @@ class LocalAuthStore:
                 raise AuthIntegrityError("Cross-tenant member entry in memberships.json.")
             if row.get("role") not in VALID_ROLES or row.get("status") not in VALID_MEMBER_STATUSES:
                 raise AuthIntegrityError("Invalid role or status in memberships.json.")
+            for field in ("created_at", "updated_at", "updated_by"):
+                value = row.get(field)
+                if not isinstance(value, str) or not value:
+                    raise AuthIntegrityError(f"Invalid {field} in memberships.json.")
+            for opt_field in ("display_name", "disabled_at", "disabled_by"):
+                opt_val = row.get(opt_field)
+                if opt_val is not None and not isinstance(opt_val, str):
+                    raise AuthIntegrityError(f"Invalid {opt_field} in memberships.json.")
             raw_keys = row.get("allowed_project_keys")
             if raw_keys is not None:
                 try:
                     validate_allowed_project_keys(raw_keys)
                 except AuthValidationError as exc:
                     raise AuthIntegrityError("Invalid allowed_project_keys in memberships.json.") from exc
-            if not isinstance(row.get("credentials"), list):
+            creds = row.get("credentials")
+            if not isinstance(creds, list) or not all(
+                isinstance(cred, dict) and (cred.get("revoked_at") is None or isinstance(cred.get("revoked_at"), str))
+                for cred in creds
+            ):
                 raise AuthIntegrityError("Invalid credentials list in memberships.json.")
         return members
 
@@ -423,7 +439,8 @@ class LocalAuthStore:
             raise
         os.close(fd)
         os.replace(tmp_path, target_path)
-        dir_fd = os.open(auth_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | os.O_NONBLOCK
+        dir_fd = os.open(auth_dir, dir_flags)
         try:
             os.fsync(dir_fd)
         finally:
@@ -472,8 +489,17 @@ class LocalAuthStore:
         for org_entry in sorted(orgs_dir.iterdir()):
             if org_entry.is_symlink() or not org_entry.is_dir():
                 continue
-            auth_file = org_entry / "auth" / "memberships.json"
-            if not auth_file.is_symlink() and auth_file.exists():
+            try:
+                validate_tenant_identifier(org_entry.name, "organization_key")
+            except TenantIsolationError:
+                continue
+            auth_dir = org_entry / "auth"
+            if auth_dir.is_symlink() or not auth_dir.is_dir():
+                continue
+            auth_file = auth_dir / "memberships.json"
+            if auth_file.is_symlink() or not auth_file.is_file():
+                continue
+            if auth_file.resolve().is_relative_to(self._root):
                 return True
         return False
 
@@ -645,6 +671,8 @@ class LocalAuthStore:
 
         now = _utc_now_iso()
         with self._org_lock(org, create_dir=False) as auth_dir:
+            if auth_dir is None:
+                raise AuthNotFoundError(f"Member '{pid}' not found.")
             members = self._read_members_unlocked(org)
             if members is None or pid not in members:
                 raise AuthNotFoundError(f"Member '{pid}' not found.")
@@ -716,6 +744,8 @@ class LocalAuthStore:
         pid = validate_principal_id(principal_id)
         now = _utc_now_iso()
         with self._org_lock(org, create_dir=False) as auth_dir:
+            if auth_dir is None:
+                raise AuthNotFoundError(f"Member '{pid}' not found.")
             members = self._read_members_unlocked(org)
             if members is None or pid not in members:
                 raise AuthNotFoundError(f"Member '{pid}' not found.")
@@ -759,21 +789,28 @@ class LocalAuthStore:
             raise AuthValidationError(f"limit must be an integer between 1 and {MAX_AUDIT_LIMIT}.")
         if type(offset) is not int or offset < 0:
             raise AuthValidationError("offset must be a non-negative integer.")
-        audit_path = self._auth_file(org, "audit.jsonl", create_dir=False)
-        if not audit_path.exists():
-            return {
-                "organization_key": org,
-                "events": [],
-                "total_count": 0,
-                "truncated": False,
-            }
-        fd = _open_regular_nofollow(audit_path, os.O_RDONLY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH)
-            with os.fdopen(fd, "rb", closefd=False) as handle:
-                lines = handle.readlines()
-        finally:
-            os.close(fd)
+        with self._org_lock(org, create_dir=False) as auth_dir:
+            if auth_dir is None:
+                return {
+                    "organization_key": org,
+                    "events": [],
+                    "total_count": 0,
+                    "truncated": False,
+                }
+            audit_path = self._auth_file(org, "audit.jsonl", create_dir=False)
+            if not audit_path.exists():
+                return {
+                    "organization_key": org,
+                    "events": [],
+                    "total_count": 0,
+                    "truncated": False,
+                }
+            fd = _open_regular_nofollow(audit_path, os.O_RDONLY)
+            try:
+                with os.fdopen(fd, "rb", closefd=False) as handle:
+                    lines = handle.readlines()
+            finally:
+                os.close(fd)
         events: list[dict[str, Any]] = []
         for idx, raw_line in enumerate(lines, start=1):
             try:

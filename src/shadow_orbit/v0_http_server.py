@@ -642,22 +642,46 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             return None
         return principal
 
+    def _payload_contains_credential(self, value: Any, *, skip_keys: frozenset[str] = frozenset()) -> bool:
+        if isinstance(value, str):
+            return self._contains_credential(value)
+        if isinstance(value, dict):
+            return any(
+                key not in skip_keys and self._payload_contains_credential(item, skip_keys=skip_keys)
+                for key, item in value.items()
+            )
+        if isinstance(value, (list, tuple)):
+            return any(self._payload_contains_credential(item, skip_keys=skip_keys) for item in value)
+        return False
+
+    def _send_admin_json(
+        self,
+        status: HTTPStatus,
+        payload: dict[str, Any],
+        *,
+        skip_keys: frozenset[str] = frozenset(),
+    ) -> None:
+        if self._payload_contains_credential(payload, skip_keys=skip_keys):
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Response rejected.")
+            return
+        self._send(status, payload)
+
     def _read_admin_json(self, *, allow_empty: bool = False) -> tuple[bool, dict[str, Any]]:
-        if self.headers.get_all("Transfer-Encoding"):
-            self._error(HTTPStatus.BAD_REQUEST, "INVALID_LENGTH", "A single Content-Length is required.")
-            return False, {}
         lengths = self.headers.get_all("Content-Length", [])
-        if allow_empty and (not lengths or (len(lengths) == 1 and lengths[0].strip() in {"", "0"})):
-            return True, {}
-        types = self.headers.get_all("Content-Type", [])
-        if len(types) != 1 or self.headers.get_content_type() != "application/json":
-            self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json.")
-            return False, {}
         length_text = lengths[0] if len(lengths) == 1 else ""
-        if not (length_text.isascii() and length_text.isdecimal()):
+        if self.headers.get_all("Transfer-Encoding") or not (length_text.isascii() and length_text.isdecimal()):
             self._error(HTTPStatus.BAD_REQUEST, "INVALID_LENGTH", "A single Content-Length is required.")
             return False, {}
         digits = length_text.lstrip("0") or "0"
+        types = self.headers.get_all("Content-Type", [])
+        if allow_empty and digits == "0":
+            if types and (len(types) != 1 or self.headers.get_content_type() != "application/json"):
+                self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json.")
+                return False, {}
+            return True, {}
+        if len(types) != 1 or self.headers.get_content_type() != "application/json":
+            self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json.")
+            return False, {}
         maximum = self.server.config.max_body_bytes
         if len(digits) > len(str(maximum)) or int(digits) > maximum:
             self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "BODY_TOO_LARGE", "Request body exceeds the limit.")
@@ -694,6 +718,15 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _check_admin_query_org(self, principal: HttpAuthPrincipal, params: dict[str, list[str]]) -> bool:
+        if "organization_key" not in params:
+            return True
+        vals = params["organization_key"]
+        if len(vals) != 1:
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Duplicate organization_key query parameter.")
+            return False
+        return self._check_admin_org(principal, vals[0])
+
     def _admin_get(self, path: str, query: str) -> None:
         principal = self._admin_principal()
         if principal is None:
@@ -704,16 +737,14 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             if any(k != "organization_key" for k in params):
                 self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unsupported query parameter.")
                 return
-            if "organization_key" in params:
-                vals = params["organization_key"]
-                if len(vals) != 1 or not self._check_admin_org(principal, vals[0]):
-                    return
+            if not self._check_admin_query_org(principal, params):
+                return
             try:
                 members = self.server.auth_store.list_members(org)
             except AuthStoreError as exc:
                 self._admin_error(exc)
                 return
-            self._send(HTTPStatus.OK, {
+            self._send_admin_json(HTTPStatus.OK, {
                 "organization_key": org,
                 "members": [member.to_public_dict() for member in members],
             })
@@ -722,10 +753,8 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             if any(k not in {"limit", "offset", "organization_key"} for k in params):
                 self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unsupported query parameter.")
                 return
-            if "organization_key" in params:
-                vals = params["organization_key"]
-                if len(vals) != 1 or not self._check_admin_org(principal, vals[0]):
-                    return
+            if not self._check_admin_query_org(principal, params):
+                return
             try:
                 limit_vals = params.get("limit")
                 offset_vals = params.get("offset")
@@ -742,7 +771,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                 else:
                     self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "limit and offset must be integers.")
                 return
-            self._send(HTTPStatus.OK, page)
+            self._send_admin_json(HTTPStatus.OK, page)
             return
         self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
 
@@ -764,6 +793,9 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             if "principal_id" not in data or "role" not in data:
                 self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "principal_id and role are required.")
                 return
+            if self._payload_contains_credential(data):
+                self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Request rejected.")
+                return
             try:
                 member, raw_token = self.server.auth_store.create_member(
                     org,
@@ -777,7 +809,11 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                 self._admin_error(exc)
                 return
             # Intentional one-time raw token response; never logged to usage.jsonl or audit.jsonl.
-            self._send(HTTPStatus.CREATED, {"member": member.to_public_dict(), "token": raw_token})
+            self._send_admin_json(
+                HTTPStatus.CREATED,
+                {"member": member.to_public_dict(), "token": raw_token},
+                skip_keys=frozenset({"token"}),
+            )
             return
 
         parts = path.split("/")
@@ -805,7 +841,11 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                 self._admin_error(exc)
                 return
             self.server.purge_principal_sessions(org, target_pid)
-            self._send(HTTPStatus.OK, {"member": member.to_public_dict(), "token": raw_token})
+            self._send_admin_json(
+                HTTPStatus.OK,
+                {"member": member.to_public_dict(), "token": raw_token},
+                skip_keys=frozenset({"token"}),
+            )
             return
         self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
 
@@ -831,6 +871,9 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             return
         if "organization_key" in data and not self._check_admin_org(principal, data["organization_key"]):
             return
+        if self._payload_contains_credential(data):
+            self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Request rejected.")
+            return
         try:
             member, changes = self.server.auth_store.update_member(
                 principal.organization_key,
@@ -846,7 +889,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             return
         if {"status", "role", "allowed_project_keys"} & set(changes):
             self.server.purge_principal_sessions(principal.organization_key, target_pid)
-        self._send(HTTPStatus.OK, {"member": member.to_public_dict(), "changes": changes})
+        self._send_admin_json(HTTPStatus.OK, {"member": member.to_public_dict(), "changes": changes})
 
     def do_PATCH(self) -> None:
         path = self.path.split("?", 1)[0]

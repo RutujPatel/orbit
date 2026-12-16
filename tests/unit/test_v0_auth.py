@@ -15,9 +15,11 @@ import pytest
 from shadow_orbit.v0_auth import (
     AuthConflictError,
     AuthIntegrityError,
+    AuthNotFoundError,
     AuthValidationError,
     FailedAuthLimiter,
     LocalAuthStore,
+    _sha256_canonical,
     parse_store_token,
 )
 
@@ -161,6 +163,49 @@ def test_symlink_rejection_and_tamper_detection(tmp_path: Path) -> None:
     sym_store = LocalAuthStore(sym_root)
     with pytest.raises(AuthIntegrityError, match="Symlink"):
         sym_store.has_memberships_file("acme-org")
+
+    # has_any_durable_auth ignores symlinked orgs/<org>/auth directories.
+    auth_sym_root = tmp_path / "auth-sym-store"
+    (auth_sym_root / "orgs" / "sym-org").mkdir(parents=True)
+    outside_auth = tmp_path / "outside-auth"
+    outside_auth.mkdir()
+    (outside_auth / "memberships.json").write_text("{}", encoding="utf-8")
+    os.symlink(outside_auth, auth_sym_root / "orgs" / "sym-org" / "auth")
+    assert LocalAuthStore(auth_sym_root).has_any_durable_auth() is False
+
+    # Schema validation rejects bool schema_version, missing required fields, and non-dict credentials.
+    schema_store = LocalAuthStore(tmp_path / "schema-store")
+    schema_store.bootstrap_admin("acme-org", "alice")
+    schema_path = tmp_path / "schema-store" / "orgs" / "acme-org" / "auth" / "memberships.json"
+    base = json.loads(schema_path.read_text(encoding="utf-8"))
+    for mutate in (
+        lambda env: env.update({"schema_version": True}),
+        lambda env: env["members"]["alice"].pop("created_at"),
+        lambda env: env["members"]["alice"].update({"credentials": ["not-a-dict"]}),
+    ):
+        cand = json.loads(json.dumps(base))
+        mutate(cand)
+        body = {k: cand[k] for k in ("schema_version", "organization_key", "members")}
+        cand["content_sha256"] = _sha256_canonical(body)
+        schema_path.write_text(json.dumps(cand), encoding="utf-8")
+        with pytest.raises(AuthIntegrityError):
+            schema_store.list_members("acme-org")
+
+    # Uninitialized org returns AuthNotFoundError / empty audit rather than AuthIntegrityError.
+    empty_store = LocalAuthStore(tmp_path / "empty-store")
+    with pytest.raises(AuthNotFoundError):
+        empty_store.update_member("ghost-org", "alice", status="DISABLED", actor="admin")
+    with pytest.raises(AuthNotFoundError):
+        empty_store.rotate_token("ghost-org", "alice", actor="admin")
+    assert empty_store.list_audit("ghost-org")["total_count"] == 0
+
+    # Duplicate create fails with AuthConflictError even when existing member is DISABLED.
+    dup_store = LocalAuthStore(tmp_path / "dup-store")
+    dup_store.bootstrap_admin("acme-org", "alice")
+    dup_store.create_member("acme-org", "bob", "viewer", actor="alice")
+    dup_store.update_member("acme-org", "bob", status="DISABLED", actor="alice")
+    with pytest.raises(AuthConflictError, match="already exists"):
+        dup_store.create_member("acme-org", "bob", "viewer", actor="alice")
 
 
 def test_parallel_membership_writes_under_flock_preserve_all_updates(tmp_path: Path) -> None:
