@@ -51,7 +51,7 @@ def _send_security_headers(
     handler.send_header("Pragma", "no-cache")
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("X-Frame-Options", "DENY")
-    handler.send_header("Referrer-Policy", "no-referrer")
+    handler.send_header("Referrer-Policy", "same-origin")
     handler.send_header("Content-Security-Policy", csp)
     for key, value in (headers or {}).items():
         handler.send_header(key, value)

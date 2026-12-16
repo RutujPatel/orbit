@@ -512,3 +512,84 @@ def test_app_full_workspace_security_admin_revocation_and_mcp_resources(
         finally:
             server.shutdown()
             worker.join(timeout=5)
+
+
+def test_app_same_origin_null_origin_and_referrer_policy(store: LocalOrbitStore) -> None:
+    auth_store = LocalAuthStore(store.root_dir)
+    auth_store.bootstrap_admin("acme-org", "alice")
+    alice_pw = "alice-same-origin-pass-123"
+    auth_store.set_member_password("acme-org", "alice", alice_pw, actor="alice")
+
+    # HttpServerConfig.permits_origin() automatically permits oauth_issuer's origin when allowed_origins is None.
+    hosted_cfg = HttpServerConfig(
+        principals=(),
+        allow_empty_principals=True,
+        oauth_issuer="https://orbit.example.com",
+    )
+    assert hosted_cfg.permits_origin("https://orbit.example.com") is True
+    assert hosted_cfg.permits_origin("https://evil.example.com") is False
+
+    cfg = HttpServerConfig(principals=(), allow_empty_principals=True, oauth_issuer="http://127.0.0.1:8080")
+    with create_server(store, cfg, port=0) as server:
+        issuer = f"http://127.0.0.1:{server.server_port}"
+        server.config = HttpServerConfig(principals=(), allow_empty_principals=True, oauth_issuer=issuer)
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        try:
+            st, lhdrs, lpage = _req(server.server_port, "GET", "/app/login")
+            assert st == 200 and lhdrs["referrer-policy"] == "same-origin"
+            pre_sid = _extract_cookie(lhdrs)
+            pre_csrf = _extract_hidden_csrf(lpage)
+            login_body = urlencode({
+                "csrf_token": pre_csrf,
+                "organization_key": "acme-org",
+                "principal_id": "alice",
+                "password": alice_pw,
+            })
+
+            # Origin: null without Sec-Fetch-Site or with non-same-origin Sec-Fetch-Site must fail 403.
+            for bad_sfs in (None, "cross-site", "same-site", "none"):
+                hdrs = {"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Cookie": f"orbit_session={pre_sid}"}
+                if bad_sfs is not None:
+                    hdrs["Sec-Fetch-Site"] = bad_sfs
+                st, _, _ = _req(server.server_port, "POST", "/app/login", body=login_body, headers=hdrs)
+                assert st == 403, bad_sfs
+
+            # Omitted Origin without Referer or Sec-Fetch-Site fails 403; Origin: null + Sec-Fetch-Site: same-origin succeeds.
+            st, _, _ = _req(
+                server.server_port, "POST", "/app/login", body=login_body,
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": f"orbit_session={pre_sid}"},
+            )
+            assert st == 403
+            st, ok_hdrs, _ = _req(
+                server.server_port, "POST", "/app/login", body=login_body,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": "null",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Cookie": f"orbit_session={pre_sid}",
+                },
+            )
+            assert st == 303 and ok_hdrs["location"] == "/app" and ok_hdrs["referrer-policy"] == "same-origin"
+            sid = _extract_cookie(ok_hdrs)
+            st, shdrs, spage = _req(server.server_port, "GET", "/app", headers={"Cookie": f"orbit_session={sid}"})
+            assert st == 200 and shdrs["referrer-policy"] == "same-origin"
+            csrf = _extract_meta_csrf(spage)
+
+            # /app/api/* mutations also accept Origin: null + Sec-Fetch-Site: same-origin + CSRF, and reject cross-site.
+            dec = {"project_key": "CORE", "review_label": LABEL_CURR, "decision_statement": "Null-origin test", "recorded_by": "alice", "confirmed_by_human": True, "idempotency_key": "null-sfs-1"}
+            st, _, _ = _req(
+                server.server_port, "POST", "/app/api/decisions",
+                headers={"Cookie": f"orbit_session={sid}", "Origin": "null", "Sec-Fetch-Site": "cross-site", "X-Orbit-CSRF": csrf},
+                body=dec,
+            )
+            assert st == 403
+            st, _, _ = _req(
+                server.server_port, "POST", "/app/api/decisions",
+                headers={"Cookie": f"orbit_session={sid}", "Origin": "null", "Sec-Fetch-Site": "same-origin", "X-Orbit-CSRF": csrf},
+                body=dec,
+            )
+            assert st == 201
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
