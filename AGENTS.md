@@ -8,7 +8,7 @@ Issues and specs live as local markdown files under `.scratch/`. See `docs/agent
 
 Single-context layout using `docs/GLOSSARY.md` and `docs/adr/`. See `docs/agents/domain.md`.
 - Provenance dereference statuses: treat `docs/adr/ADR-004_PROVENANCE_DEREFERENCING.md` (mirrored by `ProvenanceResolutionStatus` in `src/shadow_orbit/provenance_dereference.py`) as authoritative over older `README.md`/`docs/README.md` summaries.
-- V0 MCP surface & demo facts: treat `TOOL_SCHEMAS` and per-tool response payloads in `src/shadow_orbit/v0_tools.py` and `scripts/seed_demo_store.py` as authoritative (verify exact input names—`additionalProperties: False`—and returned keys across both single-project and `"ALL"` portfolio payloads before referencing them in specs or skills).
+- V0 MCP surface & demo facts: treat `TOOL_SCHEMAS` and per-tool response payloads in `src/shadow_orbit/v0_tools.py` and `scripts/seed_demo_store.py` as authoritative (verify exact input names—`additionalProperties: False`—and returned keys across both single-project and `"ALL"` portfolio payloads before referencing them in specs, skills, or UI renderers).
 - Hosted HTTP telemetry: `src/shadow_orbit/v0_telemetry.py` silently clamps unknown `endpoint` and `error_code` values outside `_ENUMS`; update `_ENUMS` whenever adding routes or HTTP error codes.
 
 ### Feature workflow
@@ -18,6 +18,7 @@ Every new feature in this repo follows the Matt Pocock skills pipeline: `/grill-
 ### Local checks & CLI
 
 - Run `ruff check <changed-py-files>` and `pytest` before merging (full-repo `ruff check` carries a pre-existing legacy backlog; `pytest` adds `src/` via `pyproject.toml`; prefix standalone `python3` commands with `PYTHONPATH=src`).
+- Test UI/frontend renderers against live `OrbitV0Toolkit` JSON and authoritative enums from the start (e.g., via `node` when available); split `src/shadow_orbit/v0_ui.py` (~1,987 lines) before adding further UI surfaces.
 - Check local CLI `--help` (e.g., `codex plugin --help`) and `~/.codex/plugins/cache/` before searching externally (`codex plugin list` fetches remote marketplaces and can stall).
 
 ## Guardrails
