@@ -239,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
             _emit({
                 "organization_key": args.org,
                 "principal_id": args.principal_id,
+                "actor": args.actor,
                 "revoked_grant_families": revoked,
             })
         else:

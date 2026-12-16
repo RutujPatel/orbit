@@ -59,6 +59,7 @@ _ENUMS = {
             "INTEGRITY_ERROR",
             "INTERNAL_ERROR",
             "INVALID_CLIENT",
+            "INVALID_CLIENT_METADATA",
             "INVALID_GRANT",
             "INVALID_INPUT",
             "INVALID_LENGTH",

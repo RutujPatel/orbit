@@ -434,6 +434,8 @@ class _OrbitHTTPServer(ThreadingHTTPServer):
             return (None, limited) if limited is not None else self._fail_unauthorized(client_key)
 
         if parsed_oauth is not None:
+            if self.config.oauth_issuer is None:
+                return self._fail_unauthorized(client_key)
             org, token_id, _secret = parsed_oauth
             cred_key = f"{org}:{token_id}"
             limited = self._check_rate_limit(client_key, cred_key)
@@ -441,7 +443,7 @@ class _OrbitHTTPServer(ThreadingHTTPServer):
                 return None, limited
             try:
                 verified = self.oauth_store.verify_access_token(candidate, org, token_id)
-                if verified is None:
+                if verified is None or verified.resource != self.config.oauth_issuer.resource:
                     return self._fail_unauthorized(client_key, cred_key)
                 member = self.auth_store.load_member_for_env_check(org, verified.principal_id)
             except AuthIntegrityError:
@@ -541,6 +543,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         self.started = time.monotonic()
         self.request_id = "req_" + secrets.token_hex(8)
         self._request_token: str | None = None
+        self._sensitive_values: list[str] = []
         self.usage = {"event_type": "http_request", "request_id": self.request_id}
         super().handle_one_request()
 
@@ -754,15 +757,43 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         *,
         max_bytes: int | None = None,
         allow_multi: frozenset[str] = frozenset(),
+        oauth_error_format: bool = False,
     ) -> tuple[bool, dict[str, str], dict[str, list[str]]]:
-        ok, raw = self._read_raw_body(expected_type="application/x-www-form-urlencoded", max_bytes=max_bytes)
-        if not ok:
+        lengths = self.headers.get_all("Content-Length", [])
+        length_text = lengths[0] if len(lengths) == 1 else ""
+        if self.headers.get_all("Transfer-Encoding") or not (length_text.isascii() and length_text.isdecimal()):
+            if oauth_error_format:
+                self._oauth_json_error(HTTPStatus.BAD_REQUEST, "invalid_request", "A single Content-Length is required.")
+            else:
+                self._error(HTTPStatus.BAD_REQUEST, "INVALID_LENGTH", "A single Content-Length is required.")
             return False, {}, {}
+        types = self.headers.get_all("Content-Type", [])
+        if len(types) != 1 or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            if oauth_error_format:
+                self._oauth_json_error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "invalid_request", "Expected application/x-www-form-urlencoded.")
+            else:
+                self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE", "Expected application/x-www-form-urlencoded.")
+            return False, {}, {}
+        digits = length_text.lstrip("0") or "0"
+        maximum = self.server.config.max_body_bytes if max_bytes is None else min(self.server.config.max_body_bytes, max_bytes)
+        if len(digits) > len(str(maximum)) or int(digits) > maximum:
+            if oauth_error_format:
+                self._oauth_json_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "invalid_request", "Request body exceeds the limit.")
+            else:
+                self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "BODY_TOO_LARGE", "Request body exceeds the limit.")
+            return False, {}, {}
+        length = int(digits)
         try:
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("Incomplete request body.")
             decoded = raw.decode("utf-8")
-            pairs = parse_qsl(decoded, keep_blank_values=True, strict_parsing=False)
-        except (UnicodeDecodeError, ValueError):
-            self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Invalid form request body.")
+            pairs = parse_qsl(decoded, keep_blank_values=True, strict_parsing=True) if decoded else []
+        except (OSError, UnicodeDecodeError, ValueError):
+            if oauth_error_format:
+                self._oauth_json_error(HTTPStatus.BAD_REQUEST, "invalid_request", "Invalid form request body.")
+            else:
+                self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Invalid form request body.")
             return False, {}, {}
         form: dict[str, str] = {}
         multi: dict[str, list[str]] = {}
@@ -771,7 +802,10 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                 multi.setdefault(key, []).append(value)
                 continue
             if key in form:
-                self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Duplicate form parameter.")
+                if oauth_error_format:
+                    self._oauth_json_error(HTTPStatus.BAD_REQUEST, "invalid_request", "Duplicate form parameter.")
+                else:
+                    self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Duplicate form parameter.")
                 return False, {}, {}
             form[key] = value
         return True, form, multi
@@ -965,6 +999,23 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         hdrs = {"Set-Cookie": set_cookie} if set_cookie else None
         self._send_html(HTTPStatus.OK, page, headers=hdrs, form_action_extra=redir_origin)
 
+    def _verify_csrf_and_origin(self, issuer: OAuthIssuer, form: dict[str, str]) -> tuple[str | None, BrowserSession | None]:
+        if not self._check_browser_same_origin(issuer):
+            self._render_oauth_error_html(HTTPStatus.FORBIDDEN, "Origin verification failed.", error_code="ORIGIN_DENIED")
+            return None, None
+        raw_sid = self._read_session_cookie(issuer)
+        sess = self.server.browser_sessions.get(raw_sid)
+        supplied_csrf = form.get("csrf_token", "")
+        if (
+            sess is None
+            or not supplied_csrf
+            or not hmac.compare_digest(supplied_csrf.encode("utf-8"), sess.csrf_token.encode("utf-8"))
+        ):
+            self._render_oauth_error_html(HTTPStatus.FORBIDDEN, "Invalid or missing CSRF token.", error_code="CSRF_FAILED")
+            return None, None
+        self._sensitive_values.append(sess.csrf_token)
+        return raw_sid, sess
+
     def _validate_authorize_params(
         self,
         issuer: OAuthIssuer,
@@ -992,8 +1043,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         except OAuthProtocolError as exc:
             self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, exc.description, error_code="INVALID_REQUEST")
             return None
-        resource = params.get("resource")
-        if resource and resource != issuer.resource:
+        if "resource" in params and params["resource"] != issuer.resource:
             self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, "Resource indicator does not match this server.", error_code="INVALID_TARGET")
             return None
         try:
@@ -1108,14 +1158,8 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         )
         if not ok:
             return
-        if not self._check_browser_same_origin(issuer):
-            self._render_oauth_error_html(HTTPStatus.FORBIDDEN, "Origin verification failed.", error_code="ORIGIN_DENIED")
-            return
-        raw_sid = self._read_session_cookie(issuer)
-        sess: BrowserSession | None = self.server.browser_sessions.get(raw_sid)
-        supplied_csrf = form.get("csrf_token", "")
-        if sess is None or not supplied_csrf or not hmac.compare_digest(supplied_csrf, sess.csrf_token):
-            self._render_oauth_error_html(HTTPStatus.FORBIDDEN, "Invalid or missing CSRF token.", error_code="CSRF_FAILED")
+        raw_sid, sess = self._verify_csrf_and_origin(issuer, form)
+        if sess is None:
             return
         try:
             validated = self._validate_authorize_params(issuer, form)
@@ -1130,6 +1174,8 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             org = form.get("organization_key", "")
             pid = form.get("principal_id", "")
             password = form.get("password", "")
+            if password:
+                self._sensitive_values.append(password)
             client_key = self._client_key()
             cred_key = f"{org}:{pid}" if org and pid else None
             wait = self.server.auth_limiter.retry_after(client_key, cred_key)
@@ -1208,7 +1254,10 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         if not chosen_scopes:
             self._render_oauth_error_html(HTTPStatus.BAD_REQUEST, "Select at least one permission.", error_code="INVALID_SCOPE")
             return
-        issue_refresh = (requested_scopes is None) or ("offline_access" in requested_scopes)
+        issue_refresh = (
+            "refresh_token" in client.grant_types
+            and ((requested_scopes is None) or ("offline_access" in requested_scopes))
+        )
         granted = set(chosen_scopes)
         if issue_refresh:
             granted.add("offline_access")
@@ -1247,14 +1296,8 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         ok, form, _ = self._read_form_body(max_bytes=MAX_DCR_BODY_BYTES)
         if not ok:
             return
-        if not self._check_browser_same_origin(issuer):
-            self._render_oauth_error_html(HTTPStatus.FORBIDDEN, "Origin verification failed.", error_code="ORIGIN_DENIED")
-            return
-        raw_sid = self._read_session_cookie(issuer)
-        sess = self.server.browser_sessions.get(raw_sid)
-        supplied_csrf = form.get("csrf_token", "")
-        if sess is None or not supplied_csrf or not hmac.compare_digest(supplied_csrf, sess.csrf_token):
-            self._render_oauth_error_html(HTTPStatus.FORBIDDEN, "Invalid or missing CSRF token.", error_code="CSRF_FAILED")
+        raw_sid, sess = self._verify_csrf_and_origin(issuer, form)
+        if sess is None:
             return
         self.server.browser_sessions.delete(raw_sid)
         self._send_html(
@@ -1269,7 +1312,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         if issuer is None:
             self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
             return
-        ok, form, _ = self._read_form_body(max_bytes=MAX_DCR_BODY_BYTES)
+        ok, form, _ = self._read_form_body(max_bytes=MAX_DCR_BODY_BYTES, oauth_error_format=True)
         if not ok:
             return
         client_key = self._client_key()
@@ -1277,43 +1320,45 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         try:
             client = self.server.oauth_store.get_client(client_id)
         except AuthIntegrityError:
-            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.")
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.", Pragma="no-cache")
             return
         if client is None:
             limited = self.server._check_rate_limit(client_key)
             if limited is not None:
-                self._error(*limited[:3], **limited[3])
+                self._oauth_json_error(limited[0], "invalid_request", limited[2], **limited[3])
                 return
             self.server.auth_limiter.record_failure(client_key)
             self._oauth_json_error(HTTPStatus.UNAUTHORIZED, "invalid_client", "Unknown client_id.")
             return
         grant_type = form.get("grant_type", "")
-        resource = form.get("resource")
-        if resource and resource != issuer.resource:
+        if "resource" in form and form["resource"] != issuer.resource:
             self._oauth_json_error(HTTPStatus.BAD_REQUEST, "invalid_target", "Resource indicator mismatch.")
             return
+        resource = form.get("resource")
         if grant_type == "authorization_code":
             limited = self.server._check_rate_limit(client_key)
             if limited is not None:
-                self._error(*limited[:3], **limited[3])
+                self._oauth_json_error(limited[0], "invalid_request", limited[2], **limited[3])
                 return
             code = form.get("code", "")
             redirect_uri = form.get("redirect_uri", "")
             verifier = form.get("code_verifier", "")
+            if code:
+                self._sensitive_values.append(code)
             try:
                 rec = self.server.auth_codes.redeem(
                     code,
                     client_id=client.client_id,
                     redirect_uri=redirect_uri,
                     code_verifier=verifier,
-                    resource=resource or None,
+                    resource=resource,
                 )
             except OAuthCodeReplayError as replay:
                 if replay.family_id:
                     try:
                         self.server.oauth_store.revoke_family(replay.organization_key, replay.family_id)
                     except AuthIntegrityError:
-                        self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.")
+                        self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.", Pragma="no-cache")
                         return
                 self.server.auth_limiter.record_failure(client_key)
                 self._oauth_json_error(HTTPStatus.BAD_REQUEST, replay.error, replay.description)
@@ -1335,12 +1380,17 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                     scopes=effective_scopes,
                     consented_project_keys=rec.consented_project_keys,
                     resource=rec.resource,
-                    issue_refresh=rec.issue_refresh,
+                    issue_refresh=rec.issue_refresh and ("refresh_token" in client.grant_types),
+                    family_id=rec.family_id,
                 )
+                raced_replay = self.server.auth_codes.attach_family(rec.code_hash, pair.family_id)
+                if raced_replay:
+                    self.server.oauth_store.revoke_family(rec.organization_key, pair.family_id)
+                    self._oauth_json_error(HTTPStatus.BAD_REQUEST, "invalid_grant", "Authorization code has already been used.")
+                    return
             except AuthIntegrityError:
-                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.")
+                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.", Pragma="no-cache")
                 return
-            self.server.auth_codes.attach_family(rec.code_hash, pair.family_id)
             self.usage["principal_id"] = rec.principal_id
             self.usage["organization_key"] = rec.organization_key
             payload: dict[str, Any] = {
@@ -1355,6 +1405,9 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             return
 
         if grant_type == "refresh_token":
+            if "refresh_token" not in client.grant_types:
+                self._oauth_json_error(HTTPStatus.BAD_REQUEST, "unsupported_grant_type", "Client is not authorized for refresh_token.")
+                return
             raw_rt = form.get("refresh_token", "")
             try:
                 parsed_rt = parse_oauth_token(raw_rt, expected_prefix=REFRESH_TOKEN_PREFIX)
@@ -1363,7 +1416,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             if parsed_rt is None:
                 limited = self.server._check_rate_limit(client_key)
                 if limited is not None:
-                    self._error(*limited[:3], **limited[3])
+                    self._oauth_json_error(limited[0], "invalid_request", limited[2], **limited[3])
                     return
                 self.server.auth_limiter.record_failure(client_key)
                 self._oauth_json_error(HTTPStatus.BAD_REQUEST, "invalid_grant", "Invalid refresh token.")
@@ -1372,7 +1425,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             cred_key = f"{org}:{token_id}"
             limited = self.server._check_rate_limit(client_key, cred_key)
             if limited is not None:
-                self._error(*limited[:3], **limited[3])
+                self._oauth_json_error(limited[0], "invalid_request", limited[2], **limited[3])
                 return
 
             def _live_scopes(o: str, p: str, granted: frozenset[str]) -> frozenset[str] | None:
@@ -1387,16 +1440,17 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                     org,
                     token_id,
                     client_id=client.client_id,
-                    resource=resource or None,
+                    resource=resource,
                     live_scopes_fn=_live_scopes,
                 )
             except AuthIntegrityError:
-                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.")
+                self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTEGRITY_ERROR", "OAuth store could not be verified.", Pragma="no-cache")
                 return
             except OAuthProtocolError as exc:
                 self.server.auth_limiter.record_failure(client_key, cred_key)
                 self._oauth_json_error(HTTPStatus(exc.status), exc.error, exc.description)
                 return
+            self.usage["organization_key"] = org
             payload = {
                 "access_token": pair.access_token,
                 "refresh_token": pair.refresh_token,
@@ -1413,7 +1467,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         if self.server.config.oauth_issuer is None:
             self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
             return
-        ok, form, _ = self._read_form_body(max_bytes=MAX_DCR_BODY_BYTES)
+        ok, form, _ = self._read_form_body(max_bytes=MAX_DCR_BODY_BYTES, oauth_error_format=True)
         if not ok:
             return
         raw_token = form.get("token", "")
@@ -1500,40 +1554,6 @@ class _OrbitHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Response rejected.")
             return
         self._send(status, payload)
-
-    def _read_admin_json(self, *, allow_empty: bool = False) -> tuple[bool, dict[str, Any]]:
-        lengths = self.headers.get_all("Content-Length", [])
-        length_text = lengths[0] if len(lengths) == 1 else ""
-        if self.headers.get_all("Transfer-Encoding") or not (length_text.isascii() and length_text.isdecimal()):
-            self._error(HTTPStatus.BAD_REQUEST, "INVALID_LENGTH", "A single Content-Length is required.")
-            return False, {}
-        digits = length_text.lstrip("0") or "0"
-        types = self.headers.get_all("Content-Type", [])
-        if allow_empty and digits == "0":
-            if types and (len(types) != 1 or self.headers.get_content_type() != "application/json"):
-                self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json.")
-                return False, {}
-            return True, {}
-        if len(types) != 1 or self.headers.get_content_type() != "application/json":
-            self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE", "Expected application/json.")
-            return False, {}
-        maximum = self.server.config.max_body_bytes
-        if len(digits) > len(str(maximum)) or int(digits) > maximum:
-            self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "BODY_TOO_LARGE", "Request body exceeds the limit.")
-            return False, {}
-        length = int(digits)
-        try:
-            body = self.rfile.read(length)
-            if len(body) != length:
-                raise ValueError("Incomplete JSON body.")
-            parsed = json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant)
-        except (OSError, ValueError, RecursionError):
-            self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Invalid JSON request body.")
-            return False, {}
-        if not isinstance(parsed, dict):
-            self._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Request body must be a JSON object.")
-            return False, {}
-        return True, parsed
 
     def _admin_error(self, exc: AuthStoreError) -> None:
         if isinstance(exc, AuthIntegrityError):
@@ -1673,11 +1693,15 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                     data["password"],
                     actor=principal.principal_id,
                 )
-                self.server.oauth_store.revoke_member_grants(org, target_pid)
             except AuthStoreError as exc:
                 self._admin_error(exc)
                 return
             self.server.purge_principal_sessions(org, target_pid)
+            try:
+                self.server.oauth_store.revoke_member_grants(org, target_pid)
+            except AuthIntegrityError as exc:
+                self._admin_error(exc)
+                return
             self._send_admin_json(HTTPStatus.OK, {"member": member.to_public_dict(), "password_updated": True})
             return
         if len(parts) == 5 and parts[1] == "admin" and parts[2] == "members" and parts[4] == "rotate-token":
@@ -1895,7 +1919,11 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         return response
 
     def _contains_credential(self, value: str) -> bool:
+        if ACCESS_TOKEN_PREFIX in value or REFRESH_TOKEN_PREFIX in value:
+            return True
         if self._request_token and self._request_token in value:
+            return True
+        if any(secret and secret in value for secret in self._sensitive_values):
             return True
         return any(principal.token in value for principal in self.server.config.principals)
 

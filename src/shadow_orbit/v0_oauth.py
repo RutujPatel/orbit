@@ -139,6 +139,8 @@ def validate_oauth_issuer(raw: str) -> OAuthIssuer:
         raise AuthValidationError("ORBIT_OAUTH_ISSUER must not contain query or fragment components.")
     if parts.path:
         raise AuthValidationError("ORBIT_OAUTH_ISSUER must not contain a path component.")
+    if port is not None and not (1 <= port <= 65535):
+        raise AuthValidationError("ORBIT_OAUTH_ISSUER port must be between 1 and 65535.")
     is_loopback = host in _LOOPBACK_HOSTS
     is_https = parts.scheme == "https"
     if not is_https and not is_loopback:
@@ -198,11 +200,11 @@ def validate_redirect_uri(uri: Any) -> str:
         raise OAuthProtocolError("invalid_redirect_uri", "redirect_uri must not contain userinfo.")
     if parts.fragment:
         raise OAuthProtocolError("invalid_redirect_uri", "redirect_uri must not contain a fragment.")
+    if port is not None and not (1 <= port <= 65535):
+        raise OAuthProtocolError("invalid_redirect_uri", "Invalid port in redirect_uri.")
     if parts.scheme == "https":
         return uri
     if parts.scheme == "http" and host in _LOOPBACK_HOSTS:
-        if port is not None and not (1 <= port <= 65535):
-            raise OAuthProtocolError("invalid_redirect_uri", "Invalid loopback port in redirect_uri.")
         return uri
     raise OAuthProtocolError(
         "invalid_redirect_uri",
@@ -403,6 +405,7 @@ class AuthCodeRecord:
     expires_at: float
     used: bool = False
     family_id: str | None = None
+    replayed: bool = False
 
 
 class AuthCodeStore:
@@ -480,6 +483,7 @@ class AuthCodeStore:
             if rec is None:
                 raise OAuthProtocolError("invalid_grant", "Authorization code is invalid or expired.")
             if rec.used:
+                rec.replayed = True
                 raise OAuthCodeReplayError(rec.organization_key, rec.family_id)
             if rec.client_id != client_id:
                 raise OAuthProtocolError("invalid_grant", "Authorization code client mismatch.")
@@ -490,13 +494,17 @@ class AuthCodeStore:
             if not verify_pkce_s256(code_verifier, rec.code_challenge):
                 raise OAuthProtocolError("invalid_grant", "PKCE verification failed.")
             rec.used = True
+            rec.family_id = "fam_" + secrets.token_hex(8)
             return rec
 
-    def attach_family(self, code_hash: str, family_id: str) -> None:
+    def attach_family(self, code_hash: str, family_id: str) -> bool:
+        """Attach family_id and return True if a concurrent replay already raced redemption."""
         with self._lock:
             rec = self._codes.get(code_hash)
-            if rec is not None:
-                rec.family_id = family_id
+            if rec is None:
+                return False
+            rec.family_id = family_id
+            return rec.replayed
 
 
 @dataclass(slots=True)
@@ -828,11 +836,11 @@ class LocalOAuthStore:
         payload: dict[str, Any],
         *,
         client_ip: str = "unknown",
-    ) -> tuple[OAuthClientRecord, int | None]:
+    ) -> tuple[OAuthClientRecord | None, int | None]:
         """Register a dynamic public client with IP rate limiting and cap enforcement."""
         wait = self._dcr_limiter.retry_after(client_ip)
         if wait is not None:
-            return None, wait  # type: ignore[return-value]
+            return None, wait
         self._dcr_limiter.record_failure(client_ip)
         client_name, redirect_uris, grant_types, response_types = self._validate_client_registration(payload)
         clients_dir = self._clients_dir(create=True)
@@ -1034,12 +1042,13 @@ class LocalOAuthStore:
         consented_project_keys: frozenset[str] | None,
         resource: str,
         issue_refresh: bool,
+        family_id: str | None = None,
     ) -> IssuedTokenPair:
         org = validate_tenant_identifier(organization_key, "organization_key")
         pid = validate_principal_id(principal_id)
         cid = validate_client_id(client_id)
         now = int(self._clock())
-        family_id = "fam_" + secrets.token_hex(8)
+        fam_id = family_id if family_id is not None else ("fam_" + secrets.token_hex(8))
         oauth_dir = self._org_oauth_dir(org, create=True)
         with self._dir_lock(oauth_dir, f"orgs/{org}/oauth", create=True) as locked:
             tokens = self._read_grants_unlocked(org, locked)
@@ -1047,7 +1056,7 @@ class LocalOAuthStore:
                 organization_key=org,
                 token_kind="access",
                 prefix=ACCESS_TOKEN_PREFIX,
-                family_id=family_id,
+                family_id=fam_id,
                 client_id=cid,
                 principal_id=pid,
                 scopes=scopes,
@@ -1064,7 +1073,7 @@ class LocalOAuthStore:
                     organization_key=org,
                     token_kind="refresh",
                     prefix=REFRESH_TOKEN_PREFIX,
-                    family_id=family_id,
+                    family_id=fam_id,
                     client_id=cid,
                     principal_id=pid,
                     scopes=scopes,
@@ -1081,7 +1090,7 @@ class LocalOAuthStore:
             refresh_token=rt_raw,
             expires_in=ACCESS_TOKEN_TTL_SECONDS,
             scope=" ".join(scope for scope in OAUTH_SCOPES if scope in scopes),
-            family_id=family_id,
+            family_id=fam_id,
         )
 
     def verify_access_token(self, raw_token: str, organization_key: str, token_id: str) -> VerifiedAccessToken | None:

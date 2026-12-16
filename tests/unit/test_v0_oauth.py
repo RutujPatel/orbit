@@ -491,3 +491,84 @@ def test_orbit_users_cli_oauth_commands(tmp_path: Path) -> None:
         "revoke-grants", "--org", "acme-org", "--principal-id", "alice", "--actor", "ops",
     ).stdout)
     assert rev_out["revoked_grant_families"] == 1
+    assert rev_out["actor"] == "ops"
+
+
+def test_review_regressions_ports_ttl_caps_pruning_symlinks_and_replay_race(tmp_path: Path) -> None:
+    # Port 0 rejected on issuer and https redirect_uri.
+    with pytest.raises(AuthValidationError):
+        validate_oauth_issuer("https://orbit.example.com:0")
+    with pytest.raises(OAuthProtocolError):
+        validate_redirect_uri("https://orbit.example.com:0/cb")
+
+    # AuthCodeStore 120s TTL, max 1024 cap, and concurrent-replay flag via attach_family.
+    now = [1000.0]
+    codes = AuthCodeStore(clock=lambda: now[0])
+    verifier = "z" * 48
+    first_code = codes.issue(
+        client_id="cli-1", redirect_uri="http://127.0.0.1:1/cb", code_challenge=_s256(verifier),
+        resource="https://orbit.example.com/mcp", organization_key="acme-org", principal_id="alice",
+        scopes=frozenset({"orbit:read"}), consented_project_keys=None, issue_refresh=False,
+    )
+    rec = codes.redeem(
+        first_code, client_id="cli-1", redirect_uri="http://127.0.0.1:1/cb", code_verifier=verifier, resource=None,
+    )
+    assert rec.family_id is not None and rec.family_id.startswith("fam_")
+    with pytest.raises(OAuthCodeReplayError):
+        codes.redeem(
+            first_code, client_id="cli-1", redirect_uri="http://127.0.0.1:1/cb", code_verifier=verifier, resource=None,
+        )
+    assert codes.attach_family(rec.code_hash, rec.family_id) is True
+
+    now[0] += 121.0
+    with pytest.raises(OAuthProtocolError):
+        codes.redeem(
+            first_code, client_id="cli-1", redirect_uri="http://127.0.0.1:1/cb", code_verifier=verifier, resource=None,
+        )
+    for i in range(1030):
+        codes.issue(
+            client_id="cli-1", redirect_uri="http://127.0.0.1:1/cb", code_challenge=_s256(verifier),
+            resource="https://orbit.example.com/mcp", organization_key="acme-org", principal_id=f"u{i}",
+            scopes=frozenset({"orbit:read"}), consented_project_keys=None, issue_refresh=False,
+        )
+    assert len(codes._codes) == 1024
+
+    # BrowserSessionStore 12h absolute TTL and max 2048 cap.
+    sessions = BrowserSessionStore(clock=lambda: now[0])
+    sid, _ = sessions.create_pre_login()
+    now[0] += 43_201.0
+    assert sessions.get(sid) is None
+    for _ in range(2055):
+        sessions.create_pre_login()
+    assert len(sessions._sessions) == 2048
+
+    # Ancestor symlink rejection on orgs/, orgs/<org>/, and orgs/<org>/oauth/.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for rel in (Path("orgs"), Path("orgs/acme-org"), Path("orgs/acme-org/oauth")):
+        root = tmp_path / ("sym-" + "-".join(rel.parts))
+        (root / rel.parent).mkdir(parents=True, exist_ok=True)
+        os.symlink(outside, root / rel)
+        s = LocalOAuthStore(root)
+        with pytest.raises(AuthIntegrityError, match="Symlink"):
+            s.revoke_member_grants("acme-org", "alice")
+
+    # Lazy pruning drops expired AT after 24h while retaining used RT hash within 90d family cap.
+    pclock = [1_700_000_000.0]
+    pstore = LocalOAuthStore(tmp_path / "prune", clock=lambda: pclock[0])
+    pair = pstore.issue_grant_pair(
+        organization_key="acme-org", principal_id="alice", client_id="orb_pre_12345678",
+        scopes=frozenset({"orbit:read", "offline_access"}), consented_project_keys=None,
+        resource="https://orbit.example.com/mcp", issue_refresh=True,
+    )
+    assert pair.refresh_token is not None
+    old_at_id = parse_oauth_token(pair.access_token, expected_prefix=ACCESS_TOKEN_PREFIX)[1]  # type: ignore[index]
+    old_rt_id = parse_oauth_token(pair.refresh_token, expected_prefix=REFRESH_TOKEN_PREFIX)[1]  # type: ignore[index]
+    pclock[0] += 2 * 86_400
+    pstore.rotate_refresh_token(
+        pair.refresh_token, "acme-org", old_rt_id, client_id="orb_pre_12345678",
+        resource=None, live_scopes_fn=lambda _o, _p, sc: sc,
+    )
+    gdata = json.loads((tmp_path / "prune" / "orgs" / "acme-org" / "oauth" / "grants.json").read_text(encoding="utf-8"))
+    assert old_at_id not in gdata["tokens"]
+    assert old_rt_id in gdata["tokens"]

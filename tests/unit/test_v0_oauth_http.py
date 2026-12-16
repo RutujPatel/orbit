@@ -18,7 +18,7 @@ from test_audit_part1_cutoff_and_coverage import _github, _ingest, _jira
 
 from shadow_orbit.v0_auth import FailedAuthLimiter, LocalAuthStore
 from shadow_orbit.v0_http_server import HttpServerConfig, create_server
-from shadow_orbit.v0_oauth import validate_oauth_issuer
+from shadow_orbit.v0_oauth import LocalOAuthStore, validate_oauth_issuer
 from shadow_orbit.v0_store import LocalOrbitStore
 
 LABEL = "2026-W06"
@@ -313,6 +313,13 @@ def test_full_oauth_flow_security_live_rbac_and_isolation(
                 headers={"Content-Type": "application/x-www-form-urlencoded", "Origin": issuer_url, "Cookie": f"orbit_session={pre_sid}"},
             )
             assert st == 403
+            # Non-ASCII CSRF token returns 403 CSRF_FAILED (never drops socket with TypeError).
+            st, _, _ = _req(
+                server.server_port, "POST", "/oauth/authorize",
+                body=urlencode({**base_login, "csrf_token": "é-non-ascii"}),
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Origin": issuer_url, "Cookie": f"orbit_session={pre_sid}"},
+            )
+            assert st == 403
 
             errors_seen = []
             for o, p, pw in (
@@ -392,8 +399,11 @@ def test_full_oauth_flow_security_live_rbac_and_isolation(
                 sock.sendall(
                     b"POST /oauth/token HTTP/1.0\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\ngrant_type=authorization_code"
                 )
-                raw_resp = sock.recv(4096).decode("ascii", errors="replace")
-            assert "400" in raw_resp.splitlines()[0] and "INVALID_LENGTH" in raw_resp
+                raw_chunks = []
+                while chunk := sock.recv(4096):
+                    raw_chunks.append(chunk)
+                raw_resp = b"".join(raw_chunks).decode("ascii", errors="replace")
+            assert "400" in raw_resp.splitlines()[0] and "invalid_request" in raw_resp and "Pragma: no-cache" in raw_resp
             st, _, _dup = _tok_post({"grant_type": "authorization_code", "client_id": client_a})  # sanity
             assert st == 400
             st, _, _ = _req(
@@ -537,14 +547,75 @@ def test_full_oauth_flow_security_live_rbac_and_isolation(
             st, _, _ = _req(server.server_port, "GET", f"/brief/CORE/{LABEL}", headers={"Authorization": f"Bearer {at_dis}"})
             assert st == 401
 
-            # 8. Sibling-org grants.json tamper isolation & clients.json tamper isolation (orb_v1. unaffected!).
+            # 8. Sibling-org grants.json tamper isolation & clients.json tamper isolation (orb_v1. + acme OAuth unaffected!).
+            acme_ok_pair = server.oauth_store.issue_grant_pair(
+                organization_key="acme-org", principal_id="alice2", client_id=client_a,
+                scopes=frozenset({"orbit:read"}), consented_project_keys=None, resource=resource, issue_refresh=False,
+            )
             beta_pair = server.oauth_store.issue_grant_pair(
                 organization_key="beta-org", principal_id="beta-admin", client_id=client_a,
                 scopes=frozenset({"orbit:read"}), consented_project_keys=None, resource=resource, issue_refresh=False,
             )
+            # Explicit empty resource= rejected with invalid_target; missing Content-Type on /oauth/token returns RFC 6749 JSON + Pragma: no-cache.
+            st, form_err_hdrs, form_err_raw = _req(
+                server.server_port, "POST", "/oauth/token",
+                body=urlencode({"grant_type": "authorization_code", "client_id": client_a, "resource": ""}),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            assert st == 400 and form_err_hdrs["pragma"] == "no-cache" and json.loads(form_err_raw)["error"] == "invalid_target"
+            st, ct_err_hdrs, ct_err_raw = _req(
+                server.server_port, "POST", "/oauth/token",
+                body="grant_type=authorization_code",
+                headers={"Content-Type": "text/plain"},
+            )
+            assert st == 415 and ct_err_hdrs["pragma"] == "no-cache" and json.loads(ct_err_raw)["error"] == "invalid_request"
+
+            # Client registered strictly with authorization_code never receives refresh tokens or refresh_token grant.
+            st, _, raw_noref = _req(
+                server.server_port, "POST", "/oauth/register",
+                body={"client_name": "NoRefresh", "grant_types": ["authorization_code"], "redirect_uris": ["http://127.0.0.1/cb"]},
+            )
+            assert st == 201
+            client_noref = json.loads(raw_noref)["client_id"]
+            auth_store.set_member_password("acme-org", "alice2", "alice2-strong-pass-789", actor="alice2")
+            code_nr, _, _, _, _ = _complete_authorize_flow(
+                server.server_port, issuer_url, client_noref, "acme-org", "alice2", "alice2-strong-pass-789", scope=None,
+            )
+            st, _, tok_nr = _tok_post({
+                "grant_type": "authorization_code", "client_id": client_noref, "code": code_nr,
+                "redirect_uri": REDIRECT_URI, "code_verifier": VERIFIER,
+            })
+            assert st == 200 and "refresh_token" not in tok_nr
+
+            # HTTP 403 insufficient_scope for missing orbit:read on /mcp and /brief/*.
+            write_only_pair = server.oauth_store.issue_grant_pair(
+                organization_key="acme-org", principal_id="alice2", client_id=client_a,
+                scopes=frozenset({"orbit:write"}), consented_project_keys=None, resource=resource, issue_refresh=False,
+            )
+            st, ro_hdrs, _ = _req(
+                server.server_port, "GET", f"/brief/CORE/{LABEL}",
+                headers={"Authorization": f"Bearer {write_only_pair.access_token}"},
+            )
+            assert st == 403 and 'error="insufficient_scope", scope="orbit:read"' in ro_hdrs["www-authenticate"]
+            st, mcp_ro_hdrs, _ = _req(
+                server.server_port, "POST", "/mcp",
+                headers={"Authorization": f"Bearer {write_only_pair.access_token}"},
+                body={},
+            )
+            assert st == 403 and 'error="insufficient_scope", scope="orbit:read"' in mcp_ro_hdrs["www-authenticate"]
+
+            # Trigger invalid_client_metadata and verify telemetry does NOT clamp it to INTERNAL_ERROR.
+            st, _, _ = _req(
+                server.server_port, "POST", "/oauth/register",
+                body={"token_endpoint_auth_method": "client_secret_basic", "redirect_uris": [REDIRECT_URI]},
+            )
+            assert st == 400
+
             (store.root_dir / "orgs" / "beta-org" / "oauth" / "grants.json").write_text("{corrupt", encoding="utf-8")
             st, _, raw = _req(server.server_port, "GET", f"/brief/CORE/{LABEL}", headers={"Authorization": f"Bearer {beta_pair.access_token}"})
             assert st == 500 and json.loads(raw)["error"]["code"] == "INTEGRITY_ERROR"
+            st, _, _ = _req(server.server_port, "GET", f"/brief/CORE/{LABEL}", headers={"Authorization": f"Bearer {acme_ok_pair.access_token}"})
+            assert st == 200
             st, _, _ = _req(server.server_port, "GET", "/admin/members", headers={"Authorization": f"Bearer {alice2_tok}"})
             assert st == 200
 
@@ -560,10 +631,34 @@ def test_full_oauth_flow_security_live_rbac_and_isolation(
             endpoints = {r["endpoint"] for r in rows}
             err_codes = {r["error_code"] for r in rows if r.get("error_code")}
             assert "/.well-known" in endpoints and "/oauth" in endpoints
-            assert {"INVALID_GRANT", "INVALID_CLIENT", "CSRF_FAILED"}.issubset(err_codes)
+            assert {"INVALID_GRANT", "INVALID_CLIENT", "INVALID_CLIENT_METADATA", "CSRF_FAILED"}.issubset(err_codes)
             for secret_val in (admin_pw, new_pw, admin_api_tok, alice2_tok, at_a, rt_a, at2, rt2, at3, code, code2, pre_csrf, auth_csrf):
                 assert secret_val not in raw_usage
             assert admin.principal_id == "alice"
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def test_oauth_token_rejected_when_oauth_disabled(store: LocalOrbitStore) -> None:
+    auth_store = LocalAuthStore(store.root_dir)
+    auth_store.bootstrap_admin("acme-org", "alice")
+    oauth_store = LocalOAuthStore(store.root_dir)
+    pair = oauth_store.issue_grant_pair(
+        organization_key="acme-org", principal_id="alice", client_id="orb_pre_12345678",
+        scopes=frozenset({"orbit:read"}), consented_project_keys=None,
+        resource="https://orbit.example.com/mcp", issue_refresh=False,
+    )
+    cfg = HttpServerConfig(principals=(), allow_empty_principals=True, oauth_issuer=None)
+    with create_server(store, cfg, port=0) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        try:
+            st, _, _ = _req(
+                server.server_port, "GET", f"/brief/CORE/{LABEL}",
+                headers={"Authorization": f"Bearer {pair.access_token}"},
+            )
+            assert st == 401
         finally:
             server.shutdown()
             worker.join(timeout=5)
