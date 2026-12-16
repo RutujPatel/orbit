@@ -1,22 +1,20 @@
 """Synthetic tests using a real loopback HTTP listener."""
 
-from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPConnection
 import json
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+from pathlib import Path
 from threading import Barrier, Thread
 
 import pytest
+from test_audit_part1_cutoff_and_coverage import _github, _ingest, _jira
 
 from shadow_orbit.v0_store import LocalOrbitStore
 from shadow_orbit.v0_tools import OrbitV0Toolkit
-
-from test_audit_part1_cutoff_and_coverage import _github, _ingest, _jira
-
 
 LABEL = "2026-W06"
 TOKEN = "test-core-credential"
@@ -37,7 +35,11 @@ def store(tmp_path):
 
 @pytest.fixture
 def request_http(store):
-    from shadow_orbit.v0_http_server import HttpAuthPrincipal, HttpServerConfig, create_server
+    from shadow_orbit.v0_http_server import (
+        HttpAuthPrincipal,
+        HttpServerConfig,
+        create_server,
+    )
 
     config = HttpServerConfig(principals=(
         HttpAuthPrincipal("core-reviewer", "acme-org", TOKEN, frozenset({"CORE"})),
@@ -628,6 +630,121 @@ def test_list_accessible_projects_scoped_unseeded_empty_and_cross_tenant(store):
             org_data = _result(rpc)["data"]
             assert org_data["access_scope"] == "ALL_IN_ORG"
             assert [row["project_key"] for row in org_data["projects"]] == ["CORE", "OPS"]
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+
+
+def test_principal_role_defaults_and_validation():
+    from shadow_orbit.v0_http_server import HttpAuthPrincipal, HttpServerConfig
+
+    legacy = HttpAuthPrincipal("legacy-em", "acme-org", "tok-legacy")
+    assert legacy.role == "review_manager"
+
+    env_cfg = HttpServerConfig.from_env({
+        "ORBIT_AUTH_PRINCIPALS_JSON": json.dumps([
+            {"principal_id": "em", "organization_key": "acme-org", "token": "tok-em"},
+            {"principal_id": "adm", "organization_key": "acme-org", "token": "tok-adm", "role": "org_admin"},
+            {"principal_id": "vw", "organization_key": "acme-org", "token": "tok-vw", "role": "viewer"},
+        ]),
+    })
+    roles = {p.principal_id: p.role for p in env_cfg.principals}
+    assert roles == {"em": "review_manager", "adm": "org_admin", "vw": "viewer"}
+
+    single_cfg = HttpServerConfig.from_env({
+        "ORBIT_ORGANIZATION_KEY": "acme-org",
+        "ORBIT_AUTH_TOKEN": "tok-single",
+    })
+    assert single_cfg.principals[0].role == "review_manager"
+
+    with pytest.raises(ValueError, match="role"):
+        HttpAuthPrincipal("bad", "acme-org", "tok-bad", role="superuser")
+
+
+def test_viewer_role_reads_allowed_and_writes_denied(store, tmp_path):
+    from shadow_orbit.v0_http_server import (
+        HttpAuthPrincipal,
+        HttpServerConfig,
+        create_server,
+    )
+
+    usage_log = tmp_path / "usage.jsonl"
+    config = HttpServerConfig(principals=(
+        HttpAuthPrincipal("viewer-u", "acme-org", "tok-viewer", frozenset({"CORE"}), role="viewer"),
+        HttpAuthPrincipal("mgr-u", "acme-org", "tok-mgr", frozenset({"CORE"}), role="review_manager"),
+        HttpAuthPrincipal("adm-u", "acme-org", "tok-adm", frozenset({"CORE"}), role="org_admin"),
+    ), usage_log_path=usage_log)
+    with create_server(store, config, port=0) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+
+        def req(method, path="/mcp", *, token="tok-viewer", body=None):
+            headers = {"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {token}"}
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                body = json.dumps(body)
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                conn.request(method, path, body=body, headers=headers)
+                res = conn.getresponse()
+                return res.status, json.loads(res.read()) if res.getheader("Content-Type", "").startswith("application/json") else res.read()
+            finally:
+                conn.close()
+
+        try:
+            # All 9 tools stay advertised in tools/list for viewer.
+            st, rpc = req("POST", body={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+            assert st == 200 and len(rpc["result"]["tools"]) == 9
+
+            # Viewer can read summaries and /brief within scope.
+            st, rpc = req("POST", body={
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "get_review_summary", "arguments": {"project_key": "CORE"}},
+            })
+            assert st == 200 and _result(rpc)["ok"] is True
+            for tok in ("tok-viewer", "tok-mgr", "tok-adm"):
+                st_b, _ = req("GET", f"/brief/CORE/{LABEL}", token=tok)
+                assert st_b == 200
+
+            # Viewer is denied every write tool server-side with ACCESS_DENIED.
+            for tool_name in (
+                "record_review_decision",
+                "create_commitment",
+                "update_commitment_status",
+                "record_finding_disposition",
+            ):
+                st, rpc = req("POST", body={
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": {"project_key": "CORE"}},
+                })
+                assert st == 200
+                assert rpc["result"]["isError"] is True
+                err = _result(rpc)["error"]
+                assert err["code"] == "ACCESS_DENIED"
+                assert err["message"] == f"Role 'viewer' cannot invoke write tool '{tool_name}'."
+
+            # review_manager and org_admin reach toolkit validation (not role denial).
+            for tok in ("tok-mgr", "tok-adm"):
+                st, rpc = req("POST", token=tok, body={
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {
+                        "name": "record_review_decision",
+                        "arguments": {
+                            "project_key": "CORE",
+                            "review_label": LABEL,
+                            "decision_statement": "Keep scope",
+                            "confirmed_by_human": False,
+                        },
+                    },
+                })
+                assert st == 200 and _result(rpc)["error"]["code"] == "CONFIRMATION_REQUIRED"
+
+            # Denied viewer writes are recorded in usage.jsonl without tokens.
+            raw_log = usage_log.read_text(encoding="utf-8")
+            assert "tok-viewer" not in raw_log
+            events = [json.loads(line) for line in raw_log.splitlines()]
+            denied = [e for e in events if e.get("principal_id") == "viewer-u" and e.get("error_code") == "ACCESS_DENIED"]
+            assert len(denied) == 4
         finally:
             server.shutdown()
             worker.join(timeout=5)

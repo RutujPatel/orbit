@@ -36,7 +36,18 @@ from shadow_orbit.v0_store import (
     validate_tenant_identifier,
 )
 from shadow_orbit.v0_telemetry import TelemetryLogger, hash_session_id
-from shadow_orbit.v0_tools import OrbitV0Toolkit, _is_portfolio_project_key
+from shadow_orbit.v0_tools import (
+    TOOL_SCHEMAS,
+    OrbitV0Toolkit,
+    _is_portfolio_project_key,
+)
+
+VALID_ROLES: frozenset[str] = frozenset({"org_admin", "review_manager", "viewer"})
+_WRITE_TOOLS: frozenset[str] = frozenset(
+    schema["name"]
+    for schema in TOOL_SCHEMAS
+    if schema.get("annotations", {}).get("readOnlyHint") is False
+)
 
 _DEFAULT_HTTP_VERSION = "2025-03-26"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -78,10 +89,13 @@ class HttpAuthPrincipal:
     organization_key: str
     token: str = field(repr=False)
     allowed_project_keys: frozenset[str] | None = None
+    role: str = "review_manager"
 
     def __post_init__(self) -> None:
         if not isinstance(self.principal_id, str) or not self.principal_id.strip():
             raise ValueError("principal_id must be a non-empty string.")
+        if not isinstance(self.role, str) or self.role not in VALID_ROLES:
+            raise ValueError("role must be one of: org_admin, review_manager, viewer.")
         if (
             not isinstance(self.token, str)
             or not self.token
@@ -526,6 +540,12 @@ class _OrbitHandler(BaseHTTPRequestHandler):
                     and not principal.can_access(None)
                 ):
                     return _tool_access_error(message["id"], "ACCESS_DENIED", "Project access denied.")
+                if tool_name in _WRITE_TOOLS and principal.role == "viewer":
+                    return _tool_access_error(
+                        message["id"],
+                        "ACCESS_DENIED",
+                        f"Role 'viewer' cannot invoke write tool '{tool_name}'.",
+                    )
         toolkit = OrbitV0Toolkit(
             self.server.scoped_stores[id(principal)],
             default_organization_key=principal.organization_key,

@@ -462,7 +462,12 @@ def test_manifest_is_valid_json_and_resolves_relative_paths(manifest_path: Path)
 
 
 def test_plugin_metadata_and_version_alignment() -> None:
+    import shadow_orbit
+    from shadow_orbit.v0_mcp_server import SERVER_INFO
+
     expected_version = _expected_version()
+    assert shadow_orbit.__version__ == expected_version
+    assert SERVER_INFO["version"] == expected_version
     for path in (
         PLUGIN_ROOT / "plugin.json",
         PLUGIN_ROOT / ".claude-plugin" / "plugin.json",
