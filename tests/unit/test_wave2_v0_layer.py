@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
-from datetime import datetime, timezone
 import io
 import json
+from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -15,14 +15,7 @@ from shadow_orbit.cross_system_fusion import correlate_cross_system_evidence
 from shadow_orbit.evidence_assembly import assemble_evidence_bundle
 from shadow_orbit.evidence_types import (
     EntityRef,
-    EvidenceBundle,
-    EvidenceObservation,
     EvidenceRelationship,
-    GitHubCommitState,
-    GitHubPullRequestState,
-    GitHubRepositoryState,
-    JiraIssueState,
-    ObservationContext,
     ProvenanceRef,
     SourceInstance,
     UnresolvedReference,
@@ -35,7 +28,8 @@ from shadow_orbit.github_validation import validate_github_fixture
 from shadow_orbit.jira_evidence_adapter import adapt_jira_evidence
 from shadow_orbit.normalization import normalize_fixture
 from shadow_orbit.types import RuleMatch
-from shadow_orbit.v0_mcp_server import handle_jsonrpc_message, main as mcp_main, serve_stdio
+from shadow_orbit.v0_mcp_server import handle_jsonrpc_message, serve_stdio
+from shadow_orbit.v0_mcp_server import main as mcp_main
 from shadow_orbit.v0_review import (
     SourceCoverage,
     build_v0_review_projection,
@@ -43,18 +37,14 @@ from shadow_orbit.v0_review import (
     serialize_v0_projection,
 )
 from shadow_orbit.v0_store import (
-    IdempotencyConflictError,
     ImmutableHistoryViolationError,
     LocalOrbitStore,
     OrbitStoreError,
     SnapshotNotFoundError,
     TenantIsolationError,
 )
-from shadow_orbit.v0_tools import OrbitV0Toolkit, TOOL_SCHEMAS
+from shadow_orbit.v0_tools import TOOL_SCHEMAS, OrbitV0Toolkit
 from shadow_orbit.validation import validate_fixture
-
-
-UTC = timezone.utc
 
 
 def _dt(year: int, month: int, day: int, hour: int = 12) -> datetime:
@@ -1322,7 +1312,7 @@ class TestV0McpServer:
         assert unknown_tool is not None and unknown_tool["error"]["code"] == -32601
 
         unknown_method = handle_jsonrpc_message(
-            {"jsonrpc": "2.0", "id": 8, "method": "resources/list"},
+            {"jsonrpc": "2.0", "id": 8, "method": "prompts/list"},
             toolkit,
         )
         assert unknown_method is not None and unknown_method["error"]["code"] == -32601
@@ -2039,7 +2029,7 @@ class TestWave2AdversarialHardening:
         assert not any(k.endswith("_keys") for k in sf)
 
         # Same-tenant review-label discovery on NOT_FOUND (never leaks other tenants)
-        other_store_proj = build_v0_review_projection(
+        build_v0_review_projection(
             validated_jira=val_j,
             normalized_jira=norm_j,
             source_coverage=SourceCoverage("OBSERVED", "NOT_REQUESTED"),
