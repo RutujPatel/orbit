@@ -6,10 +6,11 @@ import hmac
 import html
 from http import HTTPStatus
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from shadow_orbit.v0_auth import AuthIntegrityError
 from shadow_orbit.v0_oauth import OAuthIssuer, validate_redirect_uri
+from shadow_orbit.v0_tools import OrbitV0Toolkit
 
 MCP_APP_MIME_TYPE = "text/html;profile=mcp-app"
 MCP_UI_EXTENSION_ID = "io.modelcontextprotocol/ui"
@@ -693,18 +694,393 @@ def handle_app_patch(handler: Any, path: str) -> None:
     handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
 
 
+def _parse_single_query(
+    handler: Any,
+    query: str,
+    allowed: frozenset[str],
+) -> dict[str, str] | None:
+    raw = parse_qs(query, keep_blank_values=True)
+    if any(key not in allowed for key in raw):
+        handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unsupported query parameter.")
+        return None
+    if any(len(vals) != 1 for vals in raw.values()):
+        handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Duplicate query parameter.")
+        return None
+    return {k: v[0] for k, v in raw.items()}
+
+
+def _check_api_org(handler: Any, member: Any, supplied: Any) -> bool:
+    if supplied != member.organization_key:
+        handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Organization key does not match authenticated tenant.")
+        return False
+    return True
+
+
+def _require_api_csrf_and_origin(handler: Any, issuer: OAuthIssuer, sess: Any) -> bool:
+    if not _check_api_same_origin(handler, issuer):
+        handler._error(HTTPStatus.FORBIDDEN, "ORIGIN_DENIED", "Origin verification failed.")
+        return False
+    if not _verify_header_csrf(handler, sess):
+        handler._error(HTTPStatus.FORBIDDEN, "CSRF_FAILED", "Invalid or missing CSRF token.")
+        return False
+    return True
+
+
+def _make_live_toolkit(handler: Any, member: Any) -> OrbitV0Toolkit:
+    from shadow_orbit.v0_http_server import HttpAuthPrincipal, _PrincipalStore
+
+    principal = HttpAuthPrincipal(
+        member.principal_id,
+        member.organization_key,
+        "app-session",
+        member.allowed_project_keys,
+        role=member.role,
+    )
+    return OrbitV0Toolkit(
+        _PrincipalStore(handler.server.store, principal),
+        default_organization_key=member.organization_key,
+        authenticated_principal=member.principal_id,
+    )
+
+
+def _toolkit_error_status(code: str) -> HTTPStatus:
+    if code in {"ACCESS_DENIED", "TENANT_MISMATCH"}:
+        return HTTPStatus.FORBIDDEN
+    if code in {"SNAPSHOT_NOT_FOUND", "FINDING_NOT_FOUND", "COMMITMENT_NOT_FOUND", "NOT_FOUND"}:
+        return HTTPStatus.NOT_FOUND
+    if code in {"IDEMPOTENCY_CONFLICT", "IMMUTABLE_HISTORY_VIOLATION", "CONFLICT"}:
+        return HTTPStatus.CONFLICT
+    if code == "INTEGRITY_ERROR":
+        return HTTPStatus.INTERNAL_SERVER_ERROR
+    return HTTPStatus.BAD_REQUEST
+
+
+def _send_toolkit_result(
+    handler: Any,
+    result: dict[str, Any],
+    *,
+    success_status: HTTPStatus = HTTPStatus.OK,
+) -> None:
+    if result.get("ok"):
+        handler._send_admin_json(success_status, result)
+        return
+    err = result.get("error") or {}
+    code = str(err.get("code") or "INTERNAL_ERROR")
+    msg = str(err.get("message") or "Request failed.")
+    if handler._contains_credential(msg):
+        msg = "Request rejected."
+    handler._error(_toolkit_error_status(code), code, msg)
+
+
+def _can_access_project(member: Any, project_key: Any) -> bool:
+    return member.allowed_project_keys is None or (
+        isinstance(project_key, str) and project_key in member.allowed_project_keys
+    )
+
+
 def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str) -> None:
-    del issuer, path, query
+    _raw_sid, _sess, member = _resolve_live_app_session(handler, issuer, is_api=True)
+    if member is None:
+        return
+    if path.startswith("/app/api/admin/"):
+        _handle_app_admin_get(handler, member, path, query)
+        return
+    org = member.organization_key
+    if path == "/app/api/me":
+        params = _parse_single_query(handler, query, frozenset({"organization_key"}))
+        if params is None:
+            return
+        if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
+            return
+        handler._send_admin_json(HTTPStatus.OK, {"ok": True, "data": member.to_public_dict()})
+        return
+    if path == "/app/api/projects":
+        params = _parse_single_query(handler, query, frozenset({"organization_key"}))
+        if params is None:
+            return
+        if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
+            return
+        toolkit = _make_live_toolkit(handler, member)
+        _send_toolkit_result(handler, toolkit.list_accessible_projects(organization_key=org))
+        return
+    if path == "/app/api/brief":
+        params = _parse_single_query(handler, query, frozenset({"organization_key", "project_key", "review_label"}))
+        if params is None:
+            return
+        if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
+            return
+        project_key = params.get("project_key") or "ALL"
+        review_label = params.get("review_label") or None
+        if project_key not in {"ALL", "*"} and not _can_access_project(member, project_key):
+            handler._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Project access denied.")
+            return
+        toolkit = _make_live_toolkit(handler, member)
+        _send_toolkit_result(
+            handler,
+            toolkit.get_review_summary(
+                organization_key=org,
+                project_key=project_key,
+                review_label=review_label,
+            ),
+        )
+        return
+    if path == "/app/api/diff":
+        params = _parse_single_query(
+            handler,
+            query,
+            frozenset({"organization_key", "project_key", "prior_review_label", "current_review_label"}),
+        )
+        if params is None:
+            return
+        if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
+            return
+        prior = params.get("prior_review_label", "")
+        current = params.get("current_review_label", "")
+        if not prior or not current:
+            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "prior_review_label and current_review_label are required.")
+            return
+        project_key = params.get("project_key") or "ALL"
+        if project_key not in {"ALL", "*"} and not _can_access_project(member, project_key):
+            handler._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Project access denied.")
+            return
+        toolkit = _make_live_toolkit(handler, member)
+        _send_toolkit_result(
+            handler,
+            toolkit.compare_review_periods(
+                organization_key=org,
+                project_key=project_key,
+                prior_review_label=prior,
+                current_review_label=current,
+            ),
+        )
+        return
+    if path == "/app/api/evidence":
+        params = _parse_single_query(
+            handler,
+            query,
+            frozenset({"organization_key", "project_key", "review_label", "finding_id"}),
+        )
+        if params is None:
+            return
+        if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
+            return
+        project_key = params.get("project_key", "")
+        review_label = params.get("review_label", "")
+        finding_id = params.get("finding_id", "")
+        if not project_key or not review_label or not finding_id:
+            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "project_key, review_label, and finding_id are required.")
+            return
+        if not _can_access_project(member, project_key):
+            handler._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Project access denied.")
+            return
+        toolkit = _make_live_toolkit(handler, member)
+        _send_toolkit_result(
+            handler,
+            toolkit.get_finding_evidence(
+                organization_key=org,
+                project_key=project_key,
+                review_label=review_label,
+                finding_id=finding_id,
+            ),
+        )
+        return
     handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
 
 
+def _validate_api_write_payload(
+    handler: Any,
+    member: Any,
+    data: dict[str, Any],
+    allowed: frozenset[str],
+    required: frozenset[str],
+) -> bool:
+    if set(data) - allowed:
+        handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Unexpected field in request body.")
+        return False
+    if "organization_key" in data and not _check_api_org(handler, member, data["organization_key"]):
+        return False
+    missing = required - set(data)
+    if missing:
+        handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Missing required field.")
+        return False
+    if "project_key" in data and not _can_access_project(member, data["project_key"]):
+        handler._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Project access denied.")
+        return False
+    return True
+
+
 def _handle_app_api_post(handler: Any, issuer: OAuthIssuer, path: str) -> None:
-    del issuer, path
+    _raw_sid, sess, member = _resolve_live_app_session(handler, issuer, is_api=True)
+    if member is None:
+        return
+    if not _require_api_csrf_and_origin(handler, issuer, sess):
+        return
+    if path.startswith("/app/api/admin/"):
+        _handle_app_admin_post(handler, member, path)
+        return
+    if member.role == "viewer":
+        handler._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Viewer role cannot perform write actions.")
+        return
+    ok, data = handler._read_json_body(require_object=True)
+    if not ok:
+        return
+    org = member.organization_key
+    toolkit = _make_live_toolkit(handler, member)
+    if path == "/app/api/decisions":
+        allowed = frozenset({
+            "organization_key",
+            "project_key",
+            "review_label",
+            "decision_statement",
+            "recorded_by",
+            "confirmed_by_human",
+            "idempotency_key",
+            "linked_entity_ids",
+        })
+        required = frozenset({"project_key", "review_label", "decision_statement", "recorded_by"})
+        if not _validate_api_write_payload(handler, member, data, allowed, required):
+            return
+        res = toolkit.record_review_decision(
+            organization_key=org,
+            project_key=data["project_key"],
+            review_label=data["review_label"],
+            decision_statement=data["decision_statement"],
+            recorded_by=data["recorded_by"],
+            confirmed_by_human=data.get("confirmed_by_human") is True,
+            idempotency_key=data.get("idempotency_key"),
+            linked_entity_ids=data.get("linked_entity_ids"),
+        )
+        _send_toolkit_result(handler, res, success_status=HTTPStatus.CREATED)
+        return
+    if path == "/app/api/commitments":
+        allowed = frozenset({
+            "organization_key",
+            "project_key",
+            "origin_review_label",
+            "summary",
+            "owner",
+            "due_at",
+            "recorded_by",
+            "confirmed_by_human",
+            "idempotency_key",
+            "origin_decision_id",
+            "verification_criteria",
+        })
+        required = frozenset({"project_key", "origin_review_label", "summary", "owner", "due_at", "recorded_by"})
+        if not _validate_api_write_payload(handler, member, data, allowed, required):
+            return
+        res = toolkit.create_commitment(
+            organization_key=org,
+            project_key=data["project_key"],
+            origin_review_label=data["origin_review_label"],
+            summary=data["summary"],
+            owner=data["owner"],
+            due_at=data["due_at"],
+            recorded_by=data["recorded_by"],
+            confirmed_by_human=data.get("confirmed_by_human") is True,
+            idempotency_key=data.get("idempotency_key"),
+            origin_decision_id=data.get("origin_decision_id"),
+            verification_criteria=data.get("verification_criteria"),
+        )
+        _send_toolkit_result(handler, res, success_status=HTTPStatus.CREATED)
+        return
+    if path == "/app/api/dispositions":
+        allowed = frozenset({
+            "organization_key",
+            "project_key",
+            "review_label",
+            "finding_id",
+            "disposition",
+            "confirmed_by_human",
+            "rationale",
+            "recorded_by",
+            "idempotency_key",
+        })
+        required = frozenset({"project_key", "review_label", "finding_id", "disposition"})
+        if not _validate_api_write_payload(handler, member, data, allowed, required):
+            return
+        res = toolkit.record_finding_disposition(
+            organization_key=org,
+            project_key=data["project_key"],
+            review_label=data["review_label"],
+            finding_id=data["finding_id"],
+            disposition=data["disposition"],
+            confirmed_by_human=data.get("confirmed_by_human") is True,
+            rationale=data.get("rationale"),
+            recorded_by=data.get("recorded_by") or member.principal_id,
+            idempotency_key=data.get("idempotency_key"),
+        )
+        _send_toolkit_result(handler, res, success_status=HTTPStatus.CREATED)
+        return
     handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
 
 
 def _handle_app_api_patch(handler: Any, issuer: OAuthIssuer, path: str) -> None:
-    del issuer, path
+    _raw_sid, sess, member = _resolve_live_app_session(handler, issuer, is_api=True)
+    if member is None:
+        return
+    if not _require_api_csrf_and_origin(handler, issuer, sess):
+        return
+    if path.startswith("/app/api/admin/"):
+        _handle_app_admin_patch(handler, member, path)
+        return
+    if member.role == "viewer":
+        handler._error(HTTPStatus.FORBIDDEN, "ACCESS_DENIED", "Viewer role cannot perform write actions.")
+        return
+    parts = path.split("/")
+    if len(parts) == 5 and parts[1:4] == ["app", "api", "commitments"]:
+        try:
+            commitment_id = unquote(parts[4], errors="strict")
+        except UnicodeDecodeError:
+            handler._error(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Invalid commitment_id.")
+            return
+        ok, data = handler._read_json_body(require_object=True)
+        if not ok:
+            return
+        allowed = frozenset({
+            "organization_key",
+            "project_key",
+            "new_status",
+            "confirmed_by_human",
+            "review_label",
+            "note",
+            "superseded_by_commitment_id",
+            "recorded_by",
+            "idempotency_key",
+        })
+        required = frozenset({"project_key", "new_status"})
+        if not _validate_api_write_payload(handler, member, data, allowed, required):
+            return
+        toolkit = _make_live_toolkit(handler, member)
+        res = toolkit.update_commitment_status(
+            organization_key=member.organization_key,
+            project_key=data["project_key"],
+            commitment_id=commitment_id,
+            new_status=data["new_status"],
+            confirmed_by_human=data.get("confirmed_by_human") is True,
+            review_label=data.get("review_label"),
+            note=data.get("note"),
+            superseded_by_commitment_id=data.get("superseded_by_commitment_id"),
+            recorded_by=data.get("recorded_by") or member.principal_id,
+            idempotency_key=data.get("idempotency_key"),
+        )
+        _send_toolkit_result(handler, res)
+        return
+    handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+
+
+def _handle_app_admin_get(handler: Any, member: Any, path: str, query: str) -> None:
+    del member, path, query
+    handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+
+
+def _handle_app_admin_post(handler: Any, member: Any, path: str) -> None:
+    del member, path
+    handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
+
+
+def _handle_app_admin_patch(handler: Any, member: Any, path: str) -> None:
+    del member, path
     handler._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Endpoint not found.")
 
 
