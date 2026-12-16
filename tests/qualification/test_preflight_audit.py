@@ -13,15 +13,16 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+
 import pytest
 
 from qualification.mahout.compatibility import (
     CompatibilityClassification,
-    MAHOUT_SOURCE_PRIORITIES,
     evaluate_compatibility,
 )
-from qualification.mahout.description_projection import project_source_description_to_adf
-
+from qualification.mahout.description_projection import (
+    project_source_description_to_adf,
+)
 
 _PRIVATE_MAHOUT_DIR = Path(
     os.environ.get("ORBIT_PRIVATE_DIR", "/home/tecblic/orbit-private")

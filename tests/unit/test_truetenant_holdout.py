@@ -29,7 +29,6 @@ import json
 import random
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -40,20 +39,16 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from qualification.truetenant.ingestion import (
     TRUETENANT_STATUS_MAPPING,
-    TRUETENANT_PRIORITY_MAPPING,
-    TERMINAL_SOURCE_STATUSES,
-    build_truetenant_fixture_document,
-    load_truetenant_csv,
-    load_truetenant_changelog,
-    project_single_truetenant_record,
     QuarantineError,
     _parse_csv_datetime,
     _parse_epoch_ms,
+    build_truetenant_fixture_document,
+    load_truetenant_changelog,
+    project_single_truetenant_record,
 )
+from shadow_orbit.evaluation import evaluate_week_one_rules
 from shadow_orbit.normalization import normalize_fixture
 from shadow_orbit.validation import validate_fixture
-from shadow_orbit.evaluation import evaluate_week_one_rules
-
 
 # ── Fixture ─────────────────────────────────────────────────────────────────
 
@@ -305,7 +300,6 @@ def test_all_items_have_created_at(tt_normalized):
 @pytest.mark.local_private_data
 def test_all_items_have_tz_aware_timestamps(tt_normalized):
     """All timestamps must be timezone-aware (UTC or offset-aware)."""
-    from datetime import timezone
     for item in tt_normalized.work_items:
         if item.created_at:
             assert item.created_at.tzinfo is not None, (
@@ -358,7 +352,6 @@ def test_canonical_serialization_deterministic():
 def test_permutation_invariance():
     """Shuffling work_items in the fixture before normalization produces
     identical normalized output (sorted by key)."""
-    import hashlib
     fixture, _ = build_truetenant_fixture_document()
     
     # Permuted fixture
@@ -503,7 +496,7 @@ def test_mapping_frozen_before_evaluation():
 def test_evaluation_does_not_use_provider_specific_branch(tt_normalized, tt_evaluation):
     """The evaluator must process TrueTenant items through canonical WorkItem logic,
     not through JiraIssueState or GitHubPullRequestState specific branches."""
-    matches, suppressed = tt_evaluation
+    matches, _suppressed = tt_evaluation
     
     # All matched items must be WorkItem instances (not JiraIssueState etc.)
     from shadow_orbit.types import WorkItem

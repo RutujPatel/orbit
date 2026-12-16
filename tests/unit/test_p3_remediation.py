@@ -9,9 +9,10 @@ Covers:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from pathlib import Path
 import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -20,9 +21,6 @@ if str(_REPO_ROOT) not in sys.path:
 
 from shadow_orbit.temporal import completed_during_period, completion_time
 from shadow_orbit.types import Change, ReviewPeriod, WorkItem
-
-UTC = timezone.utc
-
 
 # ============================================================================
 # P3-01: Reopen-Cycle Completion Timestamp Semantics
@@ -239,6 +237,7 @@ class TestP302PostCutoffRecordHandling:
         messy artifact must not crash with ValueError('end must not precede start').
         """
         import copy
+
         from shadow_orbit.messy_acceptance import build_messy_week_one_artifact
         from shadow_orbit.normalization import normalize_fixture
         from shadow_orbit.validation import validate_fixture
@@ -259,6 +258,7 @@ class TestP302PostCutoffRecordHandling:
     ):
         """A record updated in the future relative to the source cutoff is not stale."""
         import copy
+
         from shadow_orbit.messy_acceptance import build_messy_week_one_artifact
         from shadow_orbit.normalization import normalize_fixture
         from shadow_orbit.validation import validate_fixture
@@ -308,6 +308,7 @@ class TestP303BooleanPrimitiveTypeSafety:
     ):
         """String 'false' for history_complete must be quarantined, not coerced to True."""
         import copy
+
         from shadow_orbit.validation import validate_fixture
 
         doc = copy.deepcopy(clean_week_one_document)
@@ -326,6 +327,7 @@ class TestP303BooleanPrimitiveTypeSafety:
     ):
         """String 'true' for history_complete must be quarantined."""
         import copy
+
         from shadow_orbit.validation import validate_fixture
 
         doc = copy.deepcopy(clean_week_one_document)
@@ -343,6 +345,7 @@ class TestP303BooleanPrimitiveTypeSafety:
     ):
         """Integers 1 and 0 for history_complete must be quarantined."""
         import copy
+
         from shadow_orbit.validation import validate_fixture
 
         for val in (1, 0):
@@ -361,6 +364,7 @@ class TestP303BooleanPrimitiveTypeSafety:
     ):
         """Genuine booleans True and False must be accepted without quarantine."""
         import copy
+
         from shadow_orbit.validation import validate_fixture
 
         for val in (True, False):
@@ -378,6 +382,7 @@ class TestP303BooleanPrimitiveTypeSafety:
     ):
         """Adversarial values (None, empty string, list, dict) for history_complete must be quarantined."""
         import copy
+
         from shadow_orbit.validation import validate_fixture
 
         for bad_val in (None, "", [], {}):
@@ -396,6 +401,7 @@ class TestP303BooleanPrimitiveTypeSafety:
     ):
         """Integer 1 or string 'true' for planned_at_period_start must be quarantined."""
         import copy
+
         from shadow_orbit.validation import validate_fixture
 
         for bad_val in (1, 0, "true", "false"):
@@ -422,6 +428,7 @@ class TestP304ChronologicalCoherence:
     ):
         """A record where updated_at < created_at must be quarantined with CHRONOLOGICAL_INCOHERENCE."""
         import copy
+
         from shadow_orbit.validation import validate_fixture
 
         doc = copy.deepcopy(clean_week_one_document)
@@ -441,6 +448,7 @@ class TestP304ChronologicalCoherence:
     ):
         """A record where updated_at == created_at must be accepted."""
         import copy
+
         from shadow_orbit.validation import validate_fixture
 
         doc = copy.deepcopy(clean_week_one_document)
@@ -458,6 +466,7 @@ class TestP304ChronologicalCoherence:
     ):
         """Standard record with updated_at > created_at is accepted."""
         import copy
+
         from shadow_orbit.validation import validate_fixture
 
         doc = copy.deepcopy(clean_week_one_document)
@@ -475,6 +484,7 @@ class TestP304ChronologicalCoherence:
     ):
         """Even a 1-microsecond backward timestamp must be quarantined."""
         import copy
+
         from shadow_orbit.validation import validate_fixture
 
         doc = copy.deepcopy(clean_week_one_document)
@@ -493,6 +503,7 @@ class TestP304ChronologicalCoherence:
     ):
         """Chronological comparison must be normalized across differing timezone offsets."""
         import copy
+
         from shadow_orbit.validation import validate_fixture
 
         # 12:00:00+05:30 is 06:30:00 UTC.
@@ -526,7 +537,10 @@ class TestP308ActiveMutationGuard:
 
     def test_jira_write_attempt_raises_fatal_guard_violation(self):
         """Any attempt to mutate Jira resources through the guard must raise SecurityViolationError."""
-        from qualification.mahout.runner import ReadOnlyJiraGuard, SecurityViolationError
+        from qualification.mahout.runner import (
+            ReadOnlyJiraGuard,
+            SecurityViolationError,
+        )
 
         guard = ReadOnlyJiraGuard()
         with pytest.raises(SecurityViolationError, match="unauthorized Jira mutation"):
@@ -536,7 +550,10 @@ class TestP308ActiveMutationGuard:
 
     def test_jira_configuration_write_attempt_raises_fatal_guard_violation(self):
         """Any attempt to mutate Jira configuration through the guard must raise SecurityViolationError."""
-        from qualification.mahout.runner import ReadOnlyJiraGuard, SecurityViolationError
+        from qualification.mahout.runner import (
+            ReadOnlyJiraGuard,
+            SecurityViolationError,
+        )
 
         guard = ReadOnlyJiraGuard()
         with pytest.raises(SecurityViolationError, match="unauthorized Jira configuration mutation"):

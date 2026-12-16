@@ -32,14 +32,11 @@ F25: No Week-One evaluator behavior change (Mahout invariants preserved)
 
 from __future__ import annotations
 
-from copy import deepcopy
-from datetime import datetime, timezone
-from typing import Any
+from datetime import UTC, datetime
 
 import pytest
 
 from shadow_orbit.cross_system_fusion import (
-    CrossSystemFusionResult,
     correlate_cross_system_evidence,
 )
 from shadow_orbit.evaluation import evaluate_week_one_rules
@@ -57,30 +54,21 @@ from shadow_orbit.evidence_types import (
     GitHubCommitState,
     GitHubPullRequestState,
     GitHubRepositoryState,
-    GitHubReviewState,
     JiraIssueState,
     ObservationContext,
     ProvenanceRef,
-    QualityIssue,
     SourceInstance,
-    UnresolvedReference,
     serialize_evidence_bundle,
 )
 from shadow_orbit.fixture_io import load_fixture
 from shadow_orbit.github_mentions import (
     MentionLexicalPolicy,
-    resolve_github_jira_mentions,
 )
 from shadow_orbit.github_normalization import (
     NormalizedGitHubFixture,
-    normalize_github_fixture,
 )
-from shadow_orbit.github_relationships import resolve_github_relationships
-from shadow_orbit.github_validation import validate_github_fixture
-from shadow_orbit.jira_evidence_adapter import adapt_jira_evidence
 from shadow_orbit.normalization import normalize_fixture as normalize_jira_fixture
 from shadow_orbit.validation import validate_fixture as validate_jira_fixture
-
 
 # ── Shared Test Constants and Helper Builders ─────────────────────────
 
@@ -91,11 +79,11 @@ GITHUB_SOURCE_2 = SourceInstance(source_kind="github", instance_id="github.com/o
 POLICY_PLAT = MentionLexicalPolicy(frozenset({"PLAT"}))
 POLICY_MULTI = MentionLexicalPolicy(frozenset({"PLAT", "CORE"}))
 
-T_JAN_01 = datetime(2026, 1, 1, 10, 0, 0, tzinfo=timezone.utc)
-T_JAN_05 = datetime(2026, 1, 5, 10, 0, 0, tzinfo=timezone.utc)
-T_JAN_10 = datetime(2026, 1, 10, 10, 0, 0, tzinfo=timezone.utc)
-T_JAN_15 = datetime(2026, 1, 15, 10, 0, 0, tzinfo=timezone.utc)
-T_JAN_20 = datetime(2026, 1, 20, 10, 0, 0, tzinfo=timezone.utc)
+T_JAN_01 = datetime(2026, 1, 1, 10, 0, 0, tzinfo=UTC)
+T_JAN_05 = datetime(2026, 1, 5, 10, 0, 0, tzinfo=UTC)
+T_JAN_10 = datetime(2026, 1, 10, 10, 0, 0, tzinfo=UTC)
+T_JAN_15 = datetime(2026, 1, 15, 10, 0, 0, tzinfo=UTC)
+T_JAN_20 = datetime(2026, 1, 20, 10, 0, 0, tzinfo=UTC)
 
 
 def make_jira_obs(
@@ -520,7 +508,7 @@ class TestWave3AdversarialFusion:
     def test_f09_github_activity_after_source_cutoff_stale(self):
         """F09: Activity after source cutoff is flagged as temporal invalidity by bundle validator."""
         # Fixture with commit timestamp postdating cutoff
-        cutoff = datetime(2026, 1, 4, 0, 0, 0, tzinfo=timezone.utc)
+        cutoff = datetime(2026, 1, 4, 0, 0, 0, tzinfo=UTC)
         ctx = ObservationContext(
             observation_id="obs-gh-1",
             source_instance=GITHUB_SOURCE,

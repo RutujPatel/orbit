@@ -3,29 +3,24 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+
 import pytest
-from datetime import datetime, timezone
 
 from qualification.config import (
-    GoGreenJiraConfig,
-    FROZEN_ALLOWLIST_PATH,
-    FROZEN_ALLOWLIST_SHA256,
     FROZEN_ALLOWLIST_COUNT,
+    FROZEN_ALLOWLIST_PATH,
+    GoGreenJiraConfig,
     create_populated_qualification_identity,
 )
 from qualification.policy import (
     canonical_record_hash,
-    redact_sensitive_text,
-    sanitize_source_excerpt,
 )
 from qualification.projection.jira_projection import (
     generate_jira_fixture_id,
     load_frozen_allowlist,
     parse_source_datetime_to_iso,
     project_single_work_item,
-    project_gogreen_jira,
 )
-from shadow_orbit.validation import validate_fixture
 
 
 def test_deterministic_fixture_id():
