@@ -39,7 +39,7 @@ jobs:
           python -m pip install -e ".[test,qualification]" ruff
 
       - name: Run offline pytest suite
-        run: pytest -q
+        run: pytest -q -m "not external_network and not local_private_data"
 
       - name: Run scoped ruff check on changed Python files
         shell: bash

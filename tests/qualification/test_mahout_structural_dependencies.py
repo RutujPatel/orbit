@@ -31,6 +31,7 @@ from qualification.mahout.structural_dependencies import (
 from qualification.policy import compute_sha256_file
 
 
+@pytest.mark.local_private_data
 def test_structural_dependency_allowlist_invariants() -> None:
     """Verifies set inclusion, cardinality, and hash preservation of allowlists."""
     assert PRIMARY_ALLOWLIST_PATH.exists()
@@ -72,6 +73,7 @@ def test_structural_dependency_allowlist_invariants() -> None:
     assert k412 == sorted(k412, key=key_num)
 
 
+@pytest.mark.local_private_data
 def test_structural_dependency_manifest_schema_and_roles() -> None:
     """Verifies that the structural dependency manifest strictly follows governance schema."""
     assert STRUCTURAL_DEP_MANIFEST_PATH.exists()
@@ -109,6 +111,7 @@ def test_structural_dependency_manifest_schema_and_roles() -> None:
         assert d["whether_the_parent_itself_was_part_of_the_original_400"] is False
 
 
+@pytest.mark.local_private_data
 def test_downstream_manifest_role_distinction() -> None:
     """Verifies that downstream seed manifest explicitly distinguishes primary_seed vs structural_dependency."""
     assert DESTINATION_410_MANIFEST_PATH.exists()
@@ -142,6 +145,7 @@ def test_downstream_manifest_role_distinction() -> None:
         assert "dependent_subtasks" in it["metadata"]
 
 
+@pytest.mark.local_private_data
 def test_subtask_parent_coverage_and_census() -> None:
     """Verifies that parent relationships for all 31 selected subtasks reconcile with audit findings."""
     assert SUBTASK_AUDIT_PATH.exists()

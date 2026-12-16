@@ -50,6 +50,8 @@ from shadow_orbit.jira_evidence_adapter import adapt_jira_evidence
 from shadow_orbit.evidence_types import SourceInstance
 from shadow_orbit.evidence_assembly import assemble_evidence_bundle, validate_evidence_bundle
 
+pytestmark = pytest.mark.local_private_data
+
 
 # ── 1. Provenance and Source Manifest ─────────────────────────────────────────
 

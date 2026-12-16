@@ -138,6 +138,7 @@ def test_mapping_is_deterministic():
     assert all(r == results[0] for r in results), "Mapping is not deterministic"
 
 
+@pytest.mark.local_private_data
 def test_mapping_does_not_change_after_evaluation(tt_evaluation):
     """Running the evaluator must not change the mapping."""
     # Evaluator has run; mapping must remain unchanged
@@ -166,6 +167,7 @@ def test_unmapped_statuses_map_to_unknown():
         )
 
 
+@pytest.mark.local_private_data
 def test_unknown_statuses_produce_data_quality_conditions(tt_normalized):
     """Each unknown-mapped status must produce an UNKNOWN_STATUS condition."""
     unknown_issue_keys = {
@@ -184,6 +186,7 @@ def test_unknown_statuses_produce_data_quality_conditions(tt_normalized):
     )
 
 
+@pytest.mark.local_private_data
 def test_unknown_count_matches_source_distribution(tt_normalized):
     """33 issues have unknown-mapped final statuses (12+11+8+2 = Ready For QA + 
     Approved + Awaiting Approval + QA Passed)."""
@@ -198,6 +201,7 @@ def test_unknown_count_matches_source_distribution(tt_normalized):
 
 # ── Test 4: Ambiguous statuses are preserved as uncertainty ─────────────────
 
+@pytest.mark.local_private_data
 def test_ambiguous_source_status_preserved_in_work_item(tt_normalized):
     """Items with unknown canonical status must retain their original source_status."""
     for item in tt_normalized.work_items:
@@ -215,6 +219,7 @@ def test_ambiguous_source_status_preserved_in_work_item(tt_normalized):
 
 # ── Test 5: Changelog ordering is deterministic ─────────────────────────────
 
+@pytest.mark.local_private_data
 def test_changelog_ordering_deterministic():
     """Two calls to load_truetenant_changelog must produce identical ordering."""
     cl1 = load_truetenant_changelog()
@@ -227,6 +232,7 @@ def test_changelog_ordering_deterministic():
         assert h1 == h2, f"Changelog order differs for issue_id={issue_id}"
 
 
+@pytest.mark.local_private_data
 def test_changes_sorted_in_work_items(tt_normalized):
     """Each work item's changes tuple must be sorted by (changed_at, field, from, to)."""
     for item in tt_normalized.work_items:
@@ -245,6 +251,7 @@ def test_changes_sorted_in_work_items(tt_normalized):
 ZERO_HISTORY_KEYS = {"TT-38", "TT-41", "TT-46"}
 
 
+@pytest.mark.local_private_data
 def test_zero_history_issues_have_no_changes(tt_normalized):
     """TT-38, TT-41, TT-46 have zero changelog entries — changes tuple must be empty."""
     for item in tt_normalized.work_items:
@@ -255,6 +262,7 @@ def test_zero_history_issues_have_no_changes(tt_normalized):
             )
 
 
+@pytest.mark.local_private_data
 def test_zero_history_issues_are_history_complete(tt_normalized):
     """Zero-history issues are NOT partial-history — they were confirmed returned
     with empty changelog (pagination_complete=True). history_complete must be True."""
@@ -266,6 +274,7 @@ def test_zero_history_issues_are_history_complete(tt_normalized):
             )
 
 
+@pytest.mark.local_private_data
 def test_no_partial_history_conditions(tt_normalized):
     """TrueTenant extraction was pagination_complete=True — no PARTIAL_HISTORY conditions."""
     partial = [
@@ -279,18 +288,21 @@ def test_no_partial_history_conditions(tt_normalized):
 
 # ── Test 7: Provenance resolves ──────────────────────────────────────────────
 
+@pytest.mark.local_private_data
 def test_all_items_have_source_id(tt_normalized):
     """All normalized work items must have a non-empty source_id."""
     for item in tt_normalized.work_items:
         assert item.source_id, f"{item.key}: source_id is empty or None"
 
 
+@pytest.mark.local_private_data
 def test_all_items_have_created_at(tt_normalized):
     """All work items must have a non-None created_at."""
     for item in tt_normalized.work_items:
         assert item.created_at is not None, f"{item.key}: created_at is None"
 
 
+@pytest.mark.local_private_data
 def test_all_items_have_tz_aware_timestamps(tt_normalized):
     """All timestamps must be timezone-aware (UTC or offset-aware)."""
     from datetime import timezone
@@ -309,6 +321,7 @@ def test_all_items_have_tz_aware_timestamps(tt_normalized):
             )
 
 
+@pytest.mark.local_private_data
 def test_all_items_key_prefix_tt(tt_normalized):
     """All work items must have TT- prefixed keys."""
     for item in tt_normalized.work_items:
@@ -319,6 +332,7 @@ def test_all_items_key_prefix_tt(tt_normalized):
 
 # ── Test 8: Canonical serialization is deterministic ────────────────────────
 
+@pytest.mark.local_private_data
 def test_canonical_serialization_deterministic():
     """Two calls to build_truetenant_fixture_document must produce identical JSON."""
     import hashlib
@@ -340,6 +354,7 @@ def test_canonical_serialization_deterministic():
 
 # ── Test 9: Permutation invariance ───────────────────────────────────────────
 
+@pytest.mark.local_private_data
 def test_permutation_invariance():
     """Shuffling work_items in the fixture before normalization produces
     identical normalized output (sorted by key)."""
@@ -420,6 +435,7 @@ def test_no_jira_normalization_import():
 
 # ── Test 11: Finding IDs are deterministic ───────────────────────────────────
 
+@pytest.mark.local_private_data
 def test_finding_ids_deterministic():
     """Two independent evaluations must produce identical finding subject_keys and rule_keys."""
     fixture, _ = build_truetenant_fixture_document()
@@ -449,6 +465,7 @@ def test_finding_ids_deterministic():
 
 # ── Test 12: Mapping cannot be influenced by evaluator output ───────────────
 
+@pytest.mark.local_private_data
 def test_mapping_frozen_before_evaluation():
     """The mapping table in the fixture must match the frozen contract exactly.
     This verifies that the adapter's mapping was not tuned based on evaluation output.
@@ -482,6 +499,7 @@ def test_mapping_frozen_before_evaluation():
 
 # ── Test 13: No Jira/GitHub-specific evaluator branch ────────────────────────
 
+@pytest.mark.local_private_data
 def test_evaluation_does_not_use_provider_specific_branch(tt_normalized, tt_evaluation):
     """The evaluator must process TrueTenant items through canonical WorkItem logic,
     not through JiraIssueState or GitHubPullRequestState specific branches."""
@@ -504,6 +522,7 @@ def test_evaluation_does_not_use_provider_specific_branch(tt_normalized, tt_eval
 
 # ── Test 14: Core corpus invariants ──────────────────────────────────────────
 
+@pytest.mark.local_private_data
 def test_corpus_size(tt_normalized):
     """Exactly 112 issues must be accepted."""
     assert len(tt_normalized.work_items) == 112, (
@@ -511,6 +530,7 @@ def test_corpus_size(tt_normalized):
     )
 
 
+@pytest.mark.local_private_data
 def test_no_quarantine(tt_quarantine):
     """All 112 issues must project successfully — 0 quarantined."""
     assert tt_quarantine == [], (
@@ -518,6 +538,7 @@ def test_no_quarantine(tt_quarantine):
     )
 
 
+@pytest.mark.local_private_data
 def test_canonical_status_distribution(tt_normalized):
     """Canonical status distribution must match the pre-computed expected counts.
     done=56, todo=19, unknown=33, in_progress=4, blocked=0.
@@ -532,6 +553,7 @@ def test_canonical_status_distribution(tt_normalized):
     assert dist["blocked"] == 0, f"Expected 0 'blocked' items, got {dist['blocked']}"
 
 
+@pytest.mark.local_private_data
 def test_stalled_work_finding_is_dev_in_progress(tt_evaluation, tt_normalized):
     """The single STALLED_WORK finding must be for TT-2 with source_status='Dev In Progress'."""
     matches, _ = tt_evaluation
@@ -552,6 +574,7 @@ def test_stalled_work_finding_is_dev_in_progress(tt_evaluation, tt_normalized):
     )
 
 
+@pytest.mark.local_private_data
 def test_unknown_status_issues_are_not_evaluated(tt_evaluation, tt_normalized):
     """Issues with unknown status category must not trigger evaluation rules
     (they are suppressed or not evaluated at all — the evaluator skips non-matching categories)."""

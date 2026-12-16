@@ -60,6 +60,8 @@ from qualification.extraction.jira_extractor import (
     save_gate2_raw_artifacts,
 )
 
+pytestmark = pytest.mark.local_private_data
+
 
 # ── 1. Synthetic Capture Cannot Be Verified Live REST ────────────────────────
 

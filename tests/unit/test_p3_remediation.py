@@ -544,6 +544,7 @@ class TestP308ActiveMutationGuard:
 
         assert guard.configuration_mutations_attempted == 1
 
+    @pytest.mark.local_private_data
     def test_runner_verifies_zero_mutations_dynamically(self):
         """The qualification runner must execute with active guard and record 0 mutations dynamically."""
         from qualification.mahout.runner import run_mahout_qualification

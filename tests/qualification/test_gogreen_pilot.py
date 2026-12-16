@@ -40,6 +40,7 @@ from shadow_orbit.evidence_types import SourceInstance
 from shadow_orbit.evidence_assembly import assemble_evidence_bundle, validate_evidence_bundle
 
 
+@pytest.mark.local_private_data
 def test_gogreen_source_manifest_path_b_provenance():
     """Verify source manifest explicitly establishes Path B and cryptographic locks for retained artifacts."""
     if not SOURCE_MANIFEST_PATH.exists():
@@ -67,6 +68,7 @@ def test_gogreen_source_manifest_path_b_provenance():
     assert retained["historical_reference_fixture"]["sha256"] == REFERENCE_FIXTURE_SHA256
 
 
+@pytest.mark.local_private_data
 def test_gogreen_historical_reference_fixture_verification_and_pipeline():
     """Verify historical reference fixture against frozen CSE contracts while labeling it strictly reference evidence."""
     if not REFERENCE_FIXTURE_PATH.exists():
@@ -148,6 +150,7 @@ def test_gogreen_historical_reference_fixture_verification_and_pipeline():
     assert len(bundle.observations) == 115
 
 
+@pytest.mark.local_private_data
 def test_gogreen_csv_export_projection_and_unsupplied_history():
     """Verify retained Jira CSV export with strict boundary, uniqueness, and unsupplied history assertions."""
     csv_file = CSV_SOURCE_PATH if CSV_SOURCE_PATH.exists() else WORKSPACE_CSV_PATH
@@ -229,6 +232,7 @@ def test_gogreen_raw_rest_capture_fail_closed_when_missing():
         )
 
 
+@pytest.mark.local_private_data
 def test_qualification_identity_dynamic_verification_fails_closed_on_tampering(tmp_path):
     """Verify that verify_and_compute_dataset_hashes fails closed on missing or tampered artifacts."""
     # 1. Missing file fails closed with FileNotFoundError

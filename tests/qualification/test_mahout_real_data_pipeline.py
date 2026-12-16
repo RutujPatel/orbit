@@ -88,6 +88,8 @@ from shadow_orbit.temporal import (
 from shadow_orbit.types import ReviewPeriod, SuppressedEvaluation
 from shadow_orbit.validation import validate_fixture
 
+pytestmark = pytest.mark.local_private_data
+
 
 # ── Shared Test Fixtures ──────────────────────────────────────────────
 

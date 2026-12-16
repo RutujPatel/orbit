@@ -1039,6 +1039,7 @@ class TestWave3AdversarialFusion:
         issues = validate_evidence_bundle(bundle)
         assert issues == ()
 
+    @pytest.mark.local_private_data
     def test_f25_no_week_one_evaluator_behavior_change(self):
         """F25: Week-One legacy rules evaluator produces 100% identical outputs and zero mutations."""
         # 1. Clean week 1 baseline evaluation
