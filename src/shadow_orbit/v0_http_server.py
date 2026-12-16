@@ -27,6 +27,7 @@ from shadow_orbit.v0_auth import (
     _UNSET,
     DEFAULT_AUDIT_LIMIT,
     MAX_AUDIT_LIMIT,
+    TOKEN_PREFIX,
     VALID_ROLES,
     AuthConflictError,
     AuthIntegrityError,
@@ -1921,7 +1922,7 @@ class _OrbitHandler(BaseHTTPRequestHandler):
         return response
 
     def _contains_credential(self, value: str) -> bool:
-        if ACCESS_TOKEN_PREFIX in value or REFRESH_TOKEN_PREFIX in value:
+        if TOKEN_PREFIX in value or ACCESS_TOKEN_PREFIX in value or REFRESH_TOKEN_PREFIX in value:
             return True
         if self._request_token and self._request_token in value:
             return True

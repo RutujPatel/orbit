@@ -395,3 +395,10 @@ python3 scripts/orbit_users.py --store-dir "$ORBIT_PILOT_DIR/store" \
 python3 scripts/orbit_users.py --store-dir "$ORBIT_PILOT_DIR/store" \
   revoke-grants --org "$ORBIT_PILOT_ORG" --principal-id alice
 ```
+
+## 10. Web Executive Workspace (`/app`) and MCP Apps (`ui://`)
+
+When `ORBIT_OAUTH_ISSUER` is configured (section 9), the server also exposes the zero-dependency **Web Executive Workspace** at `<issuer>/app` (with sign-in at `<issuer>/app/login`, reusing the same `__Host-orbit_session` cookie and `LocalAuthStore` passwords—no Bearer tokens in browser storage). When `ORBIT_OAUTH_ISSUER` is unset, all `/app` and `/app/api/*` routes return `404`.
+
+- **Views:** Projects & latest brief, Period Diff, Finding Evidence drawer, two-step `S-005` human-confirmed Decisions/Commitments/Dispositions (`review_manager` / `org_admin`; hidden in UI and rejected `403` server-side for `viewer`), and Team & Project Sharing (`org_admin` only; one-time created/rotated `orb_v1.` tokens appear only in an ephemeral copy modal).
+- **MCP Apps inline cards (SEP-1865):** Both `stdio` and HTTP `/mcp` advertise `resources/list` and `resources/read` for 3 strictly static, zero-network read-only templates (`ui://orbit/brief`, `ui://orbit/diff`, `ui://orbit/evidence`, MIME `text/html;profile=mcp-app`), linked via `_meta.ui.resourceUri` on `get_review_summary`, `compare_review_periods`, and `get_finding_evidence`. CLI/TUI hosts keep receiving the existing JSON/Markdown tool payloads unchanged. *(The `orbit-plugin/` package remains at version `0.2.0` pending a dedicated `0.3.0` release cut.)*
