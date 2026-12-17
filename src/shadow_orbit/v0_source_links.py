@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -14,9 +15,9 @@ _SHA = re.compile(r"[a-fA-F0-9]{7,64}")
 _DISALLOWED_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".arpa", ".home")
 
 
-def validate_jira_browse_base_url(value: Any) -> str:
-    """Validate and normalize a display-only HTTPS Jira browse base URL (S-033)."""
-    if not isinstance(value, str) or not value:
+@lru_cache(maxsize=256)
+def _validate_jira_browse_base_url_str(value: str) -> str:
+    if not value:
         raise ValueError("jira_browse_base_url must be a non-empty string.")
     if any(ch.isspace() or ord(ch) < 32 for ch in value):
         raise ValueError("jira_browse_base_url must not contain whitespace or control characters.")
@@ -58,6 +59,13 @@ def validate_jira_browse_base_url(value: Any) -> str:
         if any(seg in {".", ".."} or "%" in seg for seg in segments):
             raise ValueError("jira_browse_base_url path contains unsafe segments.")
     return f"https://{host_lower}{clean_path}"
+
+
+def validate_jira_browse_base_url(value: Any) -> str:
+    """Validate and normalize a display-only HTTPS Jira browse base URL (S-033)."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("jira_browse_base_url must be a non-empty string.")
+    return _validate_jira_browse_base_url_str(value)
 
 
 def jira_browse_url(

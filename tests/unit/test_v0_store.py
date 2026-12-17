@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -209,3 +210,57 @@ def test_toolkit_freshness_metadata_and_fresh_bypass_across_all_read_tools(tmp_p
     # Non-boolean fresh rejected with INVALID_INPUT.
     bad = toolkit.get_review_summary("acme-org", "CORE", "2026-W10", fresh="yes")  # type: ignore[arg-type]
     assert bad["ok"] is False and bad["error"]["code"] == "INVALID_INPUT"
+
+
+def test_cached_snapshot_remains_byte_identical_after_read_tools_and_caller_mutations(
+    tmp_path: Path,
+) -> None:
+    store = LocalOrbitStore(tmp_path / "store")
+    _seed_snapshot(store, project_key="CORE", review_label="2026-W09", cutoff_at="2026-03-02T00:00:00Z")
+    _seed_snapshot(store, project_key="CORE", review_label="2026-W10", cutoff_at="2026-03-09T00:00:00Z")
+
+    # Baseline canonical SHA-256 of cached envelopes before read tool calls
+    snap_w09_before, _ = store.load_review_snapshot_with_meta("acme-org", "CORE", "2026-W09")
+    snap_w10_before, _ = store.load_review_snapshot_with_meta("acme-org", "CORE", "2026-W10")
+    canonical_w09_before = json.dumps(snap_w09_before, sort_keys=True, separators=(",", ":"))
+    canonical_w10_before = json.dumps(snap_w10_before, sort_keys=True, separators=(",", ":"))
+
+    # Default copy_envelope=True isolates callers from the cached envelope
+    snap_w10_before["projection"]["review"]["label"] = "MUTATED"
+    snap_w10_reload, meta_reload = store.load_review_snapshot_with_meta("acme-org", "CORE", "2026-W10")
+    assert meta_reload.served_from_cache is True
+    assert snap_w10_reload["projection"]["review"]["label"] == "2026-W10"
+
+    toolkit = OrbitV0Toolkit(store, default_organization_key="acme-org")
+    summary = toolkit.get_review_summary("acme-org", "CORE", "2026-W10")["data"]
+    summary["review"]["label"] = "MUTATED"
+    if summary["finding_summaries"]:
+        summary["finding_summaries"][0]["subject"] = "MUTATED"
+
+    diff = toolkit.compare_review_periods("acme-org", "CORE", "2026-W09", "2026-W10")["data"]
+    for bucket in ("newly_appeared_findings", "persisting_findings", "resolved_findings"):
+        if diff[bucket]:
+            diff[bucket][0]["rules"].append("MUTATED")
+
+    inv = toolkit.investigate_delivery_question(
+        "acme-org", "CORE", "2026-W10", include_provenance=True,
+    )["data"]
+    if inv["work_items"]:
+        inv["work_items"][0]["key"] = "MUTATED"
+
+    if summary["finding_summaries"]:
+        fid = summary["finding_summaries"][0]["finding_id"]
+        ev = toolkit.get_finding_evidence("acme-org", "CORE", "2026-W10", fid)["data"]
+        ev["finding"]["finding_id"] = "MUTATED"
+        if ev["live_dereference"] and isinstance(ev["live_dereference"][0].get("record"), dict):
+            ev["live_dereference"][0]["record"]["status"] = "MUTATED"
+
+    snap_w09_after, meta_w09_after = store.load_review_snapshot_with_meta(
+        "acme-org", "CORE", "2026-W09", copy_envelope=False,
+    )
+    snap_w10_after, meta_w10_after = store.load_review_snapshot_with_meta(
+        "acme-org", "CORE", "2026-W10", copy_envelope=False,
+    )
+    assert meta_w09_after.served_from_cache is True and meta_w10_after.served_from_cache is True
+    assert json.dumps(snap_w09_after, sort_keys=True, separators=(",", ":")) == canonical_w09_before
+    assert json.dumps(snap_w10_after, sort_keys=True, separators=(",", ":")) == canonical_w10_before

@@ -6,6 +6,7 @@ idempotent write tools over `LocalOrbitStore`.
 
 from __future__ import annotations
 
+import copy
 from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -1237,11 +1238,24 @@ class OrbitV0Toolkit:
         review_label: str,
         *,
         fresh: bool = False,
+        copy_envelope: bool = True,
     ) -> tuple[dict[str, Any], SnapshotReadMeta]:
         if hasattr(self._store, "load_review_snapshot_with_meta"):
-            return self._store.load_review_snapshot_with_meta(
-                organization_key, project_key, review_label, bypass_cache=fresh,
-            )
+            try:
+                return self._store.load_review_snapshot_with_meta(
+                    organization_key,
+                    project_key,
+                    review_label,
+                    bypass_cache=fresh,
+                    copy_envelope=copy_envelope,
+                )
+            except TypeError:
+                return self._store.load_review_snapshot_with_meta(
+                    organization_key,
+                    project_key,
+                    review_label,
+                    bypass_cache=fresh,
+                )
         snap = self._store.load_review_snapshot(organization_key, project_key, review_label)
         return snap, SnapshotReadMeta(verified_at=_utc_now_iso(), served_from_cache=False)
 
@@ -1251,6 +1265,7 @@ class OrbitV0Toolkit:
         review_label: str,
         *,
         fresh: bool = False,
+        copy_envelope: bool = True,
     ) -> tuple[dict[str, dict[str, Any]], dict[str, SnapshotReadMeta]]:
         """Load snapshots strictly within a single `organization_key` for `review_label` (S-033)."""
         org = validate_tenant_identifier(organization_key, "organization_key")
@@ -1260,7 +1275,7 @@ class OrbitV0Toolkit:
         for pk in self._store.list_projects(org):
             try:
                 snaps[pk], metas[pk] = self._load_snapshot_with_meta(
-                    org, pk, label, fresh=fresh,
+                    org, pk, label, fresh=fresh, copy_envelope=copy_envelope,
                 )
             except SnapshotNotFoundError:
                 continue
@@ -1825,7 +1840,10 @@ class OrbitV0Toolkit:
                 if row.get("due_at") is not None
             ]
         else:
-            populated_due_entries_all = list(limitations.get("populated_due_date_work_item_keys") or [])
+            populated_due_entries_all = [
+                dict(x) if isinstance(x, dict) else x
+                for x in (limitations.get("populated_due_date_work_item_keys") or [])
+            ]
         populated_due_true_total = max(
             len(populated_due_entries_all),
             int(limitations.get("populated_due_date_count") or 0),
@@ -1894,7 +1912,7 @@ class OrbitV0Toolkit:
             truncation = {}
 
         payload: dict[str, Any] = {
-            "review": proj["review"],
+            "review": dict(proj["review"]),
             "source_coverage": src_cov,
             "supporting_facts": compact_supporting_facts,
             "work_item_breakdowns": work_item_breakdowns,
@@ -2047,7 +2065,7 @@ class OrbitV0Toolkit:
         if _is_portfolio_project_key(project_key):
             try:
                 snaps, snap_metas = self._load_portfolio_snapshots_with_meta(
-                    organization_key, review_label, fresh=fresh,
+                    organization_key, review_label, fresh=fresh, copy_envelope=False,
                 )
             except Exception as exc:  # noqa: BLE001
                 return self._map_store_error(exc, organization_key=organization_key)
@@ -2275,7 +2293,7 @@ class OrbitV0Toolkit:
 
         try:
             snap, snap_meta = self._load_snapshot_with_meta(
-                organization_key, project_key, review_label, fresh=fresh,
+                organization_key, project_key, review_label, fresh=fresh, copy_envelope=False,
             )
             siblings = [
                 p
@@ -2320,7 +2338,11 @@ class OrbitV0Toolkit:
             return _err("INVALID_INPUT", "finding_id must be a non-empty string.")
         try:
             snap, snap_meta = self._load_snapshot_with_meta(
-                organization_key, project_key, review_label, fresh=fresh,
+                organization_key,
+                project_key,
+                review_label,
+                fresh=fresh,
+                copy_envelope=False,
             )
         except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
@@ -2349,7 +2371,7 @@ class OrbitV0Toolkit:
                         "record_locator": f"work_items[{f['subject_key']}]",
                         "status": dres.status,
                         "error_message": dres.error_message,
-                        "record": dres.record,
+                        "record": copy.deepcopy(dres.record),
                     }
                     if dres.status == "RESOLVED" and (url := _record_source_url(jira_doc, dres.record)):
                         deref["source_url"] = url
@@ -2357,7 +2379,7 @@ class OrbitV0Toolkit:
                 return _ok(
                     {
                         "track": "A",
-                        "finding": f,
+                        "finding": copy.deepcopy(f),
                         "live_dereference": live_deref,
                         "freshness": freshness,
                     }
@@ -2414,8 +2436,8 @@ class OrbitV0Toolkit:
                         "source_field_path": prov_dict.get("source_field_path"),
                         "status": dres.status,
                         "error_message": dres.error_message,
-                        "record": dres.record,
-                        "field_value": dres.field_value,
+                        "record": copy.deepcopy(dres.record),
+                        "field_value": copy.deepcopy(dres.field_value),
                     }
                     if dres.status == "RESOLVED" and (url := _record_source_url(fix_doc, dres.record, expected_ref)):
                         deref["source_url"] = url
@@ -2424,7 +2446,7 @@ class OrbitV0Toolkit:
                 return _ok(
                     {
                         "track": "B",
-                        "finding": f,
+                        "finding": copy.deepcopy(f),
                         "live_dereference": _deduplicate_live_dereference(live_deref),
                         "freshness": freshness,
                     }
@@ -2681,7 +2703,7 @@ class OrbitV0Toolkit:
                     "track": "A",
                     "finding_id": curr_a[key]["finding_id"],
                     "subject": curr_a[key]["subject_key"],
-                    "rules": curr_a[key]["rule_keys"],
+                    "rules": list(curr_a[key]["rule_keys"]),
                 }, curr_a[key]["finding_id"])
                 _attach_finding_urls(
                     row_new, track="A", jira_urls=curr_jira_urls, github_urls=curr_github_urls,
@@ -2693,7 +2715,7 @@ class OrbitV0Toolkit:
                     "track": "A",
                     "prior_finding_id": prior_a[key]["finding_id"],
                     "subject": prior_a[key]["subject_key"],
-                    "rules": prior_a[key]["rule_keys"],
+                    "rules": list(prior_a[key]["rule_keys"]),
                 }
                 _attach_finding_urls(
                     row_abs, track="A", jira_urls=merged_jira_urls, github_urls=merged_github_urls,
@@ -2706,7 +2728,7 @@ class OrbitV0Toolkit:
                     "prior_finding_id": prior_a[key]["finding_id"],
                     "current_finding_id": curr_a[key]["finding_id"],
                     "subject": curr_a[key]["subject_key"],
-                    "rules": curr_a[key]["rule_keys"],
+                    "rules": list(curr_a[key]["rule_keys"]),
                 }, prior_a[key]["finding_id"], curr_a[key]["finding_id"])
                 _attach_finding_urls(
                     row_per, track="A", jira_urls=curr_jira_urls, github_urls=curr_github_urls,
@@ -2721,7 +2743,7 @@ class OrbitV0Toolkit:
                     "track": "B",
                     "finding_id": fb["finding_id"],
                     "subject": fb["subject_ref"]["entity_id"],
-                    "subject_ref": fb["subject_ref"],
+                    "subject_ref": copy.deepcopy(fb["subject_ref"]),
                     "rules": [fb["rule_id"]],
                 }, fb["finding_id"])
                 _attach_finding_urls(
@@ -2737,7 +2759,7 @@ class OrbitV0Toolkit:
                     "track": "B",
                     "prior_finding_id": fb["finding_id"],
                     "subject": fb["subject_ref"]["entity_id"],
-                    "subject_ref": fb["subject_ref"],
+                    "subject_ref": copy.deepcopy(fb["subject_ref"]),
                     "rules": [fb["rule_id"]],
                 }
                 _attach_finding_urls(
@@ -2754,7 +2776,7 @@ class OrbitV0Toolkit:
                     "prior_finding_id": prior_b[key]["finding_id"],
                     "current_finding_id": fb["finding_id"],
                     "subject": fb["subject_ref"]["entity_id"],
-                    "subject_ref": fb["subject_ref"],
+                    "subject_ref": copy.deepcopy(fb["subject_ref"]),
                     "rules": [fb["rule_id"]],
                 }, prior_b[key]["finding_id"], fb["finding_id"])
                 _attach_finding_urls(
@@ -2901,10 +2923,10 @@ class OrbitV0Toolkit:
         if _is_portfolio_project_key(project_key):
             try:
                 prior_snaps, prior_metas = self._load_portfolio_snapshots_with_meta(
-                    organization_key, prior_review_label, fresh=fresh,
+                    organization_key, prior_review_label, fresh=fresh, copy_envelope=False,
                 )
                 curr_snaps, curr_metas = self._load_portfolio_snapshots_with_meta(
-                    organization_key, current_review_label, fresh=fresh,
+                    organization_key, current_review_label, fresh=fresh, copy_envelope=False,
                 )
             except Exception as exc:  # noqa: BLE001
                 return self._map_store_error(exc, organization_key=organization_key)
@@ -3032,10 +3054,10 @@ class OrbitV0Toolkit:
 
         try:
             prior_snap, prior_meta = self._load_snapshot_with_meta(
-                organization_key, project_key, prior_review_label, fresh=fresh,
+                organization_key, project_key, prior_review_label, fresh=fresh, copy_envelope=False,
             )
             current_snap, curr_meta = self._load_snapshot_with_meta(
-                organization_key, project_key, current_review_label, fresh=fresh,
+                organization_key, project_key, current_review_label, fresh=fresh, copy_envelope=False,
             )
             siblings = [
                 p
@@ -3818,7 +3840,7 @@ class OrbitV0Toolkit:
 
         def _compact_entry(entry: dict[str, Any], drop_keys: frozenset[str]) -> dict[str, Any]:
             if include_provenance:
-                return entry
+                return copy.deepcopy(entry)
             out: dict[str, Any] = {}
             for k, v in entry.items():
                 if k in drop_keys:
@@ -3833,6 +3855,8 @@ class OrbitV0Toolkit:
                     out[k] = "Unobserved in snapshot."
                 elif k == "deterministic_explanation" and isinstance(v, str) and " (Mentioned Jira key " in v and v.endswith("was not observed.)."):
                     out[k] = v.split(" (Mentioned Jira key ", 1)[0] + "."
+                elif isinstance(v, (dict, list)):
+                    out[k] = copy.deepcopy(v)
                 else:
                     out[k] = v
             if "observed_facts" in drop_keys:
@@ -3843,7 +3867,7 @@ class OrbitV0Toolkit:
 
         def _compact_code_entity(ce: dict[str, Any]) -> dict[str, Any]:
             if include_provenance:
-                return ce
+                return copy.deepcopy(ce)
             out: dict[str, Any] = {}
             for k, v in ce.items():
                 if v is None or (k == "linked_work_item_keys" and v == []):
@@ -3856,6 +3880,8 @@ class OrbitV0Toolkit:
                     out[k] = _bound_str(v, 160)
                 elif k == "message":
                     out[k] = _bound_str(v, 200)
+                elif isinstance(v, (dict, list)):
+                    out[k] = copy.deepcopy(v)
                 else:
                     out[k] = v
             return out
@@ -3865,7 +3891,7 @@ class OrbitV0Toolkit:
             meta = obs_lifecycle_meta.get(key, {})
             transitions = transitions_by_key.get(key)
             if include_provenance:
-                row = dict(item)
+                row = copy.deepcopy(item)
             else:
                 row = {}
                 for k in compact_work_item_keys:
@@ -3880,7 +3906,7 @@ class OrbitV0Toolkit:
                     row["assignee"] = assignee_val
                 if int(item.get("reopen_count") or 0) > 0 or had_reopen_cycle is True:
                     row["reopen_count"] = int(item.get("reopen_count") or 0)
-                    row["reopen_events"] = list(item.get("reopen_events") or [])
+                    row["reopen_events"] = [dict(ev) if isinstance(ev, dict) else ev for ev in (item.get("reopen_events") or [])]
                 if entity_filter or work_filter_active or has_pr_gov_filter:
                     if "linked_pr_count" in item:
                         row["linked_pr_count"] = item["linked_pr_count"]
@@ -3889,7 +3915,7 @@ class OrbitV0Toolkit:
                     if item.get("linked_repos"):
                         row["linked_repos"] = list(item["linked_repos"])
                     if item.get("cross_repo_or_alias_links"):
-                        row["cross_repo_or_alias_links"] = list(item["cross_repo_or_alias_links"])
+                        row["cross_repo_or_alias_links"] = [dict(cr) if isinstance(cr, dict) else cr for cr in item["cross_repo_or_alias_links"]]
             if include_project_key_tag and snap_project_key:
                 row["project_key"] = snap_project_key
             if url := jira_urls.get(key):
@@ -4041,14 +4067,14 @@ class OrbitV0Toolkit:
         try:
             if is_portfolio:
                 snaps_map, snap_metas_map = self._load_portfolio_snapshots_with_meta(
-                    organization_key, review_label, fresh=fresh,
+                    organization_key, review_label, fresh=fresh, copy_envelope=False,
                 )
                 ordered_pks = sorted(snaps_map)
                 snaps_ordered = [snaps_map[pk] for pk in ordered_pks]
                 snap_metas_ordered = [snap_metas_map[pk] for pk in ordered_pks]
             else:
                 single_snap, single_meta = self._load_snapshot_with_meta(
-                    organization_key, project_key, review_label, fresh=fresh,
+                    organization_key, project_key, review_label, fresh=fresh, copy_envelope=False,
                 )
                 snaps_ordered = [single_snap]
                 snap_metas_ordered = [single_meta]

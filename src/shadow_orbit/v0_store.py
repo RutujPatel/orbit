@@ -378,14 +378,17 @@ class SnapshotLRUCache:
         self,
         canonical_path: str,
         stat_key: tuple[int, int, int, int, int],
+        *,
+        copy_envelope: bool = True,
     ) -> tuple[dict[str, Any], str] | None:
-        """Return a deep-copied envelope and verified_at timestamp if stat metadata matches."""
+        """Return an envelope (deep-copied by default) and verified_at timestamp if stat matches."""
         with self._lock:
             hit = self._entries.get(canonical_path)
             if hit is None or hit[0] != stat_key:
                 return None
             self._entries.move_to_end(canonical_path)
-            return copy.deepcopy(hit[2]), hit[1]
+            envelope = copy.deepcopy(hit[2]) if copy_envelope else hit[2]
+            return envelope, hit[1]
 
     def put(
         self,
@@ -393,10 +396,13 @@ class SnapshotLRUCache:
         stat_key: tuple[int, int, int, int, int],
         verified_at: str,
         envelope: dict[str, Any],
+        *,
+        store_copy: bool = True,
     ) -> None:
         """Insert or overwrite a verified snapshot entry and evict least-recently-used."""
         with self._lock:
-            self._entries[canonical_path] = (stat_key, verified_at, copy.deepcopy(envelope))
+            stored = copy.deepcopy(envelope) if store_copy else envelope
+            self._entries[canonical_path] = (stat_key, verified_at, stored)
             self._entries.move_to_end(canonical_path)
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
@@ -757,10 +763,13 @@ class LocalOrbitStore:
         review_label: str,
         *,
         bypass_cache: bool = False,
+        copy_envelope: bool = True,
     ) -> tuple[dict[str, Any], SnapshotReadMeta]:
         """Load and verify a snapshot with LRU caching and tamper-safe stat checks."""
         if not isinstance(bypass_cache, bool):
             raise TypeError("bypass_cache must be a boolean.")
+        if not isinstance(copy_envelope, bool):
+            raise TypeError("copy_envelope must be a boolean.")
         org = validate_tenant_identifier(organization_key, "organization_key")
         proj = validate_tenant_identifier(project_key, "project_key")
         label = validate_tenant_identifier(review_label, "review_label")
@@ -805,7 +814,9 @@ class LocalOrbitStore:
                 )
             stat_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
             if not bypass_cache:
-                hit = self._snapshot_cache.get(canonical_path, stat_key)
+                hit = self._snapshot_cache.get(
+                    canonical_path, stat_key, copy_envelope=copy_envelope,
+                )
                 if hit is not None:
                     cached_envelope, cached_verified_at = hit
                     return cached_envelope, SnapshotReadMeta(
@@ -839,8 +850,11 @@ class LocalOrbitStore:
             self._snapshot_cache.invalidate(canonical_path)
             raise
         verified_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        self._snapshot_cache.put(canonical_path, stat_key, verified_at, verified)
-        return copy.deepcopy(verified), SnapshotReadMeta(
+        self._snapshot_cache.put(
+            canonical_path, stat_key, verified_at, verified, store_copy=False,
+        )
+        out_envelope = copy.deepcopy(verified) if copy_envelope else verified
+        return out_envelope, SnapshotReadMeta(
             verified_at=verified_at,
             served_from_cache=False,
         )
@@ -1593,7 +1607,11 @@ class LocalOrbitStore:
                 continue
             label = path.stem
             snap, meta = self.load_review_snapshot_with_meta(
-                organization_key, project_key, label, bypass_cache=bypass_cache,
+                organization_key,
+                project_key,
+                label,
+                bypass_cache=bypass_cache,
+                copy_envelope=False,
             )
             if not meta.served_from_cache:
                 all_cached = False
