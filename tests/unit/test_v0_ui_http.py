@@ -593,3 +593,91 @@ def test_app_same_origin_null_origin_and_referrer_policy(store: LocalOrbitStore)
         finally:
             server.shutdown()
             worker.join(timeout=5)
+
+
+def test_app_api_fresh_and_include_observational_params(store: LocalOrbitStore) -> None:
+    auth_store = LocalAuthStore(store.root_dir)
+    auth_store.bootstrap_admin("acme-org", "alice")
+    alice_pw = "alice-fresh-query-pass-123"
+    auth_store.set_member_password("acme-org", "alice", alice_pw, actor="alice")
+
+    cfg = HttpServerConfig(principals=(), allow_empty_principals=True, oauth_issuer="http://127.0.0.1:8080")
+    with create_server(store, cfg, port=0) as server:
+        issuer = f"http://127.0.0.1:{server.server_port}"
+        server.config = HttpServerConfig(principals=(), allow_empty_principals=True, oauth_issuer=issuer)
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        try:
+            _, lhdrs, lpage = _req(server.server_port, "GET", "/app/login")
+            pre_sid = _extract_cookie(lhdrs)
+            pre_csrf = _extract_hidden_csrf(lpage)
+            st, ok_hdrs, _ = _req(
+                server.server_port, "POST", "/app/login",
+                body=urlencode({
+                    "csrf_token": pre_csrf,
+                    "organization_key": "acme-org",
+                    "principal_id": "alice",
+                    "password": alice_pw,
+                }),
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": issuer,
+                    "Cookie": f"orbit_session={pre_sid}",
+                },
+            )
+            assert st == 303
+            sid = _extract_cookie(ok_hdrs)
+            hdrs = {"Cookie": f"orbit_session={sid}"}
+
+            # Warm cache then force fresh=1 on /app/api/brief
+            st, _, raw1 = _req(server.server_port, "GET", "/app/api/brief?project_key=CORE", headers=hdrs)
+            assert st == 200 and json.loads(raw1)["data"]["freshness"]["served_from_cache"] is False
+            st, _, raw2 = _req(server.server_port, "GET", "/app/api/brief?project_key=CORE", headers=hdrs)
+            assert st == 200 and json.loads(raw2)["data"]["freshness"]["served_from_cache"] is True
+            st, _, raw3 = _req(
+                server.server_port,
+                "GET",
+                "/app/api/brief?project_key=CORE&fresh=1&include_observational=1",
+                headers=hdrs,
+            )
+            assert st == 200
+            d3 = json.loads(raw3)["data"]
+            assert d3["freshness"]["served_from_cache"] is False
+            if d3.get("finding_summaries"):
+                fid = d3["finding_summaries"][0]["finding_id"]
+                st, _, ev_fresh = _req(
+                    server.server_port,
+                    "GET",
+                    f"/app/api/evidence?project_key=CORE&review_label={LABEL_CURR}&finding_id={fid}&fresh=1",
+                    headers=hdrs,
+                )
+                assert st == 200 and json.loads(ev_fresh)["data"]["freshness"]["served_from_cache"] is False
+
+            # /app/api/diff?fresh=1&include_observational=1
+            st, _, _ = _req(
+                server.server_port,
+                "GET",
+                f"/app/api/diff?project_key=ALL&prior_review_label={LABEL_PRIOR}&current_review_label={LABEL_CURR}",
+                headers=hdrs,
+            )
+            assert st == 200
+            st, _, diff_fresh = _req(
+                server.server_port,
+                "GET",
+                f"/app/api/diff?project_key=ALL&prior_review_label={LABEL_PRIOR}&current_review_label={LABEL_CURR}&fresh=1&include_observational=1",
+                headers=hdrs,
+            )
+            assert st == 200 and json.loads(diff_fresh)["data"]["freshness"]["served_from_cache"] is False
+
+            # Invalid boolean query values return 400 INVALID_INPUT
+            for bad in (
+                "/app/api/brief?project_key=CORE&fresh=maybe",
+                "/app/api/brief?project_key=CORE&include_observational=yes",
+                f"/app/api/diff?project_key=ALL&prior_review_label={LABEL_PRIOR}&current_review_label={LABEL_CURR}&fresh=2",
+                f"/app/api/evidence?project_key=CORE&review_label={LABEL_CURR}&finding_id=x&fresh=bad",
+            ):
+                st, _, err_raw = _req(server.server_port, "GET", bad, headers=hdrs)
+                assert st == 400 and json.loads(err_raw)["error"]["code"] == "INVALID_INPUT"
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)

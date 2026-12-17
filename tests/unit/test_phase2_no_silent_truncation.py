@@ -5,20 +5,18 @@ All fixtures are 100% synthetic (acme-org / SCALE / CORE).
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-
-import pytest
 
 from shadow_orbit.v0_ingest import ingest_v0_snapshot
 from shadow_orbit.v0_mcp_server import handle_jsonrpc_message
 from shadow_orbit.v0_store import LocalOrbitStore
-from shadow_orbit.v0_tools import OrbitV0Toolkit, TOOL_SCHEMAS
+from shadow_orbit.v0_tools import TOOL_SCHEMAS, OrbitV0Toolkit
 
 
 def _iso_dt(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _build_scale_fixtures(
@@ -32,7 +30,7 @@ def _build_scale_fixtures(
     post_cutoff_count: int = 0,
     prior_mode: bool = False,
 ) -> tuple[Path, Path]:
-    base = datetime(2026, 4, 1, 9, 0, 0, tzinfo=timezone.utc)
+    base = datetime(2026, 4, 1, 9, 0, 0, tzinfo=UTC)
     label = "2026-W14" if prior_mode else "2026-W15"
     starts_at = "2026-03-25T00:00:00Z" if prior_mode else "2026-04-01T00:00:00Z"
     cutoff = "2026-04-01T00:00:00Z" if prior_mode else "2026-04-15T00:00:00Z"
@@ -257,9 +255,22 @@ def test_phase2_get_review_summary_truncation_disclosure_single_portfolio_and_sm
         "truncated": True,
     }
 
-    # 2. Portfolio "ALL" combines SCALE (150) + CORE (5) = 155 issues, 63 PRs cleanly
-    port = toolkit.get_review_summary("acme-org", "ALL", "2026-W15")["data"]
+    # 2. Portfolio "ALL" defaults omit digests without setting any_truncated, while
+    #    explicit include_digests=True combines SCALE (150) + CORE (5) = 155 issues, 63 PRs
+    default_port = toolkit.get_review_summary("acme-org", "ALL", "2026-W15")["data"]
+    assert default_port["digests_omitted_by_default"] is True
+    assert default_port["work_item_digest"] == []
+    assert default_port["pull_request_summaries"] == []
+    assert default_port["work_item_digest_total"] == 155
+
+    port = toolkit.get_review_summary(
+        "acme-org",
+        "ALL",
+        "2026-W15",
+        include_digests=True,
+    )["data"]
     ptrunc = port["truncation"]
+    assert port["digests_omitted_by_default"] is False
     assert ptrunc["any_truncated"] is True
     assert ptrunc["work_item_digest"] == {
         "total_count": 155,

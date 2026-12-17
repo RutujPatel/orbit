@@ -112,6 +112,15 @@ _SHARED_RENDER_JS = r"""
     "ORBIT-XB-03": "Note",
     INSUFFICIENT_EVIDENCE: "Unverified"
   };
+  function isSafeExternalUrl(raw){
+    if(typeof raw !== "string" || !raw) return false;
+    try {
+      const u = new URL(raw);
+      return u.protocol === "https:";
+    } catch(_e) {
+      return false;
+    }
+  }
   function el(tag, attrs, ...children){
     const node = document.createElement(tag);
     if(attrs){
@@ -123,14 +132,14 @@ _SHARED_RENDER_JS = r"""
         else if(k === "value") node.value = String(v);
         else if(k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
         else if(k === "href"){
-          try {
-            const u = new URL(String(v));
-            if(u.protocol === "https:" || u.protocol === "http:"){
-              node.setAttribute("href", u.toString());
-              node.setAttribute("rel", "noopener noreferrer");
-              node.setAttribute("target", "_blank");
-            }
-          } catch(_e) {}
+          const rawHref = String(v);
+          if(rawHref.startsWith("/app/") || rawHref === "/app"){
+            node.setAttribute("href", rawHref);
+          } else if(isSafeExternalUrl(rawHref)){
+            node.setAttribute("href", new URL(rawHref).toString());
+            node.setAttribute("rel", "noopener noreferrer");
+            node.setAttribute("target", "_blank");
+          }
         } else node.setAttribute(k, String(v));
       }
     }
@@ -139,6 +148,44 @@ _SHARED_RENDER_JS = r"""
       node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
     }
     return node;
+  }
+  function appendSafeRelatedLinks(parent, relatedUrls){
+    if(!Array.isArray(relatedUrls) || !relatedUrls.length) return;
+    const links = relatedUrls.filter(function(r){ return r && isSafeExternalUrl(r.url); }).slice(0, 6);
+    if(!links.length) return;
+    parent.appendChild(document.createTextNode(" ("));
+    links.forEach(function(r, idx){
+      if(idx > 0) parent.appendChild(document.createTextNode(", "));
+      const lbl = String(r.label || r.url);
+      parent.appendChild(el("a", {href: r.url}, lbl));
+    });
+    parent.appendChild(document.createTextNode(")"));
+  }
+  function makeSubjectNode(text, sourceUrl){
+    const s = String(text || "");
+    return isSafeExternalUrl(sourceUrl) ? el("a", {href: sourceUrl}, s) : el("span", null, s);
+  }
+  function renderFreshnessFooter(target, d, o){
+    const fresh = (d.freshness && typeof d.freshness === "object") ? d.freshness : {};
+    const cutoff = fresh.source_cutoff_at || (d.source_coverage && d.source_coverage.source_cutoff_at) || (d.review && d.review.source_cutoff_at) || "";
+    const ver = fresh.verified_at || "";
+    const cacheWord = (typeof fresh.served_from_cache === "boolean") ? (fresh.served_from_cache ? "cached" : "fresh") : "";
+    if(cutoff || ver){
+      const parts = ["Data as of " + (cutoff || "unknown")];
+      if(ver) parts.push("Verified " + ver + (cacheWord ? " (" + cacheWord + ")" : ""));
+      parts.push("Jira & GitHub only (excludes chat, email, meetings, CI/CD).");
+      target.appendChild(el("p", {className: o.metaClass || "meta"}, parts.join(" \u00b7 ")));
+    }
+  }
+  function renderObservationalSummary(target, d, o){
+    const obs = d.observational_summary;
+    if(obs && typeof obs === "object" && obs.omitted_by_default){
+      const cnt = typeof obs.total_omitted === "number" ? obs.total_omitted : 0;
+      const hint = (o && o.hasObservationalToggle)
+        ? "use toggle to expand"
+        : "pass include_observational=true to expand";
+      target.appendChild(el("p", {className: o.metaClass || "meta"}, String(cnt) + " post-resolution timing note(s) rolled up (" + hint + ")."));
+    }
   }
   function clear(node){
     while(node.firstChild) node.removeChild(node.firstChild);
@@ -185,9 +232,9 @@ _SHARED_RENDER_JS = r"""
     }
     const cov = d.source_coverage || {};
     const gaps = [];
-    for(const k of ["jira_status", "github_status"]){
+    for(const [k, label] of [["jira_status", "Jira"], ["github_status", "GitHub"]]){
       if(cov[k] && String(cov[k]).toUpperCase() !== "OBSERVED"){
-        gaps.push(k.replace("_status", "") + ": " + coverageLabel(cov[k]));
+        gaps.push(label + ": " + coverageLabel(cov[k]));
       }
     }
     if(gaps.length){
@@ -242,16 +289,19 @@ _SHARED_RENDER_JS = r"""
       const f = findings[0];
       const pk = f.project_key || singleProj;
       const fid = f.finding_id || "";
-      const summary = f.one_line_summary || f.subject || fid || "Item";
+      const subj = f.subject || fid || "Item";
+      const summary = f.one_line_summary || "";
       const evBtn = (o.onEvidence && pk && fid && label)
         ? el("button", {type: "button", onClick: function(){ o.onEvidence(pk, label, fid); }}, "Evidence")
         : null;
-      const parts = [el("span", {className: "tag"}, tagLabel(f)), " ", summary];
-      if(isMulti && pk) parts.push(" (" + pk + ")");
-      if(f.disposition) parts.push(" [" + String(f.disposition).toLowerCase() + "]");
-      if(evBtn) parts.push(" ", evBtn);
+      const li = el("li", null, el("span", {className: "tag"}, tagLabel(f)), " ", makeSubjectNode(subj, f.source_url));
+      if(summary && summary !== subj) li.appendChild(document.createTextNode(" \u2014 " + summary));
+      appendSafeRelatedLinks(li, f.related_urls);
+      if(isMulti && pk) li.appendChild(document.createTextNode(" (" + pk + ")"));
+      if(f.disposition) li.appendChild(document.createTextNode(" [" + String(f.disposition).toLowerCase() + "]"));
+      if(evBtn) li.appendChild(el("span", null, " ", evBtn));
       target.appendChild(el("h2", null, "Attention needed"));
-      target.appendChild(el("ul", null, el("li", null, ...parts)));
+      target.appendChild(el("ul", null, li));
     } else if(findings.length > 1){
       const showDisp = findings.some(function(f){ return Boolean(f && f.disposition); });
       const showProjOrSubj = isMulti || findings.some(function(f){ return Boolean(f && f.subject); });
@@ -263,11 +313,22 @@ _SHARED_RENDER_JS = r"""
       for(const f of findings.slice(0, 100)){
         const pk = f.project_key || singleProj;
         const fid = f.finding_id || "";
-        const tr = el("tr", null,
-          el("td", null, el("span", {className: "tag"}, tagLabel(f))),
-          el("td", null, f.one_line_summary || f.subject || fid || "Item")
-        );
-        if(showProjOrSubj) tr.appendChild(el("td", null, isMulti ? (pk || "") : (f.subject || "")));
+        const subj = f.subject || fid || "Item";
+        const itemCell = el("td", null);
+        if(isMulti && f.subject){
+          itemCell.appendChild(makeSubjectNode(f.subject, f.source_url));
+          if(f.one_line_summary) itemCell.appendChild(document.createTextNode(" \u2014 " + f.one_line_summary));
+        } else {
+          itemCell.appendChild(document.createTextNode(f.one_line_summary || subj));
+        }
+        appendSafeRelatedLinks(itemCell, f.related_urls);
+        const tr = el("tr", null, el("td", null, el("span", {className: "tag"}, tagLabel(f))), itemCell);
+        if(showProjOrSubj){
+          const secondCell = el("td", null);
+          if(isMulti) secondCell.appendChild(document.createTextNode(pk || ""));
+          else secondCell.appendChild(makeSubjectNode(subj, f.source_url));
+          tr.appendChild(secondCell);
+        }
         if(showDetails){
           const cell = el("td", null);
           if(f.disposition) cell.appendChild(el("span", {className: o.onEvidence ? "muted" : ""}, String(f.disposition).toLowerCase() + (o.onEvidence ? " " : "")));
@@ -284,23 +345,22 @@ _SHARED_RENDER_JS = r"""
     } else {
       target.appendChild(el("p", {className: o.emptyClass || "empty"}, "No open findings in this review."));
     }
-    const cutoff = (d.source_coverage && d.source_coverage.source_cutoff_at) || (d.review && d.review.source_cutoff_at) || "";
-    if(cutoff){
-      target.appendChild(el("p", {className: o.metaClass || "meta"}, "Snapshot cutoff: " + cutoff + " (chat, email, and CI/CD outside Jira/GitHub are not included)."));
-    }
+    renderObservationalSummary(target, d, o);
+    renderFreshnessFooter(target, d, o);
   }
-  function diffItemText(f, isMulti){
-    if(!f || typeof f !== "object") return String(f);
-    const parts = [];
-    if(isMulti && f.project_key) parts.push(String(f.project_key));
-    if(f.subject) parts.push(String(f.subject));
+  function appendDiffItemContent(li, f, isMulti){
+    if(!f || typeof f !== "object"){
+      li.appendChild(document.createTextNode(String(f)));
+      return;
+    }
+    if(isMulti && f.project_key) li.appendChild(document.createTextNode(String(f.project_key) + " \u00b7 "));
     const fid = f.current_finding_id || f.prior_finding_id || f.finding_id || "";
-    if(!parts.length && fid) parts.push(String(fid));
-    let text = parts.join(" \u00b7 ") || "Item";
-    if(f.reason) text += " \u2014 " + String(f.reason).replace(/_/g, " ");
+    const subj = f.subject || fid || "Item";
+    li.appendChild(makeSubjectNode(subj, f.source_url));
+    if(f.reason) li.appendChild(document.createTextNode(" \u2014 " + String(f.reason).replace(/_/g, " ")));
     const disp = f.current_disposition || f.prior_disposition;
-    if(disp) text += " (" + String(disp).toLowerCase() + ")";
-    return text;
+    if(disp) li.appendChild(document.createTextNode(" (" + String(disp).toLowerCase() + ")"));
+    appendSafeRelatedLinks(li, f.related_urls);
   }
   function renderDiffContent(target, d, opts){
     const o = opts || {};
@@ -323,7 +383,9 @@ _SHARED_RENDER_JS = r"""
       const ul = el("ul", null);
       for(const f of list.slice(0, 50)){
         const badge = title === "Resolved" ? "Resolved" : (title === "Unverified" ? "Unverified" : tagLabel(f));
-        ul.appendChild(el("li", null, el("span", {className: "tag"}, badge), " ", diffItemText(f, isMulti)));
+        const li = el("li", null, el("span", {className: "tag"}, badge), " ");
+        appendDiffItemContent(li, f, isMulti);
+        ul.appendChild(li);
       }
       target.appendChild(ul);
     }
@@ -342,30 +404,44 @@ _SHARED_RENDER_JS = r"""
     if(!any){
       target.appendChild(el("p", {className: o.emptyClass || "empty"}, "No finding changes between these reviews."));
     }
+    renderObservationalSummary(target, d, o);
+    renderFreshnessFooter(target, d, o);
   }
   function renderEvidenceContent(target, d, opts){
     const o = opts || {};
     const f = (d.finding && typeof d.finding === "object") ? d.finding : d;
     const title = f.subject_key || (f.subject_ref && f.subject_ref.entity_id) || f.finding_id || d.finding_id || "Evidence";
     const summary = f.condition_summary || f.deterministic_explanation || d.explanation || "";
-    if(!o.skipHeading) target.appendChild(el("h1", null, String(title)));
+    if(!o.skipHeading) target.appendChild(el("h1", null, makeSubjectNode(title, f.source_url)));
     renderWarnings(target, d, o);
-    target.appendChild(el("p", null, el("span", {className: "tag"}, tagLabel(f)), " ", summary ? String(summary) : String(title)));
+    const intro = el("p", null, el("span", {className: "tag"}, tagLabel(f)), " ");
+    if(o.skipHeading && isSafeExternalUrl(f.source_url)){
+      intro.appendChild(el("a", {href: f.source_url}, String(title)));
+      if(summary && summary !== title) intro.appendChild(document.createTextNode(" \u2014 " + String(summary)));
+    } else {
+      intro.appendChild(document.createTextNode(summary ? String(summary) : String(title)));
+    }
+    appendSafeRelatedLinks(intro, f.related_urls);
+    target.appendChild(intro);
     const items = Array.isArray(d.live_dereference) ? d.live_dereference : [];
     if(items.length){
       target.appendChild(el("h2", null, "Supporting records"));
       const ul = el("ul", null);
       for(const rec of items.slice(0, 50)){
         const base = rec.record_locator || rec.fixture_id || "Record";
-        const label = rec.source_field_path ? (String(base) + " (" + String(rec.source_field_path) + ")") : String(base);
+        const fp = (Array.isArray(rec.source_field_paths) && rec.source_field_paths.length)
+          ? rec.source_field_paths.join(", ")
+          : rec.source_field_path;
+        const label = fp ? (String(base) + " (" + String(fp) + ")") : String(base);
         const status = rec.status ? " \u2014 " + String(rec.status).toLowerCase().replace(/_/g, " ") : "";
         const errNote = (rec.error_message && rec.status !== "RESOLVED") ? " (" + String(rec.error_message) + ")" : "";
-        ul.appendChild(el("li", null, rec.source_url ? el("a", {href: rec.source_url}, label) : el("span", null, label), status + errNote));
+        ul.appendChild(el("li", null, isSafeExternalUrl(rec.source_url) ? el("a", {href: rec.source_url}, label) : el("span", null, label), status + errNote));
       }
       target.appendChild(ul);
     } else {
       target.appendChild(el("p", {className: o.emptyClass || "empty"}, "No linked supporting records returned."));
     }
+    renderFreshnessFooter(target, d, o);
   }
 """
 
@@ -577,6 +653,7 @@ APP_JS = (
     '    projects: [],\n'
     '    projectKey: "ALL",\n'
     '    reviewLabel: "",\n'
+    '    includeObservational: false,\n'
     '    tab: "brief",\n'
     '    auditOffset: 0,\n'
     '    flash: null\n'
@@ -744,36 +821,45 @@ APP_JS = (
   function openEvidenceModal(projectKey, reviewLabel, findingId){
     openModal("Finding Evidence", function(card, close){
       const slot = el("div", null, el("p", {className: "muted"}, "Loading evidence..."));
+      const refreshBtn = el("button", {type: "button", onClick: function(){ loadEvidence(true); }}, "Re-verify fresh");
       card.appendChild(slot);
-      card.appendChild(el("div", {className: "actions"}, el("button", {type: "button", onClick: close}, "Close")));
-      const qs = new URLSearchParams({project_key: projectKey, review_label: reviewLabel, finding_id: findingId});
-      api("GET", "/app/api/evidence?" + qs.toString()).then(function(res){
+      card.appendChild(el("div", {className: "actions"}, refreshBtn, el("button", {type: "button", onClick: close}, "Close")));
+      function loadEvidence(forceFresh){
+        refreshBtn.disabled = true;
         clear(slot);
-        if(!res.ok){ renderErrorBanner(slot, res); return; }
-        const d = res.data && res.data.data ? res.data.data : {};
-        renderEvidenceContent(slot, d, {skipHeading: true, emptyClass: "muted"});
-        if(canWrite()){
-          const dispSel = el("select", null,
-            el("option", {value: "ACKNOWLEDGED"}, "Acknowledged"),
-            el("option", {value: "DISCUSSED"}, "Discussed"),
-            el("option", {value: "DEFERRED"}, "Deferred"),
-            el("option", {value: "RESOLVED"}, "Resolved")
-          );
-          const ratInput = el("textarea", {placeholder: "Short rationale"});
-          slot.appendChild(el("label", null, "Record disposition", dispSel));
-          slot.appendChild(el("label", null, "Rationale", ratInput));
-          slot.appendChild(el("button", {type: "button", className: "primary", onClick: function(){
-            openConfirmWriteModal("Confirm Finding Disposition", "POST", "/app/api/dispositions", {
-              project_key: projectKey,
-              review_label: reviewLabel,
-              finding_id: findingId,
-              disposition: dispSel.value,
-              rationale: ratInput.value.trim() || null,
-              recorded_by: state.me.principal_id
-            }, function(){ close(); renderCurrentTab(); });
-          }}, "Preview disposition"));
-        }
-      });
+        slot.appendChild(el("p", {className: "muted"}, forceFresh ? "Re-verifying evidence..." : "Loading evidence..."));
+        const qs = new URLSearchParams({project_key: projectKey, review_label: reviewLabel, finding_id: findingId});
+        if(forceFresh) qs.set("fresh", "1");
+        api("GET", "/app/api/evidence?" + qs.toString()).then(function(res){
+          refreshBtn.disabled = false;
+          clear(slot);
+          if(!res.ok){ renderErrorBanner(slot, res); return; }
+          const d = res.data && res.data.data ? res.data.data : {};
+          renderEvidenceContent(slot, d, {skipHeading: true, emptyClass: "muted", metaClass: "muted"});
+          if(canWrite()){
+            const dispSel = el("select", null,
+              el("option", {value: "ACKNOWLEDGED"}, "Acknowledged"),
+              el("option", {value: "DISCUSSED"}, "Discussed"),
+              el("option", {value: "DEFERRED"}, "Deferred"),
+              el("option", {value: "RESOLVED"}, "Resolved")
+            );
+            const ratInput = el("textarea", {placeholder: "Short rationale"});
+            slot.appendChild(el("label", null, "Record disposition", dispSel));
+            slot.appendChild(el("label", null, "Rationale", ratInput));
+            slot.appendChild(el("button", {type: "button", className: "primary", onClick: function(){
+              openConfirmWriteModal("Confirm Finding Disposition", "POST", "/app/api/dispositions", {
+                project_key: projectKey,
+                review_label: reviewLabel,
+                finding_id: findingId,
+                disposition: dispSel.value,
+                rationale: ratInput.value.trim() || null,
+                recorded_by: state.me.principal_id
+              }, function(){ close(); renderCurrentTab(); });
+            }}, "Preview disposition"));
+          }
+        });
+      }
+      loadEvidence(false);
     });
   }
 
@@ -802,7 +888,7 @@ APP_JS = (
     return [top, nav];
   }
 
-  async function renderBriefView(main){
+  async function renderBriefView(main, forceFresh){
     const controls = el("section", {className: "card"});
     const projSel = el("select", null, el("option", {value: "ALL"}, "All accessible projects"));
     for(const p of state.projects){
@@ -810,15 +896,32 @@ APP_JS = (
     }
     projSel.value = state.projectKey;
     const labelIn = el("input", {type: "text", value: state.reviewLabel, placeholder: "Latest review"});
+    const obsToggle = el("input", {
+      type: "checkbox",
+      checked: state.includeObservational,
+      onChange: function(){
+        state.projectKey = projSel.value;
+        state.reviewLabel = labelIn.value.trim();
+        state.includeObservational = obsToggle.checked;
+        renderBriefView(main, false);
+      }
+    });
     const goBtn = el("button", {type: "button", className: "primary", onClick: function(){
       state.projectKey = projSel.value;
       state.reviewLabel = labelIn.value.trim();
-      renderBriefView(main);
+      renderBriefView(main, false);
     }}, "Load brief");
+    const freshBtn = el("button", {type: "button", onClick: function(){
+      state.projectKey = projSel.value;
+      state.reviewLabel = labelIn.value.trim();
+      renderBriefView(main, true);
+    }}, "Re-verify fresh");
     controls.appendChild(el("div", {className: "row"},
       el("label", null, "Project scope", projSel),
       el("label", null, "Review label (optional)", labelIn),
-      goBtn
+      el("label", {className: "inline"}, obsToggle, "Include post-resolution notes"),
+      goBtn,
+      freshBtn
     ));
     clear(main);
     main.appendChild(controls);
@@ -841,6 +944,8 @@ APP_JS = (
     }
     const qs = new URLSearchParams({project_key: state.projectKey});
     if(state.reviewLabel) qs.set("review_label", state.reviewLabel);
+    if(forceFresh) qs.set("fresh", "1");
+    if(state.includeObservational) qs.set("include_observational", "1");
     const res = await api("GET", "/app/api/brief?" + qs.toString());
     clear(body);
     if(!res.ok){ renderErrorBanner(body, res); return; }
@@ -849,6 +954,7 @@ APP_JS = (
       scopeFallback: state.projectKey === "ALL" ? "Portfolio" : state.projectKey,
       unreadableCount: unreadable,
       wrapTable: true,
+      hasObservationalToggle: true,
       emptyClass: "muted",
       metaClass: "muted",
       onEvidence: openEvidenceModal
@@ -861,8 +967,9 @@ APP_JS = (
     for(const p of state.projects) projSel.appendChild(el("option", {value: p.project_key}, p.project_key));
     const priorIn = el("input", {type: "text", placeholder: "e.g. 2026-W05"});
     const currIn = el("input", {type: "text", placeholder: "e.g. 2026-W06"});
+    const obsToggle = el("input", {type: "checkbox", checked: state.includeObservational});
     const out = el("section", {className: "card"}, el("p", {className: "muted"}, "Enter two review labels to compare changes."));
-    const goBtn = el("button", {type: "button", className: "primary", onClick: async function(){
+    async function runDiff(forceFresh){
       if(!priorIn.value.trim() || !currIn.value.trim()){
         clear(out);
         out.appendChild(el("div", {className: "banner warn"}, "Both prior and current review labels are required."));
@@ -870,26 +977,35 @@ APP_JS = (
       }
       clear(out);
       out.appendChild(el("p", {className: "muted"}, "Loading diff..."));
+      state.includeObservational = obsToggle.checked;
       const qs = new URLSearchParams({
         project_key: projSel.value,
         prior_review_label: priorIn.value.trim(),
         current_review_label: currIn.value.trim()
       });
+      if(forceFresh) qs.set("fresh", "1");
+      if(state.includeObservational) qs.set("include_observational", "1");
       const res = await api("GET", "/app/api/diff?" + qs.toString());
       clear(out);
       if(!res.ok){ renderErrorBanner(out, res); return; }
       const d = res.data && res.data.data ? res.data.data : {};
       renderDiffContent(out, d, {
         scopeFallback: projSel.value === "ALL" ? "Portfolio" : projSel.value,
-        emptyClass: "muted"
+        hasObservationalToggle: true,
+        emptyClass: "muted",
+        metaClass: "muted"
       });
-    }}, "Compare");
+    }
+    const goBtn = el("button", {type: "button", className: "primary", onClick: function(){ runDiff(false); }}, "Compare");
+    const freshBtn = el("button", {type: "button", onClick: function(){ runDiff(true); }}, "Re-verify fresh");
     main.appendChild(el("section", {className: "card"},
       el("div", {className: "row"},
         el("label", null, "Project", projSel),
         el("label", null, "Prior review", priorIn),
         el("label", null, "Current review", currIn),
-        goBtn
+        el("label", {className: "inline"}, obsToggle, "Include post-resolution notes"),
+        goBtn,
+        freshBtn
       )
     ));
     main.appendChild(out);
@@ -1601,6 +1717,39 @@ def _can_access_project(member: Any, project_key: Any) -> bool:
     )
 
 
+def _parse_bool_query(
+    handler: Any,
+    params: dict[str, str],
+    name: str,
+) -> tuple[bool, bool]:
+    if name not in params or params[name] == "":
+        return True, False
+    val = params[name].strip().lower()
+    if val in {"1", "true"}:
+        return True, True
+    if val in {"0", "false"}:
+        return True, False
+    handler._error(
+        HTTPStatus.BAD_REQUEST,
+        "INVALID_INPUT",
+        f"Query parameter '{name}' must be a boolean ('1', '0', 'true', or 'false').",
+    )
+    return False, False
+
+
+def _parse_brief_diff_flags(
+    handler: Any,
+    params: dict[str, str],
+) -> tuple[bool, bool, bool]:
+    ok_f, fresh = _parse_bool_query(handler, params, "fresh")
+    if not ok_f:
+        return False, False, False
+    ok_obs, include_obs = _parse_bool_query(handler, params, "include_observational")
+    if not ok_obs:
+        return False, False, False
+    return True, fresh, include_obs
+
+
 def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str) -> None:
     _raw_sid, _sess, member = _resolve_live_app_session(handler, issuer, is_api=True)
     if member is None:
@@ -1627,10 +1776,17 @@ def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str
         _send_toolkit_result(handler, toolkit.list_accessible_projects(organization_key=org))
         return
     if path == "/app/api/brief":
-        params = _parse_single_query(handler, query, frozenset({"organization_key", "project_key", "review_label"}))
+        params = _parse_single_query(
+            handler,
+            query,
+            frozenset({"organization_key", "project_key", "review_label", "fresh", "include_observational"}),
+        )
         if params is None:
             return
         if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
+            return
+        ok_flags, fresh, include_obs = _parse_brief_diff_flags(handler, params)
+        if not ok_flags:
             return
         project_key = params.get("project_key") or "ALL"
         review_label = params.get("review_label") or None
@@ -1644,6 +1800,8 @@ def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str
                 organization_key=org,
                 project_key=project_key,
                 review_label=review_label,
+                fresh=fresh,
+                include_observational=include_obs,
             ),
         )
         return
@@ -1651,11 +1809,23 @@ def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str
         params = _parse_single_query(
             handler,
             query,
-            frozenset({"organization_key", "project_key", "prior_review_label", "current_review_label"}),
+            frozenset(
+                {
+                    "organization_key",
+                    "project_key",
+                    "prior_review_label",
+                    "current_review_label",
+                    "fresh",
+                    "include_observational",
+                }
+            ),
         )
         if params is None:
             return
         if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
+            return
+        ok_flags, fresh, include_obs = _parse_brief_diff_flags(handler, params)
+        if not ok_flags:
             return
         prior = params.get("prior_review_label", "")
         current = params.get("current_review_label", "")
@@ -1674,6 +1844,8 @@ def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str
                 project_key=project_key,
                 prior_review_label=prior,
                 current_review_label=current,
+                fresh=fresh,
+                include_observational=include_obs,
             ),
         )
         return
@@ -1681,11 +1853,14 @@ def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str
         params = _parse_single_query(
             handler,
             query,
-            frozenset({"organization_key", "project_key", "review_label", "finding_id"}),
+            frozenset({"organization_key", "project_key", "review_label", "finding_id", "fresh"}),
         )
         if params is None:
             return
         if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
+            return
+        ok_f, fresh = _parse_bool_query(handler, params, "fresh")
+        if not ok_f:
             return
         project_key = params.get("project_key", "")
         review_label = params.get("review_label", "")
@@ -1704,6 +1879,7 @@ def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str
                 project_key=project_key,
                 review_label=review_label,
                 finding_id=finding_id,
+                fresh=fresh,
             ),
         )
         return

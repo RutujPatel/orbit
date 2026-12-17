@@ -13,7 +13,7 @@ from shadow_orbit.types import (
     QuarantinedRecord,
     ValidatedFixture,
 )
-
+from shadow_orbit.v0_source_links import validate_jira_browse_base_url
 
 CONTRACT_VERSION = "shadow-jira-fixture-v1"
 
@@ -57,7 +57,7 @@ _REQUIRED_CHANGE_FIELDS = {"field", "from", "to", "changed_at"}
 
 def parse_aware_datetime(value: Any, field_path: str) -> datetime:
     if not isinstance(value, str):
-        raise ValueError(f"{field_path} must be an ISO 8601 string.")
+        raise ValueError(f"{field_path} must be an ISO 8601 string.")  # noqa: TRY004
 
     candidate = value.replace("Z", "+00:00")
 
@@ -77,7 +77,7 @@ def parse_aware_datetime(value: Any, field_path: str) -> datetime:
 def _require_mapping(document: dict[str, Any], field: str) -> dict[str, Any]:
     value = document.get(field)
     if not isinstance(value, dict):
-        raise ValueError(f"{field} must be an object.")
+        raise ValueError(f"{field} must be an object.")  # noqa: TRY004
     return value
 
 
@@ -135,6 +135,8 @@ def _validate_document_structure(document: dict[str, Any]) -> None:
 
     if project.get("provider") != "jira":
         raise ValueError("project.provider must equal 'jira'.")
+    if "browse_base_url" in project and project["browse_base_url"] is not None:
+        validate_jira_browse_base_url(project["browse_base_url"])
 
     missing_period = sorted(_REQUIRED_PERIOD_FIELDS - period.keys())
     if missing_period:
@@ -169,7 +171,7 @@ def _validate_document_structure(document: dict[str, Any]) -> None:
         )
 
     if not isinstance(document["work_items"], list):
-        raise ValueError("work_items must be an array.")
+        raise ValueError("work_items must be an array.")  # noqa: TRY004
 
     timezone_name = document.get("timezone")
     if not isinstance(timezone_name, str) or not timezone_name.strip():
@@ -210,7 +212,7 @@ def _validate_document_structure(document: dict[str, Any]) -> None:
 
     for mapping_field in ("status_mapping", "priority_mapping"):
         if not isinstance(configuration.get(mapping_field), dict):
-            raise ValueError(f"configuration.{mapping_field} must be an object.")
+            raise ValueError(f"configuration.{mapping_field} must be an object.")  # noqa: TRY004
 
     _extract_accepted_key_prefixes(document)
 
@@ -338,7 +340,7 @@ def validate_fixture(document: dict[str, Any]) -> ValidatedFixture:
 
             for change_index, change in enumerate(item["changes"]):
                 if not isinstance(change, dict):
-                    raise ValueError(
+                    raise ValueError(  # noqa: TRY004
                         f"{source_key}.changes[{change_index}] "
                         "must be an object."
                     )

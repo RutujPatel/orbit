@@ -25,7 +25,6 @@ from shadow_orbit.cross_system_fusion import correlate_cross_system_evidence
 from shadow_orbit.deltas import evaluate_work_item_deltas
 from shadow_orbit.evaluation import evaluate_stalled_work
 from shadow_orbit.evidence_assembly import assemble_evidence_bundle
-from shadow_orbit.evidence_evaluation import evaluate_evidence_bundle
 from shadow_orbit.evidence_types import (
     CrossSystemStateAlignment,
     EntityRef,
@@ -43,12 +42,10 @@ from shadow_orbit.v0_ingest import ingest_v0_snapshot
 from shadow_orbit.v0_review import (
     SourceCoverage,
     build_v0_review_projection,
-    render_v0_review_markdown,
 )
 from shadow_orbit.v0_store import LocalOrbitStore, TenantIsolationError
 from shadow_orbit.v0_tools import OrbitV0Toolkit
-from shadow_orbit.validation import parse_aware_datetime, validate_fixture
-
+from shadow_orbit.validation import validate_fixture
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -577,8 +574,16 @@ class TestWave3AEngineHardening:
 
         # Portfolio "*" / "ALL" aggregates OPS + PAY and strictly excludes org-beta SECRET
         for pkey in ("*", "ALL"):
-            port_sum = toolkit.get_review_summary("org-alpha", pkey, "2026-W06")["data"]
-            assert port_sum["projects_included"] == ["OPS", "PAY"]
+            port_default = toolkit.get_review_summary("org-alpha", pkey, "2026-W06")["data"]
+            assert port_default["projects_included"] == ["OPS", "PAY"]
+            assert port_default["digests_omitted_by_default"] is True
+            assert port_default["work_item_digest"] == []
+            port_sum = toolkit.get_review_summary(
+                "org-alpha",
+                pkey,
+                "2026-W06",
+                include_digests=True,
+            )["data"]
             assert [r["key"] for r in port_sum["work_item_digest"]] == ["OPS-1", "PAY-1"]
             assert all(r["key"] != "SECRET-1" for r in port_sum["work_item_digest"])
 

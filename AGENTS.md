@@ -17,9 +17,10 @@ Every new feature in this repo follows the Matt Pocock skills pipeline: `/grill-
 
 ### Local checks & CLI
 
-- Run `ruff check <changed-py-files>` and `pytest` before merging (full-repo `ruff check` carries a pre-existing legacy backlog; `pytest` adds `src/` via `pyproject.toml`; prefix standalone `python3` commands with `PYTHONPATH=src`).
-- Test UI/frontend renderers against live `OrbitV0Toolkit` JSON and authoritative enums from the start (e.g., via `node` when available); split `src/shadow_orbit/v0_ui.py` (~1,987 lines) before adding further UI surfaces.
+- Run `ruff check` and `ruff check --isolated` on `<changed-py-files>` and `pytest` before merging (full-repo `ruff check` carries a pre-existing legacy backlog; `pytest` adds `src/` via `pyproject.toml`; prefix standalone `python3` commands with `PYTHONPATH=src`).
+- Test UI/frontend renderers against live `OrbitV0Toolkit` JSON and authoritative enums from the start (e.g., via `node` when available); split `src/shadow_orbit/v0_ui.py` (~2,163 lines) before adding further UI surfaces.
 - Check local CLI `--help` (e.g., `codex plugin --help`) and `~/.codex/plugins/cache/` before searching externally (`codex plugin list` fetches remote marketplaces and can stall).
+- Any internal optimization using `load_review_snapshot_with_meta(..., copy_envelope=False)` must be audited to return isolated copies of nested dicts/lists so callers cannot mutate cached snapshots.
 
 ## Guardrails
 

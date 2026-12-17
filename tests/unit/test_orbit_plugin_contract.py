@@ -836,3 +836,16 @@ def test_zero_hardcoded_secrets_across_plugin_and_starter_pack() -> None:
             assert token in {"${ORBIT_REVIEWER_TOKEN}", "$ORBIT_REVIEWER_TOKEN"}, (
                 f"Unexpected Bearer credential literal {token!r} in {path.relative_to(ROOT)}"
             )
+
+
+def test_skills_document_observational_rollup_digests_and_fresh() -> None:
+    _, check_body = _parse_frontmatter((SKILLS_ROOT / "orbit-check" / "SKILL.md").read_text(encoding="utf-8"))
+    _, brief_body = _parse_frontmatter((SKILLS_ROOT / "orbit-brief" / "SKILL.md").read_text(encoding="utf-8"))
+    _, review_body = _parse_frontmatter((SKILLS_ROOT / "orbit-review" / "SKILL.md").read_text(encoding="utf-8"))
+
+    for text in (check_body, brief_body, review_body):
+        assert "observational_summary" in text
+        assert "include_observational=true" in text
+        assert "fresh=true" in text
+    for text in (brief_body, review_body):
+        assert "include_digests=true" in text

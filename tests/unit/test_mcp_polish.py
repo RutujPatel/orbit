@@ -6,11 +6,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
-from pathlib import Path
 import subprocess
 import sys
+from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -29,7 +29,7 @@ from shadow_orbit.evidence_types import (
 )
 from shadow_orbit.v0_ingest import ingest_v0_snapshot
 from shadow_orbit.v0_store import LocalOrbitStore, TenantIsolationError
-from shadow_orbit.v0_tools import OrbitV0Toolkit, TOOL_SCHEMAS
+from shadow_orbit.v0_tools import TOOL_SCHEMAS, OrbitV0Toolkit
 
 
 def _write_synthetic_store(
@@ -358,10 +358,10 @@ def test_stdio_mcp_optional_org_and_default_flag(tmp_path: Path) -> None:
 
 
 def test_commit_orbit_xb_03_surfaces_parent_pull_request_ids(tmp_path: Path) -> None:
-    t_res = datetime(2026, 1, 10, 10, 0, 0, tzinfo=timezone.utc)
-    t_pr = datetime(2026, 1, 9, 10, 0, 0, tzinfo=timezone.utc)
-    t_cm = datetime(2026, 1, 15, 10, 0, 0, tzinfo=timezone.utc)
-    t_cut = datetime(2026, 1, 20, 0, 0, 0, tzinfo=timezone.utc)
+    t_res = datetime(2026, 1, 10, 10, 0, 0, tzinfo=UTC)
+    t_pr = datetime(2026, 1, 9, 10, 0, 0, tzinfo=UTC)
+    t_cm = datetime(2026, 1, 15, 10, 0, 0, tzinfo=UTC)
+    t_cut = datetime(2026, 1, 20, 0, 0, 0, tzinfo=UTC)
 
     jira_src = SourceInstance("jira", "jira-acme")
     gh_src = SourceInstance("github", "gh-acme")
@@ -461,7 +461,14 @@ def test_commit_orbit_xb_03_surfaces_parent_pull_request_ids(tmp_path: Path) -> 
     store = LocalOrbitStore(tmp_path / "pstore")
     _write_synthetic_store(store, tmp_path / "pfix", org_key="acme-org", project_key="CORE")
     tk = OrbitV0Toolkit(store)
-    summ = tk.get_review_summary(review_label="2026-W02")["data"]
+    default_summ = tk.get_review_summary(review_label="2026-W02")["data"]
+    assert not [f for f in default_summ["finding_summaries"] if f["rule"] == "ORBIT-XB-03"]
+    assert default_summ["observational_summary"]["omitted_by_default"] is True
+    assert default_summ["observational_summary"]["total_omitted"] >= 1
+    summ = tk.get_review_summary(
+        review_label="2026-W02",
+        include_observational=True,
+    )["data"]
     xb3_sum = [f for f in summ["finding_summaries"] if f["rule"] == "ORBIT-XB-03"]
     assert xb3_sum and xb3_sum[0]["parent_pull_request_ids"] == ["acme-org/app/99"]
 

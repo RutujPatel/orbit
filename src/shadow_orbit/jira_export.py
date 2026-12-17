@@ -22,21 +22,21 @@ Invariants preserved:
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
 import csv
-from dataclasses import dataclass, field
-from datetime import date, datetime, time, timezone
 import io
 import json
-from pathlib import Path
 import re
-from typing import Any, Mapping, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, time
+from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shadow_orbit.status_mapping import StatusMappingResult, build_status_mapping
+from shadow_orbit.v0_source_links import jira_browse_url, validate_jira_browse_base_url
 from shadow_orbit.validation import CONTRACT_VERSION
-from shadow_orbit.v0_source_links import jira_browse_url
-
 
 STANDARD_JIRA_PRIORITY_MAPPING: dict[str, str] = {
     "Blocker": "high",
@@ -92,6 +92,7 @@ class JiraExportConfig:
     planning_basis: Mapping[str, Any] | str | None = None
     scope_complete: bool = True
     jira_cloud: bool = False
+    jira_browse_base_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +131,7 @@ def _parse_aware_timestamp(value: Any) -> tuple[datetime | None, str | None]:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None, cleaned
 
-    utc_dt = parsed.astimezone(timezone.utc)
+    utc_dt = parsed.astimezone(UTC)
     return utc_dt, utc_dt.isoformat().replace("+00:00", "Z")
 
 
@@ -157,7 +158,7 @@ def _parse_due_date_value(value: Any, tz_info: ZoneInfo) -> tuple[datetime | Non
             except ValueError:
                 return None, cleaned
             local_eod = datetime.combine(cal_date, time(23, 59, 59), tzinfo=tz_info)
-            due_utc = local_eod.astimezone(timezone.utc)
+            due_utc = local_eod.astimezone(UTC)
             return due_utc, due_utc.isoformat().replace("+00:00", "Z")
 
     return None, normalized_or_raw
@@ -195,11 +196,13 @@ def _validate_export_config(
     ):
         raise ValueError("stalled_threshold_complete_days must be a non-negative integer.")
     if not isinstance(config.derive_indeterminate, bool):
-        raise ValueError("derive_indeterminate must be a boolean.")
+        raise ValueError("derive_indeterminate must be a boolean.")  # noqa: TRY004
     if not isinstance(config.scope_complete, bool):
-        raise ValueError("scope_complete must be a boolean.")
+        raise ValueError("scope_complete must be a boolean.")  # noqa: TRY004
     if not isinstance(config.jira_cloud, bool):
-        raise ValueError("jira_cloud must be a boolean.")
+        raise ValueError("jira_cloud must be a boolean.")  # noqa: TRY004
+    if config.jira_browse_base_url is not None:
+        validate_jira_browse_base_url(config.jira_browse_base_url)
 
     starts_dt, starts_utc = _parse_aware_timestamp(config.starts_at)
     ends_dt, ends_utc = _parse_aware_timestamp(config.ends_at_exclusive)
@@ -260,7 +263,7 @@ def _coerce_rest_issues(
     if isinstance(loaded, Mapping):
         raw_list = loaded.get("issues") if "issues" in loaded else loaded.get("values")
         if not isinstance(raw_list, list):
-            raise ValueError("Jira REST payload object must contain an 'issues' (or 'values') list.")
+            raise ValueError("Jira REST payload object must contain an 'issues' (or 'values') list.")  # noqa: TRY004
         items = raw_list
     elif isinstance(loaded, (list, tuple)):
         items = list(loaded)
@@ -270,7 +273,7 @@ def _coerce_rest_issues(
     out: list[Mapping[str, Any]] = []
     for idx, entry in enumerate(items):
         if not isinstance(entry, Mapping):
-            raise ValueError(f"Jira REST issue at index {idx} must be a JSON object.")
+            raise ValueError(f"Jira REST issue at index {idx} must be a JSON object.")  # noqa: TRY004
         out.append(entry)
     return out, loaded if isinstance(loaded, Mapping) else {}
 
@@ -284,7 +287,7 @@ def _coerce_csv_rows(
             rows_out: list[dict[str, str]] = []
             for idx, row in enumerate(source):
                 if not isinstance(row, Mapping):
-                    raise ValueError(f"CSV row at index {idx} must be a mapping.")
+                    raise ValueError(f"CSV row at index {idx} must be a mapping.")  # noqa: TRY004
                 rows_out.append({str(k): "" if v is None else str(v) for k, v in row.items()})
             return rows_out
         raise TypeError("Jira CSV source must be a CSV string, file Path, or sequence of row mappings.")
@@ -595,6 +598,10 @@ def _assemble_fixture_document(
         "project_key": config.project_key.strip(),
         "name": config.project_name.strip(),
     }
+    if config.jira_browse_base_url is not None:
+        project_block["browse_base_url"] = validate_jira_browse_base_url(
+            config.jira_browse_base_url
+        )
     if len(accepted_key_prefixes) > 1:
         project_block["accepted_key_prefixes"] = list(accepted_key_prefixes)
 
@@ -747,7 +754,11 @@ def export_jira_rest_with_report(
             "history_complete": history_complete,
             "changes": cutoff_changes,
         }
-        browse_url = jira_browse_url(config.site_key, key)
+        browse_url = jira_browse_url(
+            config.site_key,
+            key,
+            browse_base_url=config.jira_browse_base_url,
+        )
         if browse_url is not None:
             origin = browse_url.partition("/browse/")[0]
             self_urls = {browse_url}

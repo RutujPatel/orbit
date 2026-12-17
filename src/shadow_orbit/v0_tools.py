@@ -6,8 +6,10 @@ idempotent write tools over `LocalOrbitStore`.
 
 from __future__ import annotations
 
+import copy
 from collections import Counter
-from datetime import datetime
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 from shadow_orbit.evidence_types import EntityRef, ProvenanceRef, SourceInstance
@@ -24,6 +26,7 @@ from shadow_orbit.v0_review import (
 )
 from shadow_orbit.v0_source_links import github_source_url, jira_browse_url
 from shadow_orbit.v0_store import (
+    VALID_FINDING_DISPOSITIONS,
     CommitmentNotFoundError,
     IdempotencyConflictError,
     ImmutableHistoryViolationError,
@@ -31,11 +34,46 @@ from shadow_orbit.v0_store import (
     OrbitStoreError,
     OrbitStoreIntegrityError,
     SnapshotNotFoundError,
+    SnapshotReadMeta,
     TenantIsolationError,
-    VALID_FINDING_DISPOSITIONS,
     validate_tenant_identifier,
 )
 from shadow_orbit.validation import parse_aware_datetime
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _extract_snapshot_cutoff(snap: dict[str, Any]) -> str | None:
+    proj = snap.get("projection")
+    if not isinstance(proj, dict):
+        return None
+    cov = proj.get("source_coverage")
+    if isinstance(cov, dict) and cov.get("source_cutoff_at"):
+        return str(cov["source_cutoff_at"])
+    rev = proj.get("review")
+    if isinstance(rev, dict) and rev.get("source_cutoff_at"):
+        return str(rev["source_cutoff_at"])
+    return None
+
+
+def _build_freshness_payload(
+    snaps: Sequence[dict[str, Any]],
+    metas: Sequence[SnapshotReadMeta],
+    *,
+    cutoff_override: str | None = None,
+) -> dict[str, Any]:
+    source_cutoff_at = cutoff_override
+    if source_cutoff_at is None and snaps:
+        source_cutoff_at = _extract_snapshot_cutoff(snaps[0])
+    verified_at = min((m.verified_at for m in metas), default=_utc_now_iso())
+    served_from_cache = bool(metas) and all(m.served_from_cache for m in metas)
+    return {
+        "source_cutoff_at": source_cutoff_at,
+        "verified_at": verified_at,
+        "served_from_cache": served_from_cache,
+    }
 
 
 def _ok(data: Any) -> dict[str, Any]:
@@ -144,7 +182,16 @@ def _record_source_url(
     url = record["source_url"]
     if document.get("contract_version") == "shadow-jira-fixture-v1":
         project = document.get("project") or {}
-        return url if url == jira_browse_url(project.get("site_key"), record.get("key")) else None
+        return (
+            url
+            if url
+            == jira_browse_url(
+                project.get("site_key"),
+                record.get("key"),
+                browse_base_url=project.get("browse_base_url"),
+            )
+            else None
+        )
     if ref is None or ref.source_instance.source_kind != "github":
         return None
     repo = "/".join(ref.entity_id.split("/")[:2])
@@ -204,6 +251,170 @@ def _snapshot_source_urls(
                 if url := github_source_url(commit.get("source_url"), repo_id, "github_commit", sha):
                     github_urls["github", instance_id, "github_commit", f"{repo_id}/{sha}"] = url
     return jira_urls, github_urls
+
+
+def _url_for_ref(
+    ref_dict: dict[str, Any] | None,
+    jira_urls: dict[str, str],
+    github_urls: dict[tuple[str, str, str, str], str],
+) -> str | None:
+    if not isinstance(ref_dict, dict):
+        return None
+    src = ref_dict.get("source_instance")
+    kind = src.get("source_kind") if isinstance(src, dict) else None
+    eid = str(ref_dict.get("entity_id") or "")
+    if kind == "jira" or ref_dict.get("entity_kind") == "work_item":
+        return jira_urls.get(eid)
+    if kind == "github":
+        return github_urls.get(_entity_identity_tuple(ref_dict))
+    return None
+
+
+def _attach_finding_urls(
+    row: dict[str, Any],
+    *,
+    track: str,
+    jira_urls: dict[str, str],
+    github_urls: dict[tuple[str, str, str, str], str],
+    subject_key: str | None = None,
+    subject_ref: dict[str, Any] | None = None,
+    corroborating_refs: Sequence[dict[str, Any]] = (),
+    parent_pull_request_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    primary_url = (
+        jira_urls.get(subject_key or "")
+        if track == "A"
+        else _url_for_ref(subject_ref, jira_urls, github_urls)
+    )
+    if primary_url:
+        row["source_url"] = primary_url
+    seen_urls: set[str] = {primary_url} if primary_url else set()
+    related: list[dict[str, str]] = []
+    for cref in corroborating_refs:
+        if not isinstance(cref, dict):
+            continue
+        url = _url_for_ref(cref, jira_urls, github_urls)
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        related.append({"label": str(cref.get("entity_id") or url), "url": url})
+    for pr_id in parent_pull_request_ids:
+        if not isinstance(pr_id, str) or not pr_id:
+            continue
+        url = next(
+            (
+                u
+                for (_, _, k, eid), u in github_urls.items()
+                if k == "github_pull_request" and eid == pr_id
+            ),
+            None,
+        )
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        related.append({"label": pr_id, "url": url})
+    if related:
+        row["related_urls"] = related
+    return row
+
+
+_OBSERVATIONAL_RULES = frozenset({"ORBIT-XB-03"})
+
+
+def _is_observational_finding_row(row: dict[str, Any]) -> bool:
+    rule = row.get("rule")
+    if isinstance(rule, str) and rule in _OBSERVATIONAL_RULES:
+        return True
+    rules = row.get("rules")
+    return isinstance(rules, (list, tuple)) and bool(rules) and set(rules).issubset(_OBSERVATIONAL_RULES)
+
+
+def _split_observational_rows(
+    rows: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    active: list[dict[str, Any]] = []
+    observational: list[dict[str, Any]] = []
+    for row in rows:
+        if _is_observational_finding_row(row):
+            observational.append(row)
+        else:
+            active.append(row)
+    return active, observational
+
+
+def _build_observational_summary(
+    obs_rows: Sequence[dict[str, Any]],
+    *,
+    omitted_by_default: bool,
+) -> dict[str, Any] | None:
+    if not obs_rows:
+        return None
+    counts: dict[str, int] = {}
+    samples: list[dict[str, Any]] = []
+    for row in obs_rows:
+        rule_val = row.get("rule")
+        if not isinstance(rule_val, str) or not rule_val:
+            rules = row.get("rules") or ()
+            rule_val = str(rules[0]) if rules else "ORBIT-XB-03"
+        counts[rule_val] = counts.get(rule_val, 0) + 1
+        if omitted_by_default and len(samples) < 3:
+            sample: dict[str, Any] = {
+                "finding_id": row.get("finding_id")
+                or row.get("current_finding_id")
+                or row.get("prior_finding_id"),
+                "rule": rule_val,
+                "subject": row.get("subject"),
+            }
+            if row.get("project_key"):
+                sample["project_key"] = row["project_key"]
+            samples.append(sample)
+    summary: dict[str, Any] = {
+        "counts_by_rule": counts,
+        "total_omitted": len(obs_rows) if omitted_by_default else 0,
+        "omitted_by_default": omitted_by_default,
+    }
+    if samples:
+        summary["sample_items"] = samples
+    return summary
+
+
+def _deduplicate_live_dereference(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse duplicate `(fixture_id, record_locator, status, source_url)` deref rows."""
+    deduped: list[dict[str, Any]] = []
+    index_by_key: dict[tuple[Any, Any, Any, Any], int] = {}
+    for row in rows:
+        key = (
+            row.get("fixture_id"),
+            row.get("record_locator"),
+            row.get("status"),
+            row.get("source_url"),
+        )
+        field_path = row.get("source_field_path")
+        field_val = row.get("field_value")
+        existing_idx = index_by_key.get(key)
+        if existing_idx is None:
+            merged = dict(row)
+            if field_path:
+                merged["source_field_paths"] = [field_path]
+            index_by_key[key] = len(deduped)
+            deduped.append(merged)
+            continue
+        merged = deduped[existing_idx]
+        fvals = dict(merged.get("field_values") or {})
+        if not fvals:
+            first_key = str(merged.get("source_field_path") or "record")
+            if "field_value" in merged:
+                fvals[first_key] = merged["field_value"]
+        cur_key = str(field_path or "record")
+        fvals[cur_key] = field_val
+        merged["field_values"] = fvals
+        paths: list[str] = list(merged.get("source_field_paths") or [])
+        if field_path and field_path not in paths:
+            paths.append(field_path)
+            merged["source_field_paths"] = paths
+        if merged.get("source_field_path") is None and field_path is not None:
+            merged["source_field_path"] = field_path
+    return deduped
 
 
 def _track_b_logical_key(
@@ -294,6 +505,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "review_label": {"type": ["string", "null"],
                                  "description": "Defaults to the latest verified review cutoff."},
+                "include_observational": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include post-resolution ORBIT-XB-03 observational notes in finding_summaries (otherwise rolled up in observational_summary).",
+                },
+                "include_digests": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "In portfolio mode (project_key='ALL'), include item/PR digests and unlinked key lists; omitted by default to save tokens.",
+                },
+                "fresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, bypass snapshot cache and re-verify SHA-256 on disk.",
+                },
             },
             "required": [],
             "additionalProperties": False,
@@ -319,6 +545,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "project_key": {"type": "string"},
                 "review_label": {"type": "string"},
                 "finding_id": {"type": "string"},
+                "fresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, bypass snapshot cache and re-verify SHA-256 on disk.",
+                },
             },
             "required": [
                 "project_key",
@@ -352,6 +583,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "prior_review_label": {"type": "string"},
                 "current_review_label": {"type": "string"},
+                "include_observational": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include post-resolution ORBIT-XB-03 observational notes in finding transition lists (otherwise rolled up in observational_summary).",
+                },
+                "fresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, bypass snapshot cache and re-verify SHA-256 on disk.",
+                },
             },
             "required": [
                 "prior_review_label",
@@ -430,6 +671,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "include_unconfirmed_mentions": {"type": "boolean", "default": True},
                 "include_structural_links": {"type": "boolean", "default": False},
                 "include_provenance": {"type": "boolean", "default": False},
+                "fresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, bypass snapshot cache and re-verify SHA-256 on disk.",
+                },
             },
             "required": ["review_label"],
             "additionalProperties": False,
@@ -985,23 +1231,71 @@ class OrbitV0Toolkit:
             labels.update(self._store.list_review_labels(organization_key, pk))
         return sorted(labels)
 
-    def _load_portfolio_snapshots(
+    def _load_snapshot_with_meta(
+        self,
+        organization_key: str,
+        project_key: str,
+        review_label: str,
+        *,
+        fresh: bool = False,
+        copy_envelope: bool = True,
+    ) -> tuple[dict[str, Any], SnapshotReadMeta]:
+        if hasattr(self._store, "load_review_snapshot_with_meta"):
+            try:
+                return self._store.load_review_snapshot_with_meta(
+                    organization_key,
+                    project_key,
+                    review_label,
+                    bypass_cache=fresh,
+                    copy_envelope=copy_envelope,
+                )
+            except TypeError:
+                return self._store.load_review_snapshot_with_meta(
+                    organization_key,
+                    project_key,
+                    review_label,
+                    bypass_cache=fresh,
+                )
+        snap = self._store.load_review_snapshot(organization_key, project_key, review_label)
+        return snap, SnapshotReadMeta(verified_at=_utc_now_iso(), served_from_cache=False)
+
+    def _load_portfolio_snapshots_with_meta(
         self,
         organization_key: str,
         review_label: str,
-    ) -> dict[str, dict[str, Any]]:
+        *,
+        fresh: bool = False,
+        copy_envelope: bool = True,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, SnapshotReadMeta]]:
         """Load snapshots strictly within a single `organization_key` for `review_label` (S-033)."""
         org = validate_tenant_identifier(organization_key, "organization_key")
         label = validate_tenant_identifier(review_label, "review_label")
         snaps: dict[str, dict[str, Any]] = {}
+        metas: dict[str, SnapshotReadMeta] = {}
         for pk in self._store.list_projects(org):
-            if label in self._store.list_review_labels(org, pk):
-                snaps[pk] = self._store.load_review_snapshot(org, pk, label)
+            try:
+                snaps[pk], metas[pk] = self._load_snapshot_with_meta(
+                    org, pk, label, fresh=fresh, copy_envelope=copy_envelope,
+                )
+            except SnapshotNotFoundError:
+                continue
         if not snaps:
             avail = self._list_available_labels_in_org(org)
             raise SnapshotNotFoundError(
                 f"No snapshots found for {org}/*/{label}. Available review labels in {org}: {avail}."
             )
+        return snaps, metas
+
+    def _load_portfolio_snapshots(
+        self,
+        organization_key: str,
+        review_label: str,
+        *,
+        fresh: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        snaps, _ = self._load_portfolio_snapshots_with_meta(
+            organization_key, review_label, fresh=fresh,
+        )
         return snaps
 
     def _latest_finding_dispositions(
@@ -1040,15 +1334,33 @@ class OrbitV0Toolkit:
             for record in self._store.list_decisions(org, project, review_label=label)
         })
         self._store.list_finding_dispositions(org, project, review_label=label)
-        cutoffs = self._store._snapshot_review_cutoffs(org, project)
-        cutoff = cutoffs.get(label)
+        raw_cutoff = (projection.get("review") or {}).get("review_cutoff_at")
+        cutoffs_cache: dict[str, datetime | None] | None = None
+
+        def _get_cutoffs() -> dict[str, datetime | None]:
+            nonlocal cutoffs_cache
+            if cutoffs_cache is None:
+                cutoffs_cache = self._store._snapshot_review_cutoffs(org, project)
+            return cutoffs_cache
+
+        if raw_cutoff is not None:
+            try:
+                cutoff: datetime | None = parse_aware_datetime(
+                    raw_cutoff, "review_cutoff_at",
+                ).astimezone(UTC)
+            except ValueError as exc:
+                raise OrbitStoreIntegrityError(
+                    f"Invalid review cutoff in snapshot {label}."
+                ) from exc
+        else:
+            cutoff = _get_cutoffs().get(label)
 
         def within_review(event_label: str, event_at: str) -> bool:
             if event_label == label:
                 return True
             if cutoff is None:
                 return False
-            event_cutoff = cutoffs.get(event_label)
+            event_cutoff = _get_cutoffs().get(event_label)
             if event_cutoff is not None:
                 return (event_cutoff, event_label) <= (cutoff, label)
             return parse_aware_datetime(event_at, "ledger timestamp") <= cutoff
@@ -1156,6 +1468,7 @@ class OrbitV0Toolkit:
         include_project_key_tag: bool = False,
         sibling_projects: list[str] | None = None,
         apply_caps: bool = True,
+        include_observational: bool = False,
     ) -> dict[str, Any]:
         proj = snap["projection"]
         review_meta = proj.get("review") or {}
@@ -1165,6 +1478,10 @@ class OrbitV0Toolkit:
         latest_disps = self._latest_finding_dispositions(
             organization_key, project_key, review_label=review_label
         )
+        bundle_dict = snap.get("evidence_bundle")
+        fixtures_by_id = snap.get("fixtures_by_id") if isinstance(snap.get("fixtures_by_id"), dict) else None
+        jira_urls, github_urls = _snapshot_source_urls(fixtures_by_id or {}, proj.get("fixture_id"))
+
         finding_summaries: list[dict[str, Any]] = []
         for f in proj.get("track_a_findings", []):
             row_a: dict[str, Any] = {
@@ -1179,6 +1496,13 @@ class OrbitV0Toolkit:
                 ),
                 "one_line_summary": f["condition_summary"],
             }
+            _attach_finding_urls(
+                row_a,
+                track="A",
+                jira_urls=jira_urls,
+                github_urls=github_urls,
+                subject_key=f["subject_key"],
+            )
             disp = latest_disps.get(f["finding_id"])
             if disp is not None:
                 row_a["disposition"] = disp.disposition
@@ -1199,6 +1523,15 @@ class OrbitV0Toolkit:
             parent_prs = (f.get("observed_facts") or {}).get("parent_pull_request_ids")
             if isinstance(parent_prs, list) and parent_prs:
                 row_b["parent_pull_request_ids"] = list(parent_prs)
+            _attach_finding_urls(
+                row_b,
+                track="B",
+                jira_urls=jira_urls,
+                github_urls=github_urls,
+                subject_ref=f.get("subject_ref"),
+                corroborating_refs=f.get("corroborating_refs") or (),
+                parent_pull_request_ids=parent_prs if isinstance(parent_prs, list) else (),
+            )
             disp = latest_disps.get(f["finding_id"])
             if disp is not None:
                 row_b["disposition"] = disp.disposition
@@ -1269,9 +1602,6 @@ class OrbitV0Toolkit:
                 sup_row["project_key"] = project_key
             suppressed_track_b_summaries_all.append(sup_row)
 
-        bundle_dict = snap.get("evidence_bundle")
-        fixtures_by_id = snap.get("fixtures_by_id") if isinstance(snap.get("fixtures_by_id"), dict) else None
-        jira_urls, github_urls = _snapshot_source_urls(fixtures_by_id or {}, proj.get("fixture_id"))
         pr_to_work, _ = _extract_pr_to_work_maps(proj, bundle_dict if isinstance(bundle_dict, dict) else {})
         code_entity_counts: dict[str, int] | None = None
         unresolved_reference_summary_all: list[dict[str, Any]] = []
@@ -1510,7 +1840,10 @@ class OrbitV0Toolkit:
                 if row.get("due_at") is not None
             ]
         else:
-            populated_due_entries_all = list(limitations.get("populated_due_date_work_item_keys") or [])
+            populated_due_entries_all = [
+                dict(x) if isinstance(x, dict) else x
+                for x in (limitations.get("populated_due_date_work_item_keys") or [])
+            ]
         populated_due_true_total = max(
             len(populated_due_entries_all),
             int(limitations.get("populated_due_date_count") or 0),
@@ -1527,7 +1860,13 @@ class OrbitV0Toolkit:
         sorted_unlinked_all = sorted(unlinked_item_keys)
         sorted_reopened_all = sorted(reopened_work_item_keys_all)
 
+        obs_summary: dict[str, Any] | None = None
         if apply_caps:
+            active_findings, obs_findings = _split_observational_rows(finding_summaries)
+            obs_summary = _build_observational_summary(
+                obs_findings, omitted_by_default=not include_observational,
+            )
+            effective_findings = finding_summaries if include_observational else active_findings
             work_item_digest, digest_meta = truncate_list(work_item_digest_all, 25)
             pull_request_summaries, pr_meta = truncate_list(raw_pr_rows, 20)
             unresolved_reference_summary, unres_meta = truncate_list(unresolved_reference_summary_all, 20)
@@ -1536,7 +1875,7 @@ class OrbitV0Toolkit:
             populated_due_entries, pop_due_meta = truncate_list(
                 populated_due_entries_all, 50, true_total=populated_due_true_total
             )
-            finding_summaries_out, finding_meta = truncate_list(finding_summaries, DEFAULT_BOUNDED_LIST_CAP)
+            finding_summaries_out, finding_meta = truncate_list(effective_findings, DEFAULT_BOUNDED_LIST_CAP)
             cross_links_out, cross_meta = truncate_list(cross_repo_and_alias_links_all, DEFAULT_BOUNDED_LIST_CAP)
             reopened_keys_out, reopened_meta = truncate_list(sorted_reopened_all, DEFAULT_BOUNDED_LIST_CAP)
             post_cutoff_keys_out, post_cutoff_meta = truncate_list(
@@ -1573,7 +1912,7 @@ class OrbitV0Toolkit:
             truncation = {}
 
         payload: dict[str, Any] = {
-            "review": proj["review"],
+            "review": dict(proj["review"]),
             "source_coverage": src_cov,
             "supporting_facts": compact_supporting_facts,
             "work_item_breakdowns": work_item_breakdowns,
@@ -1607,13 +1946,20 @@ class OrbitV0Toolkit:
                 "post_cutoff_excluded_count": post_cutoff_count,
             },
         }
+        if obs_summary is not None:
+            payload["observational_summary"] = obs_summary
         if apply_caps:
             payload["truncation"] = truncation
             src_cov["post_cutoff_excluded_keys"] = post_cutoff_keys_out
         else:
             payload["_populated_due_total"] = populated_due_true_total
         if post_cutoff_count > 0 or post_cutoff_keys_all:
-            note = str(limitations.get("post_cutoff_excluded_note") or POST_CUTOFF_EXCLUDED_NOTE)
+            raw_note = limitations.get("post_cutoff_excluded_note")
+            note = (
+                POST_CUTOFF_EXCLUDED_NOTE
+                if not raw_note or "source_cutoff_at" in str(raw_note)
+                else str(raw_note)
+            )
             src_cov["post_cutoff_excluded_note"] = note
             payload["post_cutoff_excluded_note"] = note
         if sibling_projects:
@@ -1636,14 +1982,14 @@ class OrbitV0Toolkit:
         organization_key = resolved_org
         try:
             access_scope, project_keys = self._store.accessible_project_scope(organization_key)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(exc, organization_key=organization_key)
 
         rows: list[dict[str, Any]] = []
         for pk in project_keys:
             try:
                 meta = self._store.project_snapshot_metadata(organization_key, pk)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 return self._map_store_error(exc, organization_key=organization_key, project_key=pk)
             rows.append({
                 "project_key": pk,
@@ -1667,7 +2013,16 @@ class OrbitV0Toolkit:
         organization_key: str | None = None,
         project_key: str = "ALL",
         review_label: str | None = None,
+        include_observational: bool = False,
+        include_digests: bool = False,
+        fresh: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(include_observational, bool):
+            return _err("INVALID_INPUT", "include_observational must be a boolean.")
+        if not isinstance(include_digests, bool):
+            return _err("INVALID_INPUT", "include_digests must be a boolean.")
+        if not isinstance(fresh, bool):
+            return _err("INVALID_INPUT", "fresh must be a boolean.")
         resolved_org, org_err = self._resolve_organization_key(organization_key)
         if org_err is not None:
             return org_err
@@ -1675,19 +2030,33 @@ class OrbitV0Toolkit:
         organization_key = resolved_org
         if project_key is None or not str(project_key).strip():
             project_key = "ALL"
+        resolved_label_from_cache = True
         if review_label is None:
             try:
                 if _is_portfolio_project_key(project_key):
-                    dated = [
-                        (cutoff, label)
-                        for pk in self._store.list_projects(organization_key)
-                        for label, cutoff in self._store._snapshot_review_cutoffs(organization_key, pk).items()
-                        if cutoff is not None
-                    ]
+                    dated: list[tuple[datetime, str]] = []
+                    for pk in self._store.list_projects(organization_key):
+                        if hasattr(self._store, "_snapshot_review_cutoffs_with_meta"):
+                            cutoffs, cached_ok = self._store._snapshot_review_cutoffs_with_meta(
+                                organization_key, pk, bypass_cache=fresh,
+                            )
+                        else:
+                            cutoffs = self._store._snapshot_review_cutoffs(organization_key, pk)
+                            cached_ok = False
+                        if not cached_ok:
+                            resolved_label_from_cache = False
+                        for label, cutoff in cutoffs.items():
+                            if cutoff is not None:
+                                dated.append((cutoff, label))
                     review_label = max(dated)[1] if dated else None
+                elif hasattr(self._store, "latest_review_label_with_meta"):
+                    review_label, resolved_label_from_cache = self._store.latest_review_label_with_meta(
+                        organization_key, project_key, bypass_cache=fresh,
+                    )
                 else:
                     review_label = self._store.latest_review_label(organization_key, project_key)
-            except Exception as exc:
+                    resolved_label_from_cache = False
+            except Exception as exc:  # noqa: BLE001
                 return self._map_store_error(exc)
             if review_label is None:
                 return _err("NOT_FOUND", "No dated review snapshot is available.")
@@ -1695,8 +2064,10 @@ class OrbitV0Toolkit:
             return _err("INVALID_INPUT", "review_label must be a non-empty string.")
         if _is_portfolio_project_key(project_key):
             try:
-                snaps = self._load_portfolio_snapshots(organization_key, review_label)
-            except Exception as exc:
+                snaps, snap_metas = self._load_portfolio_snapshots_with_meta(
+                    organization_key, review_label, fresh=fresh, copy_envelope=False,
+                )
+            except Exception as exc:  # noqa: BLE001
                 return self._map_store_error(exc, organization_key=organization_key)
 
             per_project: dict[str, Any] = {}
@@ -1745,11 +2116,17 @@ class OrbitV0Toolkit:
                 if first_review is None:
                     first_review = dict(part["review"])
                     first_cov = dict(part["source_coverage"])
+                part_findings = part["finding_summaries"]
+                if not include_observational:
+                    part_active, _ = _split_observational_rows(part_findings)
+                    part_finding_count = len(part_active)
+                else:
+                    part_finding_count = len(part_findings)
                 per_project[pk] = {
                     "accepted_work_item_count": part["supporting_facts"].get("accepted_work_item_count", 0),
                     "completed_during_period_count": part["supporting_facts"].get("completed_during_period_count", 0),
                     "missing_due_date_count": part["limitation_counts"].get("missing_due_date_count", 0),
-                    "finding_count": len(part["finding_summaries"]),
+                    "finding_count": part_finding_count,
                     "by_status": part["work_item_breakdowns"]["by_status"],
                     "code_entity_counts": part["code_entity_counts"],
                 }
@@ -1806,17 +2183,32 @@ class OrbitV0Toolkit:
             post_cnt_total = max(merged_limits.get("post_cutoff_excluded_count", 0), len(post_keys_sorted))
             first_cov["post_cutoff_excluded_count"] = post_cnt_total
 
-            digest_out, digest_meta = truncate_list(all_digest, 60, true_total=total_items_count)
-            prs_out, pr_meta = truncate_list(all_prs, 40)
+            if include_digests:
+                digest_out, digest_meta = truncate_list(all_digest, 60, true_total=total_items_count)
+                prs_out, pr_meta = truncate_list(all_prs, 40)
+                unlinked_out, unlinked_meta = truncate_list(
+                    all_unlinked_sorted, 50, true_total=max(unlinked_item_total, len(all_unlinked_sorted))
+                )
+            else:
+                digest_out = []
+                prs_out = []
+                unlinked_out = []
+                digest_meta = {"total_count": total_items_count, "returned_count": 0, "omitted_count": 0, "truncated": False}
+                pr_meta = {"total_count": len(all_prs), "returned_count": 0, "omitted_count": 0, "truncated": False}
+                unlinked_meta = {"total_count": unlinked_item_total, "returned_count": 0, "omitted_count": 0, "truncated": False}
+
+            active_port_findings, obs_port_findings = _split_observational_rows(all_findings)
+            obs_port_summary = _build_observational_summary(
+                obs_port_findings, omitted_by_default=not include_observational,
+            )
+            effective_port_findings = all_findings if include_observational else active_port_findings
+
             unres_out, unres_meta = truncate_list(all_unres, 30)
             sup_b_out, sup_b_meta = truncate_list(all_sup_b, 30)
-            unlinked_out, unlinked_meta = truncate_list(
-                all_unlinked_sorted, 50, true_total=max(unlinked_item_total, len(all_unlinked_sorted))
-            )
             pop_due_out, pop_due_meta = truncate_list(
                 all_populated_due_keys, 50, true_total=populated_due_true_total
             )
-            findings_out, findings_meta = truncate_list(all_findings, DEFAULT_BOUNDED_LIST_CAP)
+            findings_out, findings_meta = truncate_list(effective_port_findings, DEFAULT_BOUNDED_LIST_CAP)
             cross_out, cross_meta = truncate_list(all_cross_links, DEFAULT_BOUNDED_LIST_CAP)
             reopened_out, reopened_meta = truncate_list(all_reopened_sorted, DEFAULT_BOUNDED_LIST_CAP)
             post_out, post_meta = truncate_list(
@@ -1831,22 +2223,22 @@ class OrbitV0Toolkit:
             history, history_meta = self._combine_review_history(
                 histories, portfolio=True, limit=DEFAULT_BOUNDED_LIST_CAP,
             )
-            portfolio_truncation = build_truncation_summary(
-                {
-                    **history_meta,
-                    "work_item_digest": digest_meta,
-                    "pull_request_summaries": pr_meta,
-                    "unresolved_reference_summary": unres_meta,
-                    "suppressed_track_b_summaries": sup_b_meta,
-                    "unlinked_work_item_keys": unlinked_meta,
-                    "populated_due_date_work_item_keys": pop_due_meta,
-                    "finding_summaries": findings_meta,
-                    "cross_repo_and_alias_links": cross_meta,
-                    "reopened_work_item_keys": reopened_meta,
-                    "post_cutoff_excluded_keys": post_meta,
-                    "per_project": per_proj_meta,
-                }
-            )
+            trunc_map: dict[str, dict[str, Any]] = {
+                **history_meta,
+                "unresolved_reference_summary": unres_meta,
+                "suppressed_track_b_summaries": sup_b_meta,
+                "populated_due_date_work_item_keys": pop_due_meta,
+                "finding_summaries": findings_meta,
+                "cross_repo_and_alias_links": cross_meta,
+                "reopened_work_item_keys": reopened_meta,
+                "post_cutoff_excluded_keys": post_meta,
+                "per_project": per_proj_meta,
+            }
+            if include_digests:
+                trunc_map["work_item_digest"] = digest_meta
+                trunc_map["pull_request_summaries"] = pr_meta
+                trunc_map["unlinked_work_item_keys"] = unlinked_meta
+            portfolio_truncation = build_truncation_summary(trunc_map)
 
             portfolio_data: dict[str, Any] = {
                 "review": first_review,
@@ -1863,6 +2255,7 @@ class OrbitV0Toolkit:
                 "work_item_digest": digest_out,
                 "work_item_digest_total": total_items_count,
                 "work_item_digest_truncated": bool(digest_meta["truncated"]),
+                "digests_omitted_by_default": not include_digests,
                 "linkage_overview": {
                     "linked_work_item_count": linked_item_total,
                     "unlinked_work_item_count": unlinked_item_total,
@@ -1883,14 +2276,24 @@ class OrbitV0Toolkit:
                 "limitation_counts": merged_limits,
                 "truncation": portfolio_truncation,
             }
+            if obs_port_summary is not None:
+                portfolio_data["observational_summary"] = obs_port_summary
             if post_cnt_total > 0 or post_keys_sorted:
                 first_cov["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
                 portfolio_data["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
+            freshness = _build_freshness_payload(
+                [snaps[pk] for pk in sorted(snaps)],
+                [snap_metas[pk] for pk in sorted(snaps)],
+                cutoff_override=first_cov.get("source_cutoff_at") or first_review.get("source_cutoff_at"),
+            )
+            if not resolved_label_from_cache:
+                freshness["served_from_cache"] = False
+            portfolio_data["freshness"] = freshness
             return _ok(portfolio_data)
 
         try:
-            snap = self._store.load_review_snapshot(
-                organization_key, project_key, review_label
+            snap, snap_meta = self._load_snapshot_with_meta(
+                organization_key, project_key, review_label, fresh=fresh, copy_envelope=False,
             )
             siblings = [
                 p
@@ -1898,12 +2301,21 @@ class OrbitV0Toolkit:
                 if p != project_key
                 and review_label in self._store.list_review_labels(organization_key, p)
             ]
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
         try:
-            return _ok(self._summarize_single_snapshot(snap, sibling_projects=siblings or None))
+            single_data = self._summarize_single_snapshot(
+                snap,
+                sibling_projects=siblings or None,
+                include_observational=include_observational,
+            )
+            freshness = _build_freshness_payload([snap], [snap_meta])
+            if not resolved_label_from_cache:
+                freshness["served_from_cache"] = False
+            single_data["freshness"] = freshness
+            return _ok(single_data)
         except OrbitStoreError as exc:
             return self._map_store_error(exc)
 
@@ -1913,7 +2325,10 @@ class OrbitV0Toolkit:
         project_key: str = "",
         review_label: str = "",
         finding_id: str = "",
+        fresh: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(fresh, bool):
+            return _err("INVALID_INPUT", "fresh must be a boolean.")
         resolved_org, org_err = self._resolve_organization_key(organization_key)
         if org_err is not None:
             return org_err
@@ -1922,13 +2337,19 @@ class OrbitV0Toolkit:
         if not isinstance(finding_id, str) or not finding_id.strip():
             return _err("INVALID_INPUT", "finding_id must be a non-empty string.")
         try:
-            snap = self._store.load_review_snapshot(
-                organization_key, project_key, review_label
+            snap, snap_meta = self._load_snapshot_with_meta(
+                organization_key,
+                project_key,
+                review_label,
+                fresh=fresh,
+                copy_envelope=False,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
+
+        freshness = _build_freshness_payload([snap], [snap_meta])
 
         proj = snap["projection"]
         fixtures_by_id = snap.get("fixtures_by_id") or {}
@@ -1950,7 +2371,7 @@ class OrbitV0Toolkit:
                         "record_locator": f"work_items[{f['subject_key']}]",
                         "status": dres.status,
                         "error_message": dres.error_message,
-                        "record": dres.record,
+                        "record": copy.deepcopy(dres.record),
                     }
                     if dres.status == "RESOLVED" and (url := _record_source_url(jira_doc, dres.record)):
                         deref["source_url"] = url
@@ -1958,8 +2379,9 @@ class OrbitV0Toolkit:
                 return _ok(
                     {
                         "track": "A",
-                        "finding": f,
+                        "finding": copy.deepcopy(f),
                         "live_dereference": live_deref,
+                        "freshness": freshness,
                     }
                 )
 
@@ -2014,8 +2436,8 @@ class OrbitV0Toolkit:
                         "source_field_path": prov_dict.get("source_field_path"),
                         "status": dres.status,
                         "error_message": dres.error_message,
-                        "record": dres.record,
-                        "field_value": dres.field_value,
+                        "record": copy.deepcopy(dres.record),
+                        "field_value": copy.deepcopy(dres.field_value),
                     }
                     if dres.status == "RESOLVED" and (url := _record_source_url(fix_doc, dres.record, expected_ref)):
                         deref["source_url"] = url
@@ -2024,8 +2446,9 @@ class OrbitV0Toolkit:
                 return _ok(
                     {
                         "track": "B",
-                        "finding": f,
-                        "live_dereference": live_deref,
+                        "finding": copy.deepcopy(f),
+                        "live_dereference": _deduplicate_live_dereference(live_deref),
+                        "freshness": freshness,
                     }
                 )
 
@@ -2046,9 +2469,18 @@ class OrbitV0Toolkit:
         include_project_key_tag: bool = False,
         sibling_projects: list[str] | None = None,
         apply_caps: bool = True,
+        include_observational: bool = False,
     ) -> dict[str, Any]:
         prior_proj = prior_snap["projection"]
         current_proj = current_snap["projection"]
+        prior_jira_urls, prior_github_urls = _snapshot_source_urls(
+            prior_snap.get("fixtures_by_id") or {}, prior_proj.get("fixture_id"),
+        )
+        curr_jira_urls, curr_github_urls = _snapshot_source_urls(
+            current_snap.get("fixtures_by_id") or {}, current_proj.get("fixture_id"),
+        )
+        merged_jira_urls = {**prior_jira_urls, **curr_jira_urls}
+        merged_github_urls = {**prior_github_urls, **curr_github_urls}
 
         changes = current_proj.get("changes_since_prior_review", {})
         if (
@@ -2121,6 +2553,8 @@ class OrbitV0Toolkit:
                     "created_at": c_item.get("created_at"),
                     "updated_at": c_item.get("updated_at"),
                 }
+                if url := curr_jira_urls.get(key):
+                    open_row["source_url"] = url
                 if c_item.get("due_at") is not None:
                     open_row["due_at"] = c_item["due_at"]
                 if include_project_key_tag:
@@ -2233,9 +2667,7 @@ class OrbitV0Toolkit:
                         row["reason"] = "evaluation_suppressed"
                     elif subject is None:
                         row["reason"] = "subject_not_observed"
-                    elif subject.get("status_category") not in {"todo", "in_progress", "blocked", "done"}:
-                        row["reason"] = "subject_not_evaluable"
-                    elif subject["status_category"] != "done" and (
+                    elif subject.get("status_category") not in {"todo", "in_progress", "blocked", "done"} or subject["status_category"] != "done" and (
                         (set(row["rules"]) & {"BLOCKED_HIGH_PRIORITY", "OVERDUE_HIGH_PRIORITY"}
                          and subject.get("priority_band") in {None, "unknown"})
                         or ("OVERDUE_HIGH_PRIORITY" in row["rules"] and subject.get("due_at") is None)
@@ -2267,62 +2699,93 @@ class OrbitV0Toolkit:
 
         for key in sorted(set(prior_a) | set(curr_a)):
             if key in curr_a and key not in prior_a:
-                newly_appeared.append(
-                    _attach_new_disp({
-                        "track": "A",
-                        "finding_id": curr_a[key]["finding_id"],
-                        "subject": curr_a[key]["subject_key"],
-                        "rules": curr_a[key]["rule_keys"],
-                    }, curr_a[key]["finding_id"])
+                row_new = _attach_new_disp({
+                    "track": "A",
+                    "finding_id": curr_a[key]["finding_id"],
+                    "subject": curr_a[key]["subject_key"],
+                    "rules": list(curr_a[key]["rule_keys"]),
+                }, curr_a[key]["finding_id"])
+                _attach_finding_urls(
+                    row_new, track="A", jira_urls=curr_jira_urls, github_urls=curr_github_urls,
+                    subject_key=curr_a[key]["subject_key"],
                 )
+                newly_appeared.append(row_new)
             elif key in prior_a and key not in curr_a:
-                _record_absent_finding({
+                row_abs = {
                     "track": "A",
                     "prior_finding_id": prior_a[key]["finding_id"],
                     "subject": prior_a[key]["subject_key"],
-                    "rules": prior_a[key]["rule_keys"],
-                }, key)
-            else:
-                persisting.append(
-                    _attach_persisting_disp({
-                        "track": "A",
-                        "prior_finding_id": prior_a[key]["finding_id"],
-                        "current_finding_id": curr_a[key]["finding_id"],
-                        "subject": curr_a[key]["subject_key"],
-                        "rules": curr_a[key]["rule_keys"],
-                    }, prior_a[key]["finding_id"], curr_a[key]["finding_id"])
+                    "rules": list(prior_a[key]["rule_keys"]),
+                }
+                _attach_finding_urls(
+                    row_abs, track="A", jira_urls=merged_jira_urls, github_urls=merged_github_urls,
+                    subject_key=prior_a[key]["subject_key"],
                 )
+                _record_absent_finding(row_abs, key)
+            else:
+                row_per = _attach_persisting_disp({
+                    "track": "A",
+                    "prior_finding_id": prior_a[key]["finding_id"],
+                    "current_finding_id": curr_a[key]["finding_id"],
+                    "subject": curr_a[key]["subject_key"],
+                    "rules": list(curr_a[key]["rule_keys"]),
+                }, prior_a[key]["finding_id"], curr_a[key]["finding_id"])
+                _attach_finding_urls(
+                    row_per, track="A", jira_urls=curr_jira_urls, github_urls=curr_github_urls,
+                    subject_key=curr_a[key]["subject_key"],
+                )
+                persisting.append(row_per)
 
         for key in sorted(set(prior_b) | set(curr_b)):
             if key in curr_b and key not in prior_b:
-                newly_appeared.append(
-                    _attach_new_disp({
-                        "track": "B",
-                        "finding_id": curr_b[key]["finding_id"],
-                        "subject": curr_b[key]["subject_ref"]["entity_id"],
-                        "subject_ref": curr_b[key]["subject_ref"],
-                        "rules": [curr_b[key]["rule_id"]],
-                    }, curr_b[key]["finding_id"])
+                fb = curr_b[key]
+                row_new_b = _attach_new_disp({
+                    "track": "B",
+                    "finding_id": fb["finding_id"],
+                    "subject": fb["subject_ref"]["entity_id"],
+                    "subject_ref": copy.deepcopy(fb["subject_ref"]),
+                    "rules": [fb["rule_id"]],
+                }, fb["finding_id"])
+                _attach_finding_urls(
+                    row_new_b, track="B", jira_urls=curr_jira_urls, github_urls=curr_github_urls,
+                    subject_ref=fb.get("subject_ref"),
+                    corroborating_refs=fb.get("corroborating_refs") or (),
+                    parent_pull_request_ids=(fb.get("observed_facts") or {}).get("parent_pull_request_ids") or (),
                 )
+                newly_appeared.append(row_new_b)
             elif key in prior_b and key not in curr_b:
-                _record_absent_finding({
+                fb = prior_b[key]
+                row_abs_b = {
+                    "track": "B",
+                    "prior_finding_id": fb["finding_id"],
+                    "subject": fb["subject_ref"]["entity_id"],
+                    "subject_ref": copy.deepcopy(fb["subject_ref"]),
+                    "rules": [fb["rule_id"]],
+                }
+                _attach_finding_urls(
+                    row_abs_b, track="B", jira_urls=merged_jira_urls, github_urls=merged_github_urls,
+                    subject_ref=fb.get("subject_ref"),
+                    corroborating_refs=fb.get("corroborating_refs") or (),
+                    parent_pull_request_ids=(fb.get("observed_facts") or {}).get("parent_pull_request_ids") or (),
+                )
+                _record_absent_finding(row_abs_b, key)
+            else:
+                fb = curr_b[key]
+                row_per_b = _attach_persisting_disp({
                     "track": "B",
                     "prior_finding_id": prior_b[key]["finding_id"],
-                    "subject": prior_b[key]["subject_ref"]["entity_id"],
-                    "subject_ref": prior_b[key]["subject_ref"],
-                    "rules": [prior_b[key]["rule_id"]],
-                }, key)
-            else:
-                persisting.append(
-                    _attach_persisting_disp({
-                        "track": "B",
-                        "prior_finding_id": prior_b[key]["finding_id"],
-                        "current_finding_id": curr_b[key]["finding_id"],
-                        "subject": curr_b[key]["subject_ref"]["entity_id"],
-                        "subject_ref": curr_b[key]["subject_ref"],
-                        "rules": [curr_b[key]["rule_id"]],
-                    }, prior_b[key]["finding_id"], curr_b[key]["finding_id"])
+                    "current_finding_id": fb["finding_id"],
+                    "subject": fb["subject_ref"]["entity_id"],
+                    "subject_ref": copy.deepcopy(fb["subject_ref"]),
+                    "rules": [fb["rule_id"]],
+                }, prior_b[key]["finding_id"], fb["finding_id"])
+                _attach_finding_urls(
+                    row_per_b, track="B", jira_urls=curr_jira_urls, github_urls=curr_github_urls,
+                    subject_ref=fb.get("subject_ref"),
+                    corroborating_refs=fb.get("corroborating_refs") or (),
+                    parent_pull_request_ids=(fb.get("observed_facts") or {}).get("parent_pull_request_ids") or (),
                 )
+                persisting.append(row_per_b)
 
         prior_live_c = self._review_history(prior_snap)
         curr_live_c = self._review_history(current_snap)
@@ -2355,13 +2818,30 @@ class OrbitV0Toolkit:
                 })
             )
 
+        cmp_obs_summary: dict[str, Any] | None = None
         if apply_caps:
+            new_act, new_obs = _split_observational_rows(newly_appeared)
+            res_act, res_obs = _split_observational_rows(resolved)
+            per_act, per_obs = _split_observational_rows(persisting)
+            unable_act, unable_obs = _split_observational_rows(unable_to_reassess)
+            cmp_obs_rows = [*new_obs, *res_obs, *per_obs, *unable_obs]
+            cmp_obs_summary = _build_observational_summary(
+                cmp_obs_rows, omitted_by_default=not include_observational,
+            )
             deltas_out, deltas_meta = truncate_list(work_item_deltas, DEFAULT_BOUNDED_LIST_CAP)
             open_out, open_meta = truncate_list(still_open_items, 25)
-            new_f_out, new_f_meta = truncate_list(newly_appeared, DEFAULT_BOUNDED_LIST_CAP)
-            res_f_out, res_f_meta = truncate_list(resolved, DEFAULT_BOUNDED_LIST_CAP)
-            unable_out, unable_meta = truncate_list(unable_to_reassess, DEFAULT_BOUNDED_LIST_CAP)
-            per_f_out, per_f_meta = truncate_list(persisting, DEFAULT_BOUNDED_LIST_CAP)
+            new_f_out, new_f_meta = truncate_list(
+                newly_appeared if include_observational else new_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
+            res_f_out, res_f_meta = truncate_list(
+                resolved if include_observational else res_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
+            unable_out, unable_meta = truncate_list(
+                unable_to_reassess if include_observational else unable_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
+            per_f_out, per_f_meta = truncate_list(
+                persisting if include_observational else per_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
             commit_out, commit_meta = truncate_list(commitment_progression, DEFAULT_BOUNDED_LIST_CAP)
             cmp_truncation = build_truncation_summary(
                 {
@@ -2399,6 +2879,8 @@ class OrbitV0Toolkit:
             "persisting_findings": per_f_out,
             "commitment_progression": commit_out,
         }
+        if cmp_obs_summary is not None:
+            out_payload["observational_summary"] = cmp_obs_summary
         if apply_caps:
             out_payload["truncation"] = cmp_truncation
         if sibling_projects:
@@ -2414,7 +2896,13 @@ class OrbitV0Toolkit:
         project_key: str = "ALL",
         prior_review_label: str = "",
         current_review_label: str = "",
+        include_observational: bool = False,
+        fresh: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(include_observational, bool):
+            return _err("INVALID_INPUT", "include_observational must be a boolean.")
+        if not isinstance(fresh, bool):
+            return _err("INVALID_INPUT", "fresh must be a boolean.")
         resolved_org, org_err = self._resolve_organization_key(organization_key)
         if org_err is not None:
             return org_err
@@ -2434,9 +2922,13 @@ class OrbitV0Toolkit:
 
         if _is_portfolio_project_key(project_key):
             try:
-                prior_snaps = self._load_portfolio_snapshots(organization_key, prior_review_label)
-                curr_snaps = self._load_portfolio_snapshots(organization_key, current_review_label)
-            except Exception as exc:
+                prior_snaps, prior_metas = self._load_portfolio_snapshots_with_meta(
+                    organization_key, prior_review_label, fresh=fresh, copy_envelope=False,
+                )
+                curr_snaps, curr_metas = self._load_portfolio_snapshots_with_meta(
+                    organization_key, current_review_label, fresh=fresh, copy_envelope=False,
+                )
+            except Exception as exc:  # noqa: BLE001
                 return self._map_store_error(exc, organization_key=organization_key)
 
             all_pks = sorted(set(prior_snaps) & set(curr_snaps))
@@ -2486,14 +2978,31 @@ class OrbitV0Toolkit:
                     "unchanged_in_progress_count": sub["unchanged_in_progress_count"],
                 }
 
+            all_new_act, all_new_obs = _split_observational_rows(all_new_f)
+            all_res_act, all_res_obs = _split_observational_rows(all_res_f)
+            all_per_act, all_per_obs = _split_observational_rows(all_per_f)
+            all_unable_act, all_unable_obs = _split_observational_rows(all_unable_f)
+            port_cmp_obs = _build_observational_summary(
+                [*all_new_obs, *all_res_obs, *all_per_obs, *all_unable_obs],
+                omitted_by_default=not include_observational,
+            )
+
             all_open.sort(key=lambda r: (str(r.get("key") or ""), str(r.get("project_key") or "")))
             deltas_out, deltas_meta = truncate_list(all_deltas, DEFAULT_BOUNDED_LIST_CAP)
             open_out, open_meta = truncate_list(all_open, 50)
-            new_f_out, new_f_meta = truncate_list(all_new_f, DEFAULT_BOUNDED_LIST_CAP)
-            res_f_out, res_f_meta = truncate_list(all_res_f, DEFAULT_BOUNDED_LIST_CAP)
-            unable_out, unable_meta = truncate_list(all_unable_f, DEFAULT_BOUNDED_LIST_CAP)
+            new_f_out, new_f_meta = truncate_list(
+                all_new_f if include_observational else all_new_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
+            res_f_out, res_f_meta = truncate_list(
+                all_res_f if include_observational else all_res_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
+            unable_out, unable_meta = truncate_list(
+                all_unable_f if include_observational else all_unable_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
             omitted_out, omitted_meta = truncate_list(omitted_projects, DEFAULT_BOUNDED_LIST_CAP)
-            per_f_out, per_f_meta = truncate_list(all_per_f, DEFAULT_BOUNDED_LIST_CAP)
+            per_f_out, per_f_meta = truncate_list(
+                all_per_f if include_observational else all_per_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
             commit_out, commit_meta = truncate_list(all_commits, DEFAULT_BOUNDED_LIST_CAP)
             per_proj_items, per_proj_meta = truncate_list(
                 sorted(per_project.items(), key=lambda kv: kv[0]),
@@ -2512,34 +3021,43 @@ class OrbitV0Toolkit:
                     "per_project": per_proj_meta,
                 }
             )
-            return _ok(
-                {
-                    "organization_key": organization_key,
-                    "project_key": project_key.strip(),
-                    "projects_included": all_pks,
-                    "omitted_projects": omitted_out,
-                    "per_project": dict(per_proj_items),
-                    "prior_review_label": prior_review_label,
-                    "current_review_label": current_review_label,
-                    "comparison_mode": next(iter(modes)) if len(modes) == 1 else ("mixed" if modes else "unavailable"),
-                    "work_item_deltas": deltas_out,
-                    "still_open_items": open_out,
-                    "unchanged_in_progress_count": unchanged_tot,
-                    "newly_appeared_findings": new_f_out,
-                    "resolved_findings": res_f_out,
-                    "unable_to_reassess_findings": unable_out,
-                    "persisting_findings": per_f_out,
-                    "commitment_progression": commit_out,
-                    "truncation": port_truncation,
-                }
-            )
+            curr_cutoffs = [
+                c for c in (_extract_snapshot_cutoff(curr_snaps[pk]) for pk in sorted(curr_snaps)) if c
+            ]
+            port_cmp_payload: dict[str, Any] = {
+                "organization_key": organization_key,
+                "project_key": project_key.strip(),
+                "projects_included": all_pks,
+                "omitted_projects": omitted_out,
+                "per_project": dict(per_proj_items),
+                "prior_review_label": prior_review_label,
+                "current_review_label": current_review_label,
+                "comparison_mode": next(iter(modes)) if len(modes) == 1 else ("mixed" if modes else "unavailable"),
+                "work_item_deltas": deltas_out,
+                "still_open_items": open_out,
+                "unchanged_in_progress_count": unchanged_tot,
+                "newly_appeared_findings": new_f_out,
+                "resolved_findings": res_f_out,
+                "unable_to_reassess_findings": unable_out,
+                "persisting_findings": per_f_out,
+                "commitment_progression": commit_out,
+                "truncation": port_truncation,
+                "freshness": _build_freshness_payload(
+                    [curr_snaps[pk] for pk in sorted(curr_snaps)],
+                    list(prior_metas.values()) + list(curr_metas.values()),
+                    cutoff_override=curr_cutoffs[0] if curr_cutoffs else None,
+                ),
+            }
+            if port_cmp_obs is not None:
+                port_cmp_payload["observational_summary"] = port_cmp_obs
+            return _ok(port_cmp_payload)
 
         try:
-            prior_snap = self._store.load_review_snapshot(
-                organization_key, project_key, prior_review_label
+            prior_snap, prior_meta = self._load_snapshot_with_meta(
+                organization_key, project_key, prior_review_label, fresh=fresh, copy_envelope=False,
             )
-            current_snap = self._store.load_review_snapshot(
-                organization_key, project_key, current_review_label
+            current_snap, curr_meta = self._load_snapshot_with_meta(
+                organization_key, project_key, current_review_label, fresh=fresh, copy_envelope=False,
             )
             siblings = [
                 p
@@ -2547,23 +3065,28 @@ class OrbitV0Toolkit:
                 if p != project_key
                 and current_review_label in self._store.list_review_labels(organization_key, p)
             ]
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
 
         try:
-            return _ok(
-                self._compare_single_project_snaps(
-                    prior_snap=prior_snap,
-                    current_snap=current_snap,
-                    organization_key=organization_key,
-                    project_key=project_key,
-                    prior_review_label=prior_review_label,
-                    current_review_label=current_review_label,
-                    sibling_projects=siblings or None,
-                )
+            cmp_data = self._compare_single_project_snaps(
+                prior_snap=prior_snap,
+                current_snap=current_snap,
+                organization_key=organization_key,
+                project_key=project_key,
+                prior_review_label=prior_review_label,
+                current_review_label=current_review_label,
+                sibling_projects=siblings or None,
+                include_observational=include_observational,
             )
+            cmp_data["freshness"] = _build_freshness_payload(
+                [current_snap],
+                [prior_meta, curr_meta],
+                cutoff_override=_extract_snapshot_cutoff(current_snap),
+            )
+            return _ok(cmp_data)
         except OrbitStoreError as exc:
             return self._map_store_error(exc)
 
@@ -3204,6 +3727,10 @@ class OrbitV0Toolkit:
             ):
                 continue
             fc = dict(f)
+            _attach_finding_urls(
+                fc, track="A", jira_urls=jira_urls, github_urls=github_urls,
+                subject_key=f["subject_key"],
+            )
             if include_project_key_tag and snap_project_key:
                 fc["project_key"] = snap_project_key
             matched_track_a.append(fc)
@@ -3231,6 +3758,12 @@ class OrbitV0Toolkit:
                 ):
                     continue
                 fc = dict(f)
+                _attach_finding_urls(
+                    fc, track="B", jira_urls=jira_urls, github_urls=github_urls,
+                    subject_ref=f.get("subject_ref"),
+                    corroborating_refs=f.get("corroborating_refs") or (),
+                    parent_pull_request_ids=(f.get("observed_facts") or {}).get("parent_pull_request_ids") or (),
+                )
                 if include_project_key_tag and snap_project_key:
                     fc["project_key"] = snap_project_key
                 matched.append(fc)
@@ -3307,7 +3840,7 @@ class OrbitV0Toolkit:
 
         def _compact_entry(entry: dict[str, Any], drop_keys: frozenset[str]) -> dict[str, Any]:
             if include_provenance:
-                return entry
+                return copy.deepcopy(entry)
             out: dict[str, Any] = {}
             for k, v in entry.items():
                 if k in drop_keys:
@@ -3322,6 +3855,8 @@ class OrbitV0Toolkit:
                     out[k] = "Unobserved in snapshot."
                 elif k == "deterministic_explanation" and isinstance(v, str) and " (Mentioned Jira key " in v and v.endswith("was not observed.)."):
                     out[k] = v.split(" (Mentioned Jira key ", 1)[0] + "."
+                elif isinstance(v, (dict, list)):
+                    out[k] = copy.deepcopy(v)
                 else:
                     out[k] = v
             if "observed_facts" in drop_keys:
@@ -3332,7 +3867,7 @@ class OrbitV0Toolkit:
 
         def _compact_code_entity(ce: dict[str, Any]) -> dict[str, Any]:
             if include_provenance:
-                return ce
+                return copy.deepcopy(ce)
             out: dict[str, Any] = {}
             for k, v in ce.items():
                 if v is None or (k == "linked_work_item_keys" and v == []):
@@ -3345,6 +3880,8 @@ class OrbitV0Toolkit:
                     out[k] = _bound_str(v, 160)
                 elif k == "message":
                     out[k] = _bound_str(v, 200)
+                elif isinstance(v, (dict, list)):
+                    out[k] = copy.deepcopy(v)
                 else:
                     out[k] = v
             return out
@@ -3354,7 +3891,7 @@ class OrbitV0Toolkit:
             meta = obs_lifecycle_meta.get(key, {})
             transitions = transitions_by_key.get(key)
             if include_provenance:
-                row = dict(item)
+                row = copy.deepcopy(item)
             else:
                 row = {}
                 for k in compact_work_item_keys:
@@ -3369,7 +3906,7 @@ class OrbitV0Toolkit:
                     row["assignee"] = assignee_val
                 if int(item.get("reopen_count") or 0) > 0 or had_reopen_cycle is True:
                     row["reopen_count"] = int(item.get("reopen_count") or 0)
-                    row["reopen_events"] = list(item.get("reopen_events") or [])
+                    row["reopen_events"] = [dict(ev) if isinstance(ev, dict) else ev for ev in (item.get("reopen_events") or [])]
                 if entity_filter or work_filter_active or has_pr_gov_filter:
                     if "linked_pr_count" in item:
                         row["linked_pr_count"] = item["linked_pr_count"]
@@ -3378,7 +3915,7 @@ class OrbitV0Toolkit:
                     if item.get("linked_repos"):
                         row["linked_repos"] = list(item["linked_repos"])
                     if item.get("cross_repo_or_alias_links"):
-                        row["cross_repo_or_alias_links"] = list(item["cross_repo_or_alias_links"])
+                        row["cross_repo_or_alias_links"] = [dict(cr) if isinstance(cr, dict) else cr for cr in item["cross_repo_or_alias_links"]]
             if include_project_key_tag and snap_project_key:
                 row["project_key"] = snap_project_key
             if url := jira_urls.get(key):
@@ -3425,7 +3962,10 @@ class OrbitV0Toolkit:
         pr_state: str | None = None,
         has_approved_review: bool | None = None,
         has_changes_requested: bool | None = None,
+        fresh: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(fresh, bool):
+            return _err("INVALID_INPUT", "fresh must be a boolean.")
         resolved_org, org_err = self._resolve_organization_key(organization_key)
         if org_err is not None:
             return org_err
@@ -3435,21 +3975,21 @@ class OrbitV0Toolkit:
             return _err("INVALID_INPUT", "review_label must be a non-empty string.")
         if project_key is None or not str(project_key).strip():
             project_key = "ALL"
-        if entity_ids is not None:
-            if not isinstance(entity_ids, (list, tuple)) or not all(
-                isinstance(x, str) for x in entity_ids
-            ):
-                return _err(
-                    "INVALID_INPUT", "entity_ids must be a list of strings or null."
-                )
-        if status_categories is not None:
-            if not isinstance(status_categories, (list, tuple)) or not all(
-                isinstance(x, str) for x in status_categories
-            ):
-                return _err(
-                    "INVALID_INPUT",
-                    "status_categories must be a list of strings or null.",
-                )
+        if entity_ids is not None and (
+            not isinstance(entity_ids, (list, tuple))
+            or not all(isinstance(x, str) for x in entity_ids)
+        ):
+            return _err(
+                "INVALID_INPUT", "entity_ids must be a list of strings or null."
+            )
+        if status_categories is not None and (
+            not isinstance(status_categories, (list, tuple))
+            or not all(isinstance(x, str) for x in status_categories)
+        ):
+            return _err(
+                "INVALID_INPUT",
+                "status_categories must be a list of strings or null.",
+            )
         if text_query is not None and not isinstance(text_query, str):
             return _err("INVALID_INPUT", "text_query must be a string or null.")
         if code_entity_kinds is not None:
@@ -3526,21 +4066,25 @@ class OrbitV0Toolkit:
         siblings: list[str] = []
         try:
             if is_portfolio:
-                snaps_map = self._load_portfolio_snapshots(organization_key, review_label)
-                snaps_ordered = [snaps_map[pk] for pk in sorted(snaps_map)]
+                snaps_map, snap_metas_map = self._load_portfolio_snapshots_with_meta(
+                    organization_key, review_label, fresh=fresh, copy_envelope=False,
+                )
+                ordered_pks = sorted(snaps_map)
+                snaps_ordered = [snaps_map[pk] for pk in ordered_pks]
+                snap_metas_ordered = [snap_metas_map[pk] for pk in ordered_pks]
             else:
-                snaps_ordered = [
-                    self._store.load_review_snapshot(
-                        organization_key, project_key, review_label
-                    )
-                ]
+                single_snap, single_meta = self._load_snapshot_with_meta(
+                    organization_key, project_key, review_label, fresh=fresh, copy_envelope=False,
+                )
+                snaps_ordered = [single_snap]
+                snap_metas_ordered = [single_meta]
                 siblings = [
                     p
                     for p in self._store.list_projects(organization_key)
                     if p != project_key
                     and review_label in self._store.list_review_labels(organization_key, p)
                 ]
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc,
                 organization_key=organization_key,
@@ -3815,6 +4359,11 @@ class OrbitV0Toolkit:
             data_out["scope_warning"] = _format_scope_warning(
                 organization_key, project_key, siblings
             )
+        data_out["freshness"] = _build_freshness_payload(
+            snaps_ordered,
+            snap_metas_ordered,
+            cutoff_override=cov.get("source_cutoff_at"),
+        )
         return _ok(data_out)
 
     def record_review_decision(
@@ -3838,14 +4387,14 @@ class OrbitV0Toolkit:
             return org_err
         assert resolved_org is not None
         organization_key = resolved_org
-        if linked_entity_ids is not None:
-            if not isinstance(linked_entity_ids, (list, tuple)) or not all(
-                isinstance(x, str) for x in linked_entity_ids
-            ):
-                return _err(
-                    "INVALID_INPUT",
-                    "linked_entity_ids must be a list of strings or null.",
-                )
+        if linked_entity_ids is not None and (
+            not isinstance(linked_entity_ids, (list, tuple))
+            or not all(isinstance(x, str) for x in linked_entity_ids)
+        ):
+            return _err(
+                "INVALID_INPUT",
+                "linked_entity_ids must be a list of strings or null.",
+            )
         try:
             record = self._store.record_decision(
                 organization_key=organization_key,
@@ -3857,7 +4406,7 @@ class OrbitV0Toolkit:
                 approved_by=self._authenticated_principal,
                 linked_entity_ids=linked_entity_ids,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(exc)
         return _ok(record.to_dict())
 
@@ -3899,7 +4448,7 @@ class OrbitV0Toolkit:
                 origin_decision_id=origin_decision_id,
                 verification_criteria=verification_criteria,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(exc)
         return _ok(record.to_dict())
 
@@ -3970,7 +4519,7 @@ class OrbitV0Toolkit:
                 row for row in self._store._load_commitment_transitions(organization_key, proj)
                 if row.commitment_id == updated.commitment_id
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
@@ -4026,7 +4575,7 @@ class OrbitV0Toolkit:
             snap = self._store.load_review_snapshot(
                 organization_key, project_key, review_label
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
@@ -4058,7 +4607,7 @@ class OrbitV0Toolkit:
                 approved_by=self._authenticated_principal,
                 rationale=rationale,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
