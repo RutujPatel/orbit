@@ -7,7 +7,8 @@ idempotent write tools over `LocalOrbitStore`.
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 from shadow_orbit.evidence_types import EntityRef, ProvenanceRef, SourceInstance
@@ -31,11 +32,47 @@ from shadow_orbit.v0_store import (
     OrbitStoreError,
     OrbitStoreIntegrityError,
     SnapshotNotFoundError,
+    SnapshotReadMeta,
     TenantIsolationError,
     VALID_FINDING_DISPOSITIONS,
     validate_tenant_identifier,
 )
 from shadow_orbit.validation import parse_aware_datetime
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _extract_snapshot_cutoff(snap: dict[str, Any]) -> str | None:
+    proj = snap.get("projection")
+    if not isinstance(proj, dict):
+        return None
+    cov = proj.get("source_coverage")
+    if isinstance(cov, dict) and cov.get("source_cutoff_at"):
+        return str(cov["source_cutoff_at"])
+    rev = proj.get("review")
+    if isinstance(rev, dict) and rev.get("source_cutoff_at"):
+        return str(rev["source_cutoff_at"])
+    return None
+
+
+def _build_freshness_payload(
+    snaps: Sequence[dict[str, Any]],
+    metas: Sequence[SnapshotReadMeta],
+    *,
+    cutoff_override: str | None = None,
+) -> dict[str, Any]:
+    source_cutoff_at = cutoff_override
+    if source_cutoff_at is None and snaps:
+        source_cutoff_at = _extract_snapshot_cutoff(snaps[0])
+    verified_at = min((m.verified_at for m in metas), default=_utc_now_iso())
+    served_from_cache = bool(metas) and all(m.served_from_cache for m in metas)
+    return {
+        "source_cutoff_at": source_cutoff_at,
+        "verified_at": verified_at,
+        "served_from_cache": served_from_cache,
+    }
 
 
 def _ok(data: Any) -> dict[str, Any]:
@@ -294,6 +331,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "review_label": {"type": ["string", "null"],
                                  "description": "Defaults to the latest verified review cutoff."},
+                "fresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, bypass snapshot cache and re-verify SHA-256 on disk.",
+                },
             },
             "required": [],
             "additionalProperties": False,
@@ -319,6 +361,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "project_key": {"type": "string"},
                 "review_label": {"type": "string"},
                 "finding_id": {"type": "string"},
+                "fresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, bypass snapshot cache and re-verify SHA-256 on disk.",
+                },
             },
             "required": [
                 "project_key",
@@ -352,6 +399,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "prior_review_label": {"type": "string"},
                 "current_review_label": {"type": "string"},
+                "fresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, bypass snapshot cache and re-verify SHA-256 on disk.",
+                },
             },
             "required": [
                 "prior_review_label",
@@ -430,6 +482,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "include_unconfirmed_mentions": {"type": "boolean", "default": True},
                 "include_structural_links": {"type": "boolean", "default": False},
                 "include_provenance": {"type": "boolean", "default": False},
+                "fresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, bypass snapshot cache and re-verify SHA-256 on disk.",
+                },
             },
             "required": ["review_label"],
             "additionalProperties": False,
@@ -985,23 +1042,57 @@ class OrbitV0Toolkit:
             labels.update(self._store.list_review_labels(organization_key, pk))
         return sorted(labels)
 
-    def _load_portfolio_snapshots(
+    def _load_snapshot_with_meta(
+        self,
+        organization_key: str,
+        project_key: str,
+        review_label: str,
+        *,
+        fresh: bool = False,
+    ) -> tuple[dict[str, Any], SnapshotReadMeta]:
+        if hasattr(self._store, "load_review_snapshot_with_meta"):
+            return self._store.load_review_snapshot_with_meta(
+                organization_key, project_key, review_label, bypass_cache=fresh,
+            )
+        snap = self._store.load_review_snapshot(organization_key, project_key, review_label)
+        return snap, SnapshotReadMeta(verified_at=_utc_now_iso(), served_from_cache=False)
+
+    def _load_portfolio_snapshots_with_meta(
         self,
         organization_key: str,
         review_label: str,
-    ) -> dict[str, dict[str, Any]]:
+        *,
+        fresh: bool = False,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, SnapshotReadMeta]]:
         """Load snapshots strictly within a single `organization_key` for `review_label` (S-033)."""
         org = validate_tenant_identifier(organization_key, "organization_key")
         label = validate_tenant_identifier(review_label, "review_label")
         snaps: dict[str, dict[str, Any]] = {}
+        metas: dict[str, SnapshotReadMeta] = {}
         for pk in self._store.list_projects(org):
-            if label in self._store.list_review_labels(org, pk):
-                snaps[pk] = self._store.load_review_snapshot(org, pk, label)
+            try:
+                snaps[pk], metas[pk] = self._load_snapshot_with_meta(
+                    org, pk, label, fresh=fresh,
+                )
+            except SnapshotNotFoundError:
+                continue
         if not snaps:
             avail = self._list_available_labels_in_org(org)
             raise SnapshotNotFoundError(
                 f"No snapshots found for {org}/*/{label}. Available review labels in {org}: {avail}."
             )
+        return snaps, metas
+
+    def _load_portfolio_snapshots(
+        self,
+        organization_key: str,
+        review_label: str,
+        *,
+        fresh: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        snaps, _ = self._load_portfolio_snapshots_with_meta(
+            organization_key, review_label, fresh=fresh,
+        )
         return snaps
 
     def _latest_finding_dispositions(
@@ -1040,15 +1131,33 @@ class OrbitV0Toolkit:
             for record in self._store.list_decisions(org, project, review_label=label)
         })
         self._store.list_finding_dispositions(org, project, review_label=label)
-        cutoffs = self._store._snapshot_review_cutoffs(org, project)
-        cutoff = cutoffs.get(label)
+        raw_cutoff = (projection.get("review") or {}).get("review_cutoff_at")
+        cutoffs_cache: dict[str, datetime | None] | None = None
+
+        def _get_cutoffs() -> dict[str, datetime | None]:
+            nonlocal cutoffs_cache
+            if cutoffs_cache is None:
+                cutoffs_cache = self._store._snapshot_review_cutoffs(org, project)
+            return cutoffs_cache
+
+        if raw_cutoff is not None:
+            try:
+                cutoff: datetime | None = parse_aware_datetime(
+                    raw_cutoff, "review_cutoff_at",
+                ).astimezone(UTC)
+            except ValueError as exc:
+                raise OrbitStoreIntegrityError(
+                    f"Invalid review cutoff in snapshot {label}."
+                ) from exc
+        else:
+            cutoff = _get_cutoffs().get(label)
 
         def within_review(event_label: str, event_at: str) -> bool:
             if event_label == label:
                 return True
             if cutoff is None:
                 return False
-            event_cutoff = cutoffs.get(event_label)
+            event_cutoff = _get_cutoffs().get(event_label)
             if event_cutoff is not None:
                 return (event_cutoff, event_label) <= (cutoff, label)
             return parse_aware_datetime(event_at, "ledger timestamp") <= cutoff
@@ -1667,7 +1776,10 @@ class OrbitV0Toolkit:
         organization_key: str | None = None,
         project_key: str = "ALL",
         review_label: str | None = None,
+        fresh: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(fresh, bool):
+            return _err("INVALID_INPUT", "fresh must be a boolean.")
         resolved_org, org_err = self._resolve_organization_key(organization_key)
         if org_err is not None:
             return org_err
@@ -1675,18 +1787,32 @@ class OrbitV0Toolkit:
         organization_key = resolved_org
         if project_key is None or not str(project_key).strip():
             project_key = "ALL"
+        resolved_label_from_cache = True
         if review_label is None:
             try:
                 if _is_portfolio_project_key(project_key):
-                    dated = [
-                        (cutoff, label)
-                        for pk in self._store.list_projects(organization_key)
-                        for label, cutoff in self._store._snapshot_review_cutoffs(organization_key, pk).items()
-                        if cutoff is not None
-                    ]
+                    dated: list[tuple[datetime, str]] = []
+                    for pk in self._store.list_projects(organization_key):
+                        if hasattr(self._store, "_snapshot_review_cutoffs_with_meta"):
+                            cutoffs, cached_ok = self._store._snapshot_review_cutoffs_with_meta(
+                                organization_key, pk, bypass_cache=fresh,
+                            )
+                        else:
+                            cutoffs = self._store._snapshot_review_cutoffs(organization_key, pk)
+                            cached_ok = False
+                        if not cached_ok:
+                            resolved_label_from_cache = False
+                        for label, cutoff in cutoffs.items():
+                            if cutoff is not None:
+                                dated.append((cutoff, label))
                     review_label = max(dated)[1] if dated else None
+                elif hasattr(self._store, "latest_review_label_with_meta"):
+                    review_label, resolved_label_from_cache = self._store.latest_review_label_with_meta(
+                        organization_key, project_key, bypass_cache=fresh,
+                    )
                 else:
                     review_label = self._store.latest_review_label(organization_key, project_key)
+                    resolved_label_from_cache = False
             except Exception as exc:
                 return self._map_store_error(exc)
             if review_label is None:
@@ -1695,7 +1821,9 @@ class OrbitV0Toolkit:
             return _err("INVALID_INPUT", "review_label must be a non-empty string.")
         if _is_portfolio_project_key(project_key):
             try:
-                snaps = self._load_portfolio_snapshots(organization_key, review_label)
+                snaps, snap_metas = self._load_portfolio_snapshots_with_meta(
+                    organization_key, review_label, fresh=fresh,
+                )
             except Exception as exc:
                 return self._map_store_error(exc, organization_key=organization_key)
 
@@ -1886,11 +2014,19 @@ class OrbitV0Toolkit:
             if post_cnt_total > 0 or post_keys_sorted:
                 first_cov["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
                 portfolio_data["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
+            freshness = _build_freshness_payload(
+                [snaps[pk] for pk in sorted(snaps)],
+                [snap_metas[pk] for pk in sorted(snaps)],
+                cutoff_override=first_cov.get("source_cutoff_at") or first_review.get("source_cutoff_at"),
+            )
+            if not resolved_label_from_cache:
+                freshness["served_from_cache"] = False
+            portfolio_data["freshness"] = freshness
             return _ok(portfolio_data)
 
         try:
-            snap = self._store.load_review_snapshot(
-                organization_key, project_key, review_label
+            snap, snap_meta = self._load_snapshot_with_meta(
+                organization_key, project_key, review_label, fresh=fresh,
             )
             siblings = [
                 p
@@ -1903,7 +2039,12 @@ class OrbitV0Toolkit:
                 exc, organization_key=organization_key, project_key=project_key
             )
         try:
-            return _ok(self._summarize_single_snapshot(snap, sibling_projects=siblings or None))
+            single_data = self._summarize_single_snapshot(snap, sibling_projects=siblings or None)
+            freshness = _build_freshness_payload([snap], [snap_meta])
+            if not resolved_label_from_cache:
+                freshness["served_from_cache"] = False
+            single_data["freshness"] = freshness
+            return _ok(single_data)
         except OrbitStoreError as exc:
             return self._map_store_error(exc)
 
@@ -1913,7 +2054,10 @@ class OrbitV0Toolkit:
         project_key: str = "",
         review_label: str = "",
         finding_id: str = "",
+        fresh: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(fresh, bool):
+            return _err("INVALID_INPUT", "fresh must be a boolean.")
         resolved_org, org_err = self._resolve_organization_key(organization_key)
         if org_err is not None:
             return org_err
@@ -1922,13 +2066,15 @@ class OrbitV0Toolkit:
         if not isinstance(finding_id, str) or not finding_id.strip():
             return _err("INVALID_INPUT", "finding_id must be a non-empty string.")
         try:
-            snap = self._store.load_review_snapshot(
-                organization_key, project_key, review_label
+            snap, snap_meta = self._load_snapshot_with_meta(
+                organization_key, project_key, review_label, fresh=fresh,
             )
         except Exception as exc:
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
+
+        freshness = _build_freshness_payload([snap], [snap_meta])
 
         proj = snap["projection"]
         fixtures_by_id = snap.get("fixtures_by_id") or {}
@@ -1960,6 +2106,7 @@ class OrbitV0Toolkit:
                         "track": "A",
                         "finding": f,
                         "live_dereference": live_deref,
+                        "freshness": freshness,
                     }
                 )
 
@@ -2026,6 +2173,7 @@ class OrbitV0Toolkit:
                         "track": "B",
                         "finding": f,
                         "live_dereference": live_deref,
+                        "freshness": freshness,
                     }
                 )
 
@@ -2414,7 +2562,10 @@ class OrbitV0Toolkit:
         project_key: str = "ALL",
         prior_review_label: str = "",
         current_review_label: str = "",
+        fresh: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(fresh, bool):
+            return _err("INVALID_INPUT", "fresh must be a boolean.")
         resolved_org, org_err = self._resolve_organization_key(organization_key)
         if org_err is not None:
             return org_err
@@ -2434,8 +2585,12 @@ class OrbitV0Toolkit:
 
         if _is_portfolio_project_key(project_key):
             try:
-                prior_snaps = self._load_portfolio_snapshots(organization_key, prior_review_label)
-                curr_snaps = self._load_portfolio_snapshots(organization_key, current_review_label)
+                prior_snaps, prior_metas = self._load_portfolio_snapshots_with_meta(
+                    organization_key, prior_review_label, fresh=fresh,
+                )
+                curr_snaps, curr_metas = self._load_portfolio_snapshots_with_meta(
+                    organization_key, current_review_label, fresh=fresh,
+                )
             except Exception as exc:
                 return self._map_store_error(exc, organization_key=organization_key)
 
@@ -2512,6 +2667,9 @@ class OrbitV0Toolkit:
                     "per_project": per_proj_meta,
                 }
             )
+            curr_cutoffs = [
+                c for c in (_extract_snapshot_cutoff(curr_snaps[pk]) for pk in sorted(curr_snaps)) if c
+            ]
             return _ok(
                 {
                     "organization_key": organization_key,
@@ -2531,15 +2689,20 @@ class OrbitV0Toolkit:
                     "persisting_findings": per_f_out,
                     "commitment_progression": commit_out,
                     "truncation": port_truncation,
+                    "freshness": _build_freshness_payload(
+                        [curr_snaps[pk] for pk in sorted(curr_snaps)],
+                        list(prior_metas.values()) + list(curr_metas.values()),
+                        cutoff_override=curr_cutoffs[0] if curr_cutoffs else None,
+                    ),
                 }
             )
 
         try:
-            prior_snap = self._store.load_review_snapshot(
-                organization_key, project_key, prior_review_label
+            prior_snap, prior_meta = self._load_snapshot_with_meta(
+                organization_key, project_key, prior_review_label, fresh=fresh,
             )
-            current_snap = self._store.load_review_snapshot(
-                organization_key, project_key, current_review_label
+            current_snap, curr_meta = self._load_snapshot_with_meta(
+                organization_key, project_key, current_review_label, fresh=fresh,
             )
             siblings = [
                 p
@@ -2553,17 +2716,21 @@ class OrbitV0Toolkit:
             )
 
         try:
-            return _ok(
-                self._compare_single_project_snaps(
-                    prior_snap=prior_snap,
-                    current_snap=current_snap,
-                    organization_key=organization_key,
-                    project_key=project_key,
-                    prior_review_label=prior_review_label,
-                    current_review_label=current_review_label,
-                    sibling_projects=siblings or None,
-                )
+            cmp_data = self._compare_single_project_snaps(
+                prior_snap=prior_snap,
+                current_snap=current_snap,
+                organization_key=organization_key,
+                project_key=project_key,
+                prior_review_label=prior_review_label,
+                current_review_label=current_review_label,
+                sibling_projects=siblings or None,
             )
+            cmp_data["freshness"] = _build_freshness_payload(
+                [current_snap],
+                [prior_meta, curr_meta],
+                cutoff_override=_extract_snapshot_cutoff(current_snap),
+            )
+            return _ok(cmp_data)
         except OrbitStoreError as exc:
             return self._map_store_error(exc)
 
@@ -3425,7 +3592,10 @@ class OrbitV0Toolkit:
         pr_state: str | None = None,
         has_approved_review: bool | None = None,
         has_changes_requested: bool | None = None,
+        fresh: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(fresh, bool):
+            return _err("INVALID_INPUT", "fresh must be a boolean.")
         resolved_org, org_err = self._resolve_organization_key(organization_key)
         if org_err is not None:
             return org_err
@@ -3526,14 +3696,18 @@ class OrbitV0Toolkit:
         siblings: list[str] = []
         try:
             if is_portfolio:
-                snaps_map = self._load_portfolio_snapshots(organization_key, review_label)
-                snaps_ordered = [snaps_map[pk] for pk in sorted(snaps_map)]
+                snaps_map, snap_metas_map = self._load_portfolio_snapshots_with_meta(
+                    organization_key, review_label, fresh=fresh,
+                )
+                ordered_pks = sorted(snaps_map)
+                snaps_ordered = [snaps_map[pk] for pk in ordered_pks]
+                snap_metas_ordered = [snap_metas_map[pk] for pk in ordered_pks]
             else:
-                snaps_ordered = [
-                    self._store.load_review_snapshot(
-                        organization_key, project_key, review_label
-                    )
-                ]
+                single_snap, single_meta = self._load_snapshot_with_meta(
+                    organization_key, project_key, review_label, fresh=fresh,
+                )
+                snaps_ordered = [single_snap]
+                snap_metas_ordered = [single_meta]
                 siblings = [
                     p
                     for p in self._store.list_projects(organization_key)
@@ -3815,6 +3989,11 @@ class OrbitV0Toolkit:
             data_out["scope_warning"] = _format_scope_warning(
                 organization_key, project_key, siblings
             )
+        data_out["freshness"] = _build_freshness_payload(
+            snaps_ordered,
+            snap_metas_ordered,
+            cutoff_override=cov.get("source_cutoff_at"),
+        )
         return _ok(data_out)
 
     def record_review_decision(

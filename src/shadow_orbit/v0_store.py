@@ -14,9 +14,11 @@ invariants:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import contextmanager
+import copy
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -348,16 +350,84 @@ _PROJECT_LOCKS_GUARD = threading.Lock()
 
 
 
+DEFAULT_SNAPSHOT_CACHE_MAX_ENTRIES = 64
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotReadMeta:
+    """Verification freshness metadata for a snapshot read."""
+
+    verified_at: str
+    served_from_cache: bool
+
+
+class SnapshotLRUCache:
+    """Thread-safe bounded LRU cache keyed by canonical snapshot path."""
+
+    def __init__(self, max_entries: int = DEFAULT_SNAPSHOT_CACHE_MAX_ENTRIES) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries must be at least 1.")
+        self._max_entries = max_entries
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[
+            str, tuple[tuple[int, int, int, int, int], str, dict[str, Any]]
+        ] = OrderedDict()
+
+    def get(
+        self,
+        canonical_path: str,
+        stat_key: tuple[int, int, int, int, int],
+    ) -> tuple[dict[str, Any], str] | None:
+        """Return a deep-copied envelope and verified_at timestamp if stat metadata matches."""
+        with self._lock:
+            hit = self._entries.get(canonical_path)
+            if hit is None or hit[0] != stat_key:
+                return None
+            self._entries.move_to_end(canonical_path)
+            return copy.deepcopy(hit[2]), hit[1]
+
+    def put(
+        self,
+        canonical_path: str,
+        stat_key: tuple[int, int, int, int, int],
+        verified_at: str,
+        envelope: dict[str, Any],
+    ) -> None:
+        """Insert or overwrite a verified snapshot entry and evict least-recently-used."""
+        with self._lock:
+            self._entries[canonical_path] = (stat_key, verified_at, copy.deepcopy(envelope))
+            self._entries.move_to_end(canonical_path)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def invalidate(self, canonical_path: str) -> None:
+        """Drop any cached entry for `canonical_path`."""
+        with self._lock:
+            self._entries.pop(canonical_path, None)
+
+
 class LocalOrbitStore:
     """Tenant-scoped, append-only, immutable local JSON persistence store."""
 
-    def __init__(self, root_dir: Path | str) -> None:
+    def __init__(
+        self,
+        root_dir: Path | str,
+        *,
+        snapshot_cache: SnapshotLRUCache | None = None,
+    ) -> None:
         self._root = Path(root_dir).resolve()
         self._root.mkdir(parents=True, exist_ok=True)
+        self._snapshot_cache = (
+            snapshot_cache if snapshot_cache is not None else SnapshotLRUCache()
+        )
 
     @property
     def root_dir(self) -> Path:
         return self._root
+
+    @property
+    def snapshot_cache(self) -> SnapshotLRUCache:
+        return self._snapshot_cache
 
     def _project_dir(self, organization_key: str, project_key: str) -> Path:
         org = validate_tenant_identifier(organization_key, "organization_key")
@@ -647,30 +717,124 @@ class LocalOrbitStore:
                         os.unlink(tmp_name)
                     except OSError:
                         pass
+            self._snapshot_cache.invalidate(str(snapshot_path))
             return envelope
+
+    def _check_snapshot_ancestors(
+        self, org: str, proj: str, proj_dir: Path,
+    ) -> None:
+        """Reject symlinks along every store-to-snapshots path component."""
+        for ancestor in (
+            self._root / "orgs",
+            self._root / "orgs" / org,
+            self._root / "orgs" / org / "projects",
+            self._root / "orgs" / org / "projects" / proj,
+            proj_dir / "snapshots",
+        ):
+            if ancestor.is_symlink():
+                raise TenantIsolationError("Snapshot path component must not be a symlink.")
+
+    def load_review_snapshot_with_meta(
+        self,
+        organization_key: str,
+        project_key: str,
+        review_label: str,
+        *,
+        bypass_cache: bool = False,
+    ) -> tuple[dict[str, Any], SnapshotReadMeta]:
+        """Load and verify a snapshot with LRU caching and tamper-safe stat checks."""
+        if not isinstance(bypass_cache, bool):
+            raise TypeError("bypass_cache must be a boolean.")
+        org = validate_tenant_identifier(organization_key, "organization_key")
+        proj = validate_tenant_identifier(project_key, "project_key")
+        label = validate_tenant_identifier(review_label, "review_label")
+        proj_dir = self._project_dir(org, proj)
+        self._check_snapshot_ancestors(org, proj, proj_dir)
+        raw_snapshot_path = proj_dir / "snapshots" / f"{label}.json"
+        if raw_snapshot_path.is_symlink():
+            raise TenantIsolationError("Snapshot file must not be a symlink.")
+        snapshot_path = self._snapshot_path(org, proj, label)
+        canonical_path = str(snapshot_path)
+
+        fd = -1
+        try:
+            fd = os.open(raw_snapshot_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError as exc:
+            self._snapshot_cache.invalidate(canonical_path)
+            raise SnapshotNotFoundError(
+                f"Snapshot not found for {org}/{proj}/{label}."
+            ) from exc
+        except OSError as exc:
+            self._snapshot_cache.invalidate(canonical_path)
+            raise OrbitStoreIntegrityError(
+                f"Unsafe or unreadable snapshot for {org}/{proj}/{label}."
+            ) from exc
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                self._snapshot_cache.invalidate(canonical_path)
+                raise OrbitStoreIntegrityError(
+                    f"Snapshot must be a regular file for {org}/{proj}/{label}."
+                )
+            stat_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if not bypass_cache:
+                hit = self._snapshot_cache.get(canonical_path, stat_key)
+                if hit is not None:
+                    cached_envelope, cached_verified_at = hit
+                    return cached_envelope, SnapshotReadMeta(
+                        verified_at=cached_verified_at,
+                        served_from_cache=True,
+                    )
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                fd = -1
+                raw_text = handle.read()
+        except OrbitStoreIntegrityError:
+            raise
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            self._snapshot_cache.invalidate(canonical_path)
+            raise OrbitStoreIntegrityError(
+                f"Corrupted snapshot JSON for {org}/{proj}/{label}."
+            ) from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+        try:
+            raw = json.loads(raw_text)
+        except ValueError as exc:
+            self._snapshot_cache.invalidate(canonical_path)
+            raise OrbitStoreIntegrityError(
+                f"Corrupted snapshot JSON for {org}/{proj}/{label}."
+            ) from exc
+        try:
+            verified = self._verify_snapshot_envelope(raw, org, proj, label)
+        except Exception:
+            self._snapshot_cache.invalidate(canonical_path)
+            raise
+        verified_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        self._snapshot_cache.put(canonical_path, stat_key, verified_at, verified)
+        return copy.deepcopy(verified), SnapshotReadMeta(
+            verified_at=verified_at,
+            served_from_cache=False,
+        )
 
     def load_review_snapshot(
         self,
         organization_key: str,
         project_key: str,
         review_label: str,
+        *,
+        bypass_cache: bool = False,
     ) -> dict[str, Any]:
         """Load an immutable review snapshot strictly scoped to `(org, project)`."""
-        org = validate_tenant_identifier(organization_key, "organization_key")
-        proj = validate_tenant_identifier(project_key, "project_key")
-        label = validate_tenant_identifier(review_label, "review_label")
-        snapshot_path = self._snapshot_path(org, proj, label)
-        if not snapshot_path.exists():
-            raise SnapshotNotFoundError(
-                f"Snapshot not found for {org}/{proj}/{label}."
-            )
-        try:
-            raw = json.loads(snapshot_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise OrbitStoreIntegrityError(
-                f"Corrupted snapshot JSON for {org}/{proj}/{label}."
-            ) from exc
-        return self._verify_snapshot_envelope(raw, org, proj, label)
+        envelope, _ = self.load_review_snapshot_with_meta(
+            organization_key,
+            project_key,
+            review_label,
+            bypass_cache=bypass_cache,
+        )
+        return envelope
 
     def list_organizations(self) -> list[str]:
         """List valid, non-symlink organization keys present under `<root>/orgs/` (S-033)."""
@@ -736,15 +900,7 @@ class LocalOrbitStore:
         # Run _project_dir first so subclasses (e.g. _PrincipalStore) enforce authorization
         # before any filesystem symlink checks.
         proj_dir = self._project_dir(org, proj)
-        for ancestor in (
-            self._root / "orgs",
-            self._root / "orgs" / org,
-            self._root / "orgs" / org / "projects",
-            self._root / "orgs" / org / "projects" / proj,
-            proj_dir / "snapshots",
-        ):
-            if ancestor.is_symlink():
-                raise TenantIsolationError("Snapshot path component must not be a symlink.")
+        self._check_snapshot_ancestors(org, proj, proj_dir)
 
         raw_snap_dir = proj_dir / "snapshots"
         if not raw_snap_dir.exists():
@@ -1385,35 +1541,62 @@ class LocalOrbitStore:
 
     # ── Continuity Bridge to Cycle N+1 ──────────────────────────────────
 
+    def _snapshot_review_cutoffs_with_meta(
+        self,
+        organization_key: str,
+        project_key: str,
+        *,
+        bypass_cache: bool = False,
+    ) -> tuple[dict[str, datetime | None], bool]:
+        proj_dir = self._project_dir(organization_key, project_key)
+        snap_dir = proj_dir / "snapshots"
+        if not snap_dir.exists():
+            return {}, True
+        cutoffs: dict[str, datetime | None] = {}
+        all_cached = True
+        for path in sorted(snap_dir.glob("*.json")):
+            if not path.is_file():
+                continue
+            label = path.stem
+            snap, meta = self.load_review_snapshot_with_meta(
+                organization_key, project_key, label, bypass_cache=bypass_cache,
+            )
+            if not meta.served_from_cache:
+                all_cached = False
+            cutoff = snap["projection"].get("review", {}).get("review_cutoff_at")
+            try:
+                cutoffs[label] = (
+                    parse_aware_datetime(cutoff, "review_cutoff_at").astimezone(UTC)
+                    if cutoff is not None else None
+                )
+            except ValueError as exc:
+                raise OrbitStoreIntegrityError(f"Invalid review cutoff in snapshot {label}.") from exc
+        return cutoffs, all_cached
+
     def _snapshot_review_cutoffs(
         self,
         organization_key: str,
         project_key: str,
     ) -> dict[str, datetime | None]:
-        proj_dir = self._project_dir(organization_key, project_key)
-        snap_dir = proj_dir / "snapshots"
-        if not snap_dir.exists():
-            return {}
-        cutoffs: dict[str, datetime | None] = {}
-        for path in sorted(snap_dir.glob("*.json")):
-            if not path.is_file():
-                continue
-            label = path.stem
-            snap = self.load_review_snapshot(organization_key, project_key, label)
-            cutoff = snap["projection"].get("review", {}).get("review_cutoff_at")
-            try:
-                cutoffs[label] = (
-                    parse_aware_datetime(cutoff, "review_cutoff_at").astimezone(timezone.utc)
-                    if cutoff is not None else None
-                )
-            except ValueError as exc:
-                raise OrbitStoreIntegrityError(f"Invalid review cutoff in snapshot {label}.") from exc
+        cutoffs, _ = self._snapshot_review_cutoffs_with_meta(organization_key, project_key)
         return cutoffs
 
-    def latest_review_label(self, organization_key: str, project_key: str) -> str | None:
-        cutoffs = self._snapshot_review_cutoffs(organization_key, project_key)
+    def latest_review_label_with_meta(
+        self,
+        organization_key: str,
+        project_key: str,
+        *,
+        bypass_cache: bool = False,
+    ) -> tuple[str | None, bool]:
+        cutoffs, all_cached = self._snapshot_review_cutoffs_with_meta(
+            organization_key, project_key, bypass_cache=bypass_cache,
+        )
         dated = [(cutoff, label) for label, cutoff in cutoffs.items() if cutoff is not None]
-        return max(dated)[1] if dated else None
+        return (max(dated)[1] if dated else None), all_cached
+
+    def latest_review_label(self, organization_key: str, project_key: str) -> str | None:
+        label, _ = self.latest_review_label_with_meta(organization_key, project_key)
+        return label
 
     def export_prior_human_state(
         self,

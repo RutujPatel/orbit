@@ -282,7 +282,7 @@ class _PrincipalStore(LocalOrbitStore):
     """Keep toolkit lookups, including its sibling-project queries, inside the principal's scope."""
 
     def __init__(self, store: LocalOrbitStore, principal: HttpAuthPrincipal) -> None:
-        super().__init__(store.root_dir)
+        super().__init__(store.root_dir, snapshot_cache=store.snapshot_cache)
         self._principal = principal
 
     def _project_dir(self, organization_key: str, project_key: str) -> Path:

@@ -1239,3 +1239,21 @@ def test_env_org_admin_uninitialized_org_returns_404(store) -> None:
         finally:
             server.shutdown()
             worker.join(timeout=5)
+
+
+def test_http_principal_store_shares_verified_snapshot_cache_and_honors_fresh(request_http) -> None:
+    cold = _result(_call(request_http, "get_review_summary", {"project_key": "ALL", "review_label": LABEL}, token=OTHER_TOKEN))
+    assert cold["data"]["freshness"]["served_from_cache"] is False
+
+    warm = _result(_call(request_http, "get_review_summary", {"project_key": "ALL", "review_label": LABEL}, token=OTHER_TOKEN))
+    assert warm["data"]["freshness"]["served_from_cache"] is True
+    assert warm["data"]["freshness"]["verified_at"] == cold["data"]["freshness"]["verified_at"]
+
+    # Sibling principal sees cached CORE snapshot as well (shared server.store cache, zero leak across scope).
+    core_warm = _result(_call(request_http, "get_review_summary", {"project_key": "CORE", "review_label": LABEL}, token=TOKEN))
+    assert core_warm["data"]["freshness"]["served_from_cache"] is True
+
+    # fresh=True forces disk SHA-256 re-verification and advances verified_at.
+    bypass = _result(_call(request_http, "get_review_summary", {"project_key": "CORE", "review_label": LABEL, "fresh": True}, token=TOKEN))
+    assert bypass["data"]["freshness"]["served_from_cache"] is False
+    assert bypass["data"]["freshness"]["verified_at"] > cold["data"]["freshness"]["verified_at"]
