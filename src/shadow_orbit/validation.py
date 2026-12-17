@@ -13,6 +13,7 @@ from shadow_orbit.types import (
     QuarantinedRecord,
     ValidatedFixture,
 )
+from shadow_orbit.v0_source_links import validate_jira_browse_base_url
 
 
 CONTRACT_VERSION = "shadow-jira-fixture-v1"
@@ -135,6 +136,8 @@ def _validate_document_structure(document: dict[str, Any]) -> None:
 
     if project.get("provider") != "jira":
         raise ValueError("project.provider must equal 'jira'.")
+    if "browse_base_url" in project and project["browse_base_url"] is not None:
+        validate_jira_browse_base_url(project["browse_base_url"])
 
     missing_period = sorted(_REQUIRED_PERIOD_FIELDS - period.keys())
     if missing_period:

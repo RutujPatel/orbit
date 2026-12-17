@@ -35,7 +35,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shadow_orbit.status_mapping import StatusMappingResult, build_status_mapping
 from shadow_orbit.validation import CONTRACT_VERSION
-from shadow_orbit.v0_source_links import jira_browse_url
+from shadow_orbit.v0_source_links import jira_browse_url, validate_jira_browse_base_url
 
 
 STANDARD_JIRA_PRIORITY_MAPPING: dict[str, str] = {
@@ -92,6 +92,7 @@ class JiraExportConfig:
     planning_basis: Mapping[str, Any] | str | None = None
     scope_complete: bool = True
     jira_cloud: bool = False
+    jira_browse_base_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +201,8 @@ def _validate_export_config(
         raise ValueError("scope_complete must be a boolean.")
     if not isinstance(config.jira_cloud, bool):
         raise ValueError("jira_cloud must be a boolean.")
+    if config.jira_browse_base_url is not None:
+        validate_jira_browse_base_url(config.jira_browse_base_url)
 
     starts_dt, starts_utc = _parse_aware_timestamp(config.starts_at)
     ends_dt, ends_utc = _parse_aware_timestamp(config.ends_at_exclusive)
@@ -595,6 +598,10 @@ def _assemble_fixture_document(
         "project_key": config.project_key.strip(),
         "name": config.project_name.strip(),
     }
+    if config.jira_browse_base_url is not None:
+        project_block["browse_base_url"] = validate_jira_browse_base_url(
+            config.jira_browse_base_url
+        )
     if len(accepted_key_prefixes) > 1:
         project_block["accepted_key_prefixes"] = list(accepted_key_prefixes)
 
@@ -747,7 +754,11 @@ def export_jira_rest_with_report(
             "history_complete": history_complete,
             "changes": cutoff_changes,
         }
-        browse_url = jira_browse_url(config.site_key, key)
+        browse_url = jira_browse_url(
+            config.site_key,
+            key,
+            browse_base_url=config.jira_browse_base_url,
+        )
         if browse_url is not None:
             origin = browse_url.partition("/browse/")[0]
             self_urls = {browse_url}

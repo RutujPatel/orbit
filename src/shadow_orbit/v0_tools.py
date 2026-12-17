@@ -181,7 +181,16 @@ def _record_source_url(
     url = record["source_url"]
     if document.get("contract_version") == "shadow-jira-fixture-v1":
         project = document.get("project") or {}
-        return url if url == jira_browse_url(project.get("site_key"), record.get("key")) else None
+        return (
+            url
+            if url
+            == jira_browse_url(
+                project.get("site_key"),
+                record.get("key"),
+                browse_base_url=project.get("browse_base_url"),
+            )
+            else None
+        )
     if ref is None or ref.source_instance.source_kind != "github":
         return None
     repo = "/".join(ref.entity_id.split("/")[:2])
@@ -241,6 +250,110 @@ def _snapshot_source_urls(
                 if url := github_source_url(commit.get("source_url"), repo_id, "github_commit", sha):
                     github_urls["github", instance_id, "github_commit", f"{repo_id}/{sha}"] = url
     return jira_urls, github_urls
+
+
+def _url_for_ref(
+    ref_dict: dict[str, Any] | None,
+    jira_urls: dict[str, str],
+    github_urls: dict[tuple[str, str, str, str], str],
+) -> str | None:
+    if not isinstance(ref_dict, dict):
+        return None
+    src = ref_dict.get("source_instance")
+    kind = src.get("source_kind") if isinstance(src, dict) else None
+    eid = str(ref_dict.get("entity_id") or "")
+    if kind == "jira" or ref_dict.get("entity_kind") == "work_item":
+        return jira_urls.get(eid)
+    if kind == "github":
+        return github_urls.get(_entity_identity_tuple(ref_dict))
+    return None
+
+
+def _attach_finding_urls(
+    row: dict[str, Any],
+    *,
+    track: str,
+    jira_urls: dict[str, str],
+    github_urls: dict[tuple[str, str, str, str], str],
+    subject_key: str | None = None,
+    subject_ref: dict[str, Any] | None = None,
+    corroborating_refs: Sequence[dict[str, Any]] = (),
+    parent_pull_request_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    primary_url = (
+        jira_urls.get(subject_key or "")
+        if track == "A"
+        else _url_for_ref(subject_ref, jira_urls, github_urls)
+    )
+    if primary_url:
+        row["source_url"] = primary_url
+    seen_urls: set[str] = {primary_url} if primary_url else set()
+    related: list[dict[str, str]] = []
+    for cref in corroborating_refs:
+        if not isinstance(cref, dict):
+            continue
+        url = _url_for_ref(cref, jira_urls, github_urls)
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        related.append({"label": str(cref.get("entity_id") or url), "url": url})
+    for pr_id in parent_pull_request_ids:
+        if not isinstance(pr_id, str) or not pr_id:
+            continue
+        url = next(
+            (
+                u
+                for (_, _, k, eid), u in github_urls.items()
+                if k == "github_pull_request" and eid == pr_id
+            ),
+            None,
+        )
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        related.append({"label": pr_id, "url": url})
+    if related:
+        row["related_urls"] = related
+    return row
+
+
+def _deduplicate_live_dereference(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse duplicate `(fixture_id, record_locator, status, source_url)` deref rows."""
+    deduped: list[dict[str, Any]] = []
+    index_by_key: dict[tuple[Any, Any, Any, Any], int] = {}
+    for row in rows:
+        key = (
+            row.get("fixture_id"),
+            row.get("record_locator"),
+            row.get("status"),
+            row.get("source_url"),
+        )
+        field_path = row.get("source_field_path")
+        field_val = row.get("field_value")
+        existing_idx = index_by_key.get(key)
+        if existing_idx is None:
+            merged = dict(row)
+            if field_path:
+                merged["source_field_paths"] = [field_path]
+            index_by_key[key] = len(deduped)
+            deduped.append(merged)
+            continue
+        merged = deduped[existing_idx]
+        paths: list[str] = list(merged.get("source_field_paths") or [])
+        if field_path and field_path not in paths:
+            paths.append(field_path)
+            merged["source_field_paths"] = paths
+        if merged.get("source_field_path") is None and field_path is not None:
+            merged["source_field_path"] = field_path
+        fvals = dict(merged.get("field_values") or {})
+        if not fvals:
+            first_key = str(merged.get("source_field_path") or "record")
+            if "field_value" in merged:
+                fvals[first_key] = merged["field_value"]
+        cur_key = str(field_path or "record")
+        fvals[cur_key] = field_val
+        merged["field_values"] = fvals
+    return deduped
 
 
 def _track_b_logical_key(
@@ -1274,6 +1387,10 @@ class OrbitV0Toolkit:
         latest_disps = self._latest_finding_dispositions(
             organization_key, project_key, review_label=review_label
         )
+        bundle_dict = snap.get("evidence_bundle")
+        fixtures_by_id = snap.get("fixtures_by_id") if isinstance(snap.get("fixtures_by_id"), dict) else None
+        jira_urls, github_urls = _snapshot_source_urls(fixtures_by_id or {}, proj.get("fixture_id"))
+
         finding_summaries: list[dict[str, Any]] = []
         for f in proj.get("track_a_findings", []):
             row_a: dict[str, Any] = {
@@ -1288,6 +1405,13 @@ class OrbitV0Toolkit:
                 ),
                 "one_line_summary": f["condition_summary"],
             }
+            _attach_finding_urls(
+                row_a,
+                track="A",
+                jira_urls=jira_urls,
+                github_urls=github_urls,
+                subject_key=f["subject_key"],
+            )
             disp = latest_disps.get(f["finding_id"])
             if disp is not None:
                 row_a["disposition"] = disp.disposition
@@ -1308,6 +1432,15 @@ class OrbitV0Toolkit:
             parent_prs = (f.get("observed_facts") or {}).get("parent_pull_request_ids")
             if isinstance(parent_prs, list) and parent_prs:
                 row_b["parent_pull_request_ids"] = list(parent_prs)
+            _attach_finding_urls(
+                row_b,
+                track="B",
+                jira_urls=jira_urls,
+                github_urls=github_urls,
+                subject_ref=f.get("subject_ref"),
+                corroborating_refs=f.get("corroborating_refs") or (),
+                parent_pull_request_ids=parent_prs if isinstance(parent_prs, list) else (),
+            )
             disp = latest_disps.get(f["finding_id"])
             if disp is not None:
                 row_b["disposition"] = disp.disposition
@@ -1378,9 +1511,6 @@ class OrbitV0Toolkit:
                 sup_row["project_key"] = project_key
             suppressed_track_b_summaries_all.append(sup_row)
 
-        bundle_dict = snap.get("evidence_bundle")
-        fixtures_by_id = snap.get("fixtures_by_id") if isinstance(snap.get("fixtures_by_id"), dict) else None
-        jira_urls, github_urls = _snapshot_source_urls(fixtures_by_id or {}, proj.get("fixture_id"))
         pr_to_work, _ = _extract_pr_to_work_maps(proj, bundle_dict if isinstance(bundle_dict, dict) else {})
         code_entity_counts: dict[str, int] | None = None
         unresolved_reference_summary_all: list[dict[str, Any]] = []
@@ -2172,7 +2302,7 @@ class OrbitV0Toolkit:
                     {
                         "track": "B",
                         "finding": f,
-                        "live_dereference": live_deref,
+                        "live_dereference": _deduplicate_live_dereference(live_deref),
                         "freshness": freshness,
                     }
                 )
@@ -2197,6 +2327,14 @@ class OrbitV0Toolkit:
     ) -> dict[str, Any]:
         prior_proj = prior_snap["projection"]
         current_proj = current_snap["projection"]
+        prior_jira_urls, prior_github_urls = _snapshot_source_urls(
+            prior_snap.get("fixtures_by_id") or {}, prior_proj.get("fixture_id"),
+        )
+        curr_jira_urls, curr_github_urls = _snapshot_source_urls(
+            current_snap.get("fixtures_by_id") or {}, current_proj.get("fixture_id"),
+        )
+        merged_jira_urls = {**prior_jira_urls, **curr_jira_urls}
+        merged_github_urls = {**prior_github_urls, **curr_github_urls}
 
         changes = current_proj.get("changes_since_prior_review", {})
         if (
@@ -2269,6 +2407,8 @@ class OrbitV0Toolkit:
                     "created_at": c_item.get("created_at"),
                     "updated_at": c_item.get("updated_at"),
                 }
+                if url := curr_jira_urls.get(key):
+                    open_row["source_url"] = url
                 if c_item.get("due_at") is not None:
                     open_row["due_at"] = c_item["due_at"]
                 if include_project_key_tag:
@@ -2415,62 +2555,93 @@ class OrbitV0Toolkit:
 
         for key in sorted(set(prior_a) | set(curr_a)):
             if key in curr_a and key not in prior_a:
-                newly_appeared.append(
-                    _attach_new_disp({
-                        "track": "A",
-                        "finding_id": curr_a[key]["finding_id"],
-                        "subject": curr_a[key]["subject_key"],
-                        "rules": curr_a[key]["rule_keys"],
-                    }, curr_a[key]["finding_id"])
+                row_new = _attach_new_disp({
+                    "track": "A",
+                    "finding_id": curr_a[key]["finding_id"],
+                    "subject": curr_a[key]["subject_key"],
+                    "rules": curr_a[key]["rule_keys"],
+                }, curr_a[key]["finding_id"])
+                _attach_finding_urls(
+                    row_new, track="A", jira_urls=curr_jira_urls, github_urls=curr_github_urls,
+                    subject_key=curr_a[key]["subject_key"],
                 )
+                newly_appeared.append(row_new)
             elif key in prior_a and key not in curr_a:
-                _record_absent_finding({
+                row_abs = {
                     "track": "A",
                     "prior_finding_id": prior_a[key]["finding_id"],
                     "subject": prior_a[key]["subject_key"],
                     "rules": prior_a[key]["rule_keys"],
-                }, key)
-            else:
-                persisting.append(
-                    _attach_persisting_disp({
-                        "track": "A",
-                        "prior_finding_id": prior_a[key]["finding_id"],
-                        "current_finding_id": curr_a[key]["finding_id"],
-                        "subject": curr_a[key]["subject_key"],
-                        "rules": curr_a[key]["rule_keys"],
-                    }, prior_a[key]["finding_id"], curr_a[key]["finding_id"])
+                }
+                _attach_finding_urls(
+                    row_abs, track="A", jira_urls=merged_jira_urls, github_urls=merged_github_urls,
+                    subject_key=prior_a[key]["subject_key"],
                 )
+                _record_absent_finding(row_abs, key)
+            else:
+                row_per = _attach_persisting_disp({
+                    "track": "A",
+                    "prior_finding_id": prior_a[key]["finding_id"],
+                    "current_finding_id": curr_a[key]["finding_id"],
+                    "subject": curr_a[key]["subject_key"],
+                    "rules": curr_a[key]["rule_keys"],
+                }, prior_a[key]["finding_id"], curr_a[key]["finding_id"])
+                _attach_finding_urls(
+                    row_per, track="A", jira_urls=curr_jira_urls, github_urls=curr_github_urls,
+                    subject_key=curr_a[key]["subject_key"],
+                )
+                persisting.append(row_per)
 
         for key in sorted(set(prior_b) | set(curr_b)):
             if key in curr_b and key not in prior_b:
-                newly_appeared.append(
-                    _attach_new_disp({
-                        "track": "B",
-                        "finding_id": curr_b[key]["finding_id"],
-                        "subject": curr_b[key]["subject_ref"]["entity_id"],
-                        "subject_ref": curr_b[key]["subject_ref"],
-                        "rules": [curr_b[key]["rule_id"]],
-                    }, curr_b[key]["finding_id"])
+                fb = curr_b[key]
+                row_new_b = _attach_new_disp({
+                    "track": "B",
+                    "finding_id": fb["finding_id"],
+                    "subject": fb["subject_ref"]["entity_id"],
+                    "subject_ref": fb["subject_ref"],
+                    "rules": [fb["rule_id"]],
+                }, fb["finding_id"])
+                _attach_finding_urls(
+                    row_new_b, track="B", jira_urls=curr_jira_urls, github_urls=curr_github_urls,
+                    subject_ref=fb.get("subject_ref"),
+                    corroborating_refs=fb.get("corroborating_refs") or (),
+                    parent_pull_request_ids=(fb.get("observed_facts") or {}).get("parent_pull_request_ids") or (),
                 )
+                newly_appeared.append(row_new_b)
             elif key in prior_b and key not in curr_b:
-                _record_absent_finding({
+                fb = prior_b[key]
+                row_abs_b = {
+                    "track": "B",
+                    "prior_finding_id": fb["finding_id"],
+                    "subject": fb["subject_ref"]["entity_id"],
+                    "subject_ref": fb["subject_ref"],
+                    "rules": [fb["rule_id"]],
+                }
+                _attach_finding_urls(
+                    row_abs_b, track="B", jira_urls=merged_jira_urls, github_urls=merged_github_urls,
+                    subject_ref=fb.get("subject_ref"),
+                    corroborating_refs=fb.get("corroborating_refs") or (),
+                    parent_pull_request_ids=(fb.get("observed_facts") or {}).get("parent_pull_request_ids") or (),
+                )
+                _record_absent_finding(row_abs_b, key)
+            else:
+                fb = curr_b[key]
+                row_per_b = _attach_persisting_disp({
                     "track": "B",
                     "prior_finding_id": prior_b[key]["finding_id"],
-                    "subject": prior_b[key]["subject_ref"]["entity_id"],
-                    "subject_ref": prior_b[key]["subject_ref"],
-                    "rules": [prior_b[key]["rule_id"]],
-                }, key)
-            else:
-                persisting.append(
-                    _attach_persisting_disp({
-                        "track": "B",
-                        "prior_finding_id": prior_b[key]["finding_id"],
-                        "current_finding_id": curr_b[key]["finding_id"],
-                        "subject": curr_b[key]["subject_ref"]["entity_id"],
-                        "subject_ref": curr_b[key]["subject_ref"],
-                        "rules": [curr_b[key]["rule_id"]],
-                    }, prior_b[key]["finding_id"], curr_b[key]["finding_id"])
+                    "current_finding_id": fb["finding_id"],
+                    "subject": fb["subject_ref"]["entity_id"],
+                    "subject_ref": fb["subject_ref"],
+                    "rules": [fb["rule_id"]],
+                }, prior_b[key]["finding_id"], fb["finding_id"])
+                _attach_finding_urls(
+                    row_per_b, track="B", jira_urls=curr_jira_urls, github_urls=curr_github_urls,
+                    subject_ref=fb.get("subject_ref"),
+                    corroborating_refs=fb.get("corroborating_refs") or (),
+                    parent_pull_request_ids=(fb.get("observed_facts") or {}).get("parent_pull_request_ids") or (),
                 )
+                persisting.append(row_per_b)
 
         prior_live_c = self._review_history(prior_snap)
         curr_live_c = self._review_history(current_snap)
@@ -3371,6 +3542,10 @@ class OrbitV0Toolkit:
             ):
                 continue
             fc = dict(f)
+            _attach_finding_urls(
+                fc, track="A", jira_urls=jira_urls, github_urls=github_urls,
+                subject_key=f["subject_key"],
+            )
             if include_project_key_tag and snap_project_key:
                 fc["project_key"] = snap_project_key
             matched_track_a.append(fc)
@@ -3398,6 +3573,12 @@ class OrbitV0Toolkit:
                 ):
                     continue
                 fc = dict(f)
+                _attach_finding_urls(
+                    fc, track="B", jira_urls=jira_urls, github_urls=github_urls,
+                    subject_ref=f.get("subject_ref"),
+                    corroborating_refs=f.get("corroborating_refs") or (),
+                    parent_pull_request_ids=(f.get("observed_facts") or {}).get("parent_pull_request_ids") or (),
+                )
                 if include_project_key_tag and snap_project_key:
                     fc["project_key"] = snap_project_key
                 matched.append(fc)
