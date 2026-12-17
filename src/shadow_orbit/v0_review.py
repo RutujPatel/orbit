@@ -70,9 +70,8 @@ DEFAULT_OUT_OF_BAND_NOTE = (
     "client email or verbal approvals) are not captured."
 )
 POST_CUTOFF_EXCLUDED_NOTE = (
-    "Excluded post-cutoff items were created after source_cutoff_at; "
-    "their fields (including due_at and resolution) are not evaluated in this "
-    "cutoff snapshot and must not be inferred."
+    "Newer items created after this review cutoff are excluded from this snapshot "
+    "and are not evaluated here."
 )
 DEFAULT_BOUNDED_LIST_CAP = 100
 DEFAULT_TRUNCATION_HINT = (

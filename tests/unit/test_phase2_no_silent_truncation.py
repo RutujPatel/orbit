@@ -257,9 +257,22 @@ def test_phase2_get_review_summary_truncation_disclosure_single_portfolio_and_sm
         "truncated": True,
     }
 
-    # 2. Portfolio "ALL" combines SCALE (150) + CORE (5) = 155 issues, 63 PRs cleanly
-    port = toolkit.get_review_summary("acme-org", "ALL", "2026-W15")["data"]
+    # 2. Portfolio "ALL" defaults omit digests without setting any_truncated, while
+    #    explicit include_digests=True combines SCALE (150) + CORE (5) = 155 issues, 63 PRs
+    default_port = toolkit.get_review_summary("acme-org", "ALL", "2026-W15")["data"]
+    assert default_port["digests_omitted_by_default"] is True
+    assert default_port["work_item_digest"] == []
+    assert default_port["pull_request_summaries"] == []
+    assert default_port["work_item_digest_total"] == 155
+
+    port = toolkit.get_review_summary(
+        "acme-org",
+        "ALL",
+        "2026-W15",
+        include_digests=True,
+    )["data"]
     ptrunc = port["truncation"]
+    assert port["digests_omitted_by_default"] is False
     assert ptrunc["any_truncated"] is True
     assert ptrunc["work_item_digest"] == {
         "total_count": 155,

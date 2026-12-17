@@ -317,6 +317,66 @@ def _attach_finding_urls(
     return row
 
 
+_OBSERVATIONAL_RULES = frozenset({"ORBIT-XB-03"})
+
+
+def _is_observational_finding_row(row: dict[str, Any]) -> bool:
+    rule = row.get("rule")
+    if isinstance(rule, str) and rule in _OBSERVATIONAL_RULES:
+        return True
+    rules = row.get("rules")
+    return isinstance(rules, (list, tuple)) and bool(rules) and set(rules).issubset(_OBSERVATIONAL_RULES)
+
+
+def _split_observational_rows(
+    rows: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    active: list[dict[str, Any]] = []
+    observational: list[dict[str, Any]] = []
+    for row in rows:
+        if _is_observational_finding_row(row):
+            observational.append(row)
+        else:
+            active.append(row)
+    return active, observational
+
+
+def _build_observational_summary(
+    obs_rows: Sequence[dict[str, Any]],
+    *,
+    omitted_by_default: bool,
+) -> dict[str, Any] | None:
+    if not obs_rows:
+        return None
+    counts: dict[str, int] = {}
+    samples: list[dict[str, Any]] = []
+    for row in obs_rows:
+        rule_val = row.get("rule")
+        if not isinstance(rule_val, str) or not rule_val:
+            rules = row.get("rules") or ()
+            rule_val = str(rules[0]) if rules else "ORBIT-XB-03"
+        counts[rule_val] = counts.get(rule_val, 0) + 1
+        if omitted_by_default and len(samples) < 3:
+            sample: dict[str, Any] = {
+                "finding_id": row.get("finding_id")
+                or row.get("current_finding_id")
+                or row.get("prior_finding_id"),
+                "rule": rule_val,
+                "subject": row.get("subject"),
+            }
+            if row.get("project_key"):
+                sample["project_key"] = row["project_key"]
+            samples.append(sample)
+    summary: dict[str, Any] = {
+        "counts_by_rule": counts,
+        "total_omitted": len(obs_rows) if omitted_by_default else 0,
+        "omitted_by_default": omitted_by_default,
+    }
+    if samples:
+        summary["sample_items"] = samples
+    return summary
+
+
 def _deduplicate_live_dereference(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collapse duplicate `(fixture_id, record_locator, status, source_url)` deref rows."""
     deduped: list[dict[str, Any]] = []
@@ -444,6 +504,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "review_label": {"type": ["string", "null"],
                                  "description": "Defaults to the latest verified review cutoff."},
+                "include_observational": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include post-resolution ORBIT-XB-03 observational notes in finding_summaries (otherwise rolled up in observational_summary).",
+                },
+                "include_digests": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "In portfolio mode (project_key='ALL'), include item/PR digests and unlinked key lists; omitted by default to save tokens.",
+                },
                 "fresh": {
                     "type": "boolean",
                     "default": False,
@@ -512,6 +582,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "prior_review_label": {"type": "string"},
                 "current_review_label": {"type": "string"},
+                "include_observational": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include post-resolution ORBIT-XB-03 observational notes in finding transition lists (otherwise rolled up in observational_summary).",
+                },
                 "fresh": {
                     "type": "boolean",
                     "default": False,
@@ -1378,6 +1453,7 @@ class OrbitV0Toolkit:
         include_project_key_tag: bool = False,
         sibling_projects: list[str] | None = None,
         apply_caps: bool = True,
+        include_observational: bool = False,
     ) -> dict[str, Any]:
         proj = snap["projection"]
         review_meta = proj.get("review") or {}
@@ -1766,7 +1842,13 @@ class OrbitV0Toolkit:
         sorted_unlinked_all = sorted(unlinked_item_keys)
         sorted_reopened_all = sorted(reopened_work_item_keys_all)
 
+        obs_summary: dict[str, Any] | None = None
         if apply_caps:
+            active_findings, obs_findings = _split_observational_rows(finding_summaries)
+            obs_summary = _build_observational_summary(
+                obs_findings, omitted_by_default=not include_observational,
+            )
+            effective_findings = finding_summaries if include_observational else active_findings
             work_item_digest, digest_meta = truncate_list(work_item_digest_all, 25)
             pull_request_summaries, pr_meta = truncate_list(raw_pr_rows, 20)
             unresolved_reference_summary, unres_meta = truncate_list(unresolved_reference_summary_all, 20)
@@ -1775,7 +1857,7 @@ class OrbitV0Toolkit:
             populated_due_entries, pop_due_meta = truncate_list(
                 populated_due_entries_all, 50, true_total=populated_due_true_total
             )
-            finding_summaries_out, finding_meta = truncate_list(finding_summaries, DEFAULT_BOUNDED_LIST_CAP)
+            finding_summaries_out, finding_meta = truncate_list(effective_findings, DEFAULT_BOUNDED_LIST_CAP)
             cross_links_out, cross_meta = truncate_list(cross_repo_and_alias_links_all, DEFAULT_BOUNDED_LIST_CAP)
             reopened_keys_out, reopened_meta = truncate_list(sorted_reopened_all, DEFAULT_BOUNDED_LIST_CAP)
             post_cutoff_keys_out, post_cutoff_meta = truncate_list(
@@ -1846,13 +1928,20 @@ class OrbitV0Toolkit:
                 "post_cutoff_excluded_count": post_cutoff_count,
             },
         }
+        if obs_summary is not None:
+            payload["observational_summary"] = obs_summary
         if apply_caps:
             payload["truncation"] = truncation
             src_cov["post_cutoff_excluded_keys"] = post_cutoff_keys_out
         else:
             payload["_populated_due_total"] = populated_due_true_total
         if post_cutoff_count > 0 or post_cutoff_keys_all:
-            note = str(limitations.get("post_cutoff_excluded_note") or POST_CUTOFF_EXCLUDED_NOTE)
+            raw_note = limitations.get("post_cutoff_excluded_note")
+            note = (
+                POST_CUTOFF_EXCLUDED_NOTE
+                if not raw_note or "source_cutoff_at" in str(raw_note)
+                else str(raw_note)
+            )
             src_cov["post_cutoff_excluded_note"] = note
             payload["post_cutoff_excluded_note"] = note
         if sibling_projects:
@@ -1906,8 +1995,14 @@ class OrbitV0Toolkit:
         organization_key: str | None = None,
         project_key: str = "ALL",
         review_label: str | None = None,
+        include_observational: bool = False,
+        include_digests: bool = False,
         fresh: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(include_observational, bool):
+            return _err("INVALID_INPUT", "include_observational must be a boolean.")
+        if not isinstance(include_digests, bool):
+            return _err("INVALID_INPUT", "include_digests must be a boolean.")
         if not isinstance(fresh, bool):
             return _err("INVALID_INPUT", "fresh must be a boolean.")
         resolved_org, org_err = self._resolve_organization_key(organization_key)
@@ -2003,11 +2098,17 @@ class OrbitV0Toolkit:
                 if first_review is None:
                     first_review = dict(part["review"])
                     first_cov = dict(part["source_coverage"])
+                part_findings = part["finding_summaries"]
+                if not include_observational:
+                    part_active, _ = _split_observational_rows(part_findings)
+                    part_finding_count = len(part_active)
+                else:
+                    part_finding_count = len(part_findings)
                 per_project[pk] = {
                     "accepted_work_item_count": part["supporting_facts"].get("accepted_work_item_count", 0),
                     "completed_during_period_count": part["supporting_facts"].get("completed_during_period_count", 0),
                     "missing_due_date_count": part["limitation_counts"].get("missing_due_date_count", 0),
-                    "finding_count": len(part["finding_summaries"]),
+                    "finding_count": part_finding_count,
                     "by_status": part["work_item_breakdowns"]["by_status"],
                     "code_entity_counts": part["code_entity_counts"],
                 }
@@ -2064,17 +2165,32 @@ class OrbitV0Toolkit:
             post_cnt_total = max(merged_limits.get("post_cutoff_excluded_count", 0), len(post_keys_sorted))
             first_cov["post_cutoff_excluded_count"] = post_cnt_total
 
-            digest_out, digest_meta = truncate_list(all_digest, 60, true_total=total_items_count)
-            prs_out, pr_meta = truncate_list(all_prs, 40)
+            if include_digests:
+                digest_out, digest_meta = truncate_list(all_digest, 60, true_total=total_items_count)
+                prs_out, pr_meta = truncate_list(all_prs, 40)
+                unlinked_out, unlinked_meta = truncate_list(
+                    all_unlinked_sorted, 50, true_total=max(unlinked_item_total, len(all_unlinked_sorted))
+                )
+            else:
+                digest_out = []
+                prs_out = []
+                unlinked_out = []
+                digest_meta = {"total_count": total_items_count, "returned_count": 0, "omitted_count": 0, "truncated": False}
+                pr_meta = {"total_count": len(all_prs), "returned_count": 0, "omitted_count": 0, "truncated": False}
+                unlinked_meta = {"total_count": unlinked_item_total, "returned_count": 0, "omitted_count": 0, "truncated": False}
+
+            active_port_findings, obs_port_findings = _split_observational_rows(all_findings)
+            obs_port_summary = _build_observational_summary(
+                obs_port_findings, omitted_by_default=not include_observational,
+            )
+            effective_port_findings = all_findings if include_observational else active_port_findings
+
             unres_out, unres_meta = truncate_list(all_unres, 30)
             sup_b_out, sup_b_meta = truncate_list(all_sup_b, 30)
-            unlinked_out, unlinked_meta = truncate_list(
-                all_unlinked_sorted, 50, true_total=max(unlinked_item_total, len(all_unlinked_sorted))
-            )
             pop_due_out, pop_due_meta = truncate_list(
                 all_populated_due_keys, 50, true_total=populated_due_true_total
             )
-            findings_out, findings_meta = truncate_list(all_findings, DEFAULT_BOUNDED_LIST_CAP)
+            findings_out, findings_meta = truncate_list(effective_port_findings, DEFAULT_BOUNDED_LIST_CAP)
             cross_out, cross_meta = truncate_list(all_cross_links, DEFAULT_BOUNDED_LIST_CAP)
             reopened_out, reopened_meta = truncate_list(all_reopened_sorted, DEFAULT_BOUNDED_LIST_CAP)
             post_out, post_meta = truncate_list(
@@ -2089,22 +2205,22 @@ class OrbitV0Toolkit:
             history, history_meta = self._combine_review_history(
                 histories, portfolio=True, limit=DEFAULT_BOUNDED_LIST_CAP,
             )
-            portfolio_truncation = build_truncation_summary(
-                {
-                    **history_meta,
-                    "work_item_digest": digest_meta,
-                    "pull_request_summaries": pr_meta,
-                    "unresolved_reference_summary": unres_meta,
-                    "suppressed_track_b_summaries": sup_b_meta,
-                    "unlinked_work_item_keys": unlinked_meta,
-                    "populated_due_date_work_item_keys": pop_due_meta,
-                    "finding_summaries": findings_meta,
-                    "cross_repo_and_alias_links": cross_meta,
-                    "reopened_work_item_keys": reopened_meta,
-                    "post_cutoff_excluded_keys": post_meta,
-                    "per_project": per_proj_meta,
-                }
-            )
+            trunc_map: dict[str, dict[str, Any]] = {
+                **history_meta,
+                "unresolved_reference_summary": unres_meta,
+                "suppressed_track_b_summaries": sup_b_meta,
+                "populated_due_date_work_item_keys": pop_due_meta,
+                "finding_summaries": findings_meta,
+                "cross_repo_and_alias_links": cross_meta,
+                "reopened_work_item_keys": reopened_meta,
+                "post_cutoff_excluded_keys": post_meta,
+                "per_project": per_proj_meta,
+            }
+            if include_digests:
+                trunc_map["work_item_digest"] = digest_meta
+                trunc_map["pull_request_summaries"] = pr_meta
+                trunc_map["unlinked_work_item_keys"] = unlinked_meta
+            portfolio_truncation = build_truncation_summary(trunc_map)
 
             portfolio_data: dict[str, Any] = {
                 "review": first_review,
@@ -2121,6 +2237,7 @@ class OrbitV0Toolkit:
                 "work_item_digest": digest_out,
                 "work_item_digest_total": total_items_count,
                 "work_item_digest_truncated": bool(digest_meta["truncated"]),
+                "digests_omitted_by_default": not include_digests,
                 "linkage_overview": {
                     "linked_work_item_count": linked_item_total,
                     "unlinked_work_item_count": unlinked_item_total,
@@ -2141,6 +2258,8 @@ class OrbitV0Toolkit:
                 "limitation_counts": merged_limits,
                 "truncation": portfolio_truncation,
             }
+            if obs_port_summary is not None:
+                portfolio_data["observational_summary"] = obs_port_summary
             if post_cnt_total > 0 or post_keys_sorted:
                 first_cov["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
                 portfolio_data["post_cutoff_excluded_note"] = POST_CUTOFF_EXCLUDED_NOTE
@@ -2169,7 +2288,11 @@ class OrbitV0Toolkit:
                 exc, organization_key=organization_key, project_key=project_key
             )
         try:
-            single_data = self._summarize_single_snapshot(snap, sibling_projects=siblings or None)
+            single_data = self._summarize_single_snapshot(
+                snap,
+                sibling_projects=siblings or None,
+                include_observational=include_observational,
+            )
             freshness = _build_freshness_payload([snap], [snap_meta])
             if not resolved_label_from_cache:
                 freshness["served_from_cache"] = False
@@ -2324,6 +2447,7 @@ class OrbitV0Toolkit:
         include_project_key_tag: bool = False,
         sibling_projects: list[str] | None = None,
         apply_caps: bool = True,
+        include_observational: bool = False,
     ) -> dict[str, Any]:
         prior_proj = prior_snap["projection"]
         current_proj = current_snap["projection"]
@@ -2674,13 +2798,30 @@ class OrbitV0Toolkit:
                 })
             )
 
+        cmp_obs_summary: dict[str, Any] | None = None
         if apply_caps:
+            new_act, new_obs = _split_observational_rows(newly_appeared)
+            res_act, res_obs = _split_observational_rows(resolved)
+            per_act, per_obs = _split_observational_rows(persisting)
+            unable_act, unable_obs = _split_observational_rows(unable_to_reassess)
+            cmp_obs_rows = [*new_obs, *res_obs, *per_obs, *unable_obs]
+            cmp_obs_summary = _build_observational_summary(
+                cmp_obs_rows, omitted_by_default=not include_observational,
+            )
             deltas_out, deltas_meta = truncate_list(work_item_deltas, DEFAULT_BOUNDED_LIST_CAP)
             open_out, open_meta = truncate_list(still_open_items, 25)
-            new_f_out, new_f_meta = truncate_list(newly_appeared, DEFAULT_BOUNDED_LIST_CAP)
-            res_f_out, res_f_meta = truncate_list(resolved, DEFAULT_BOUNDED_LIST_CAP)
-            unable_out, unable_meta = truncate_list(unable_to_reassess, DEFAULT_BOUNDED_LIST_CAP)
-            per_f_out, per_f_meta = truncate_list(persisting, DEFAULT_BOUNDED_LIST_CAP)
+            new_f_out, new_f_meta = truncate_list(
+                newly_appeared if include_observational else new_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
+            res_f_out, res_f_meta = truncate_list(
+                resolved if include_observational else res_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
+            unable_out, unable_meta = truncate_list(
+                unable_to_reassess if include_observational else unable_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
+            per_f_out, per_f_meta = truncate_list(
+                persisting if include_observational else per_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
             commit_out, commit_meta = truncate_list(commitment_progression, DEFAULT_BOUNDED_LIST_CAP)
             cmp_truncation = build_truncation_summary(
                 {
@@ -2718,6 +2859,8 @@ class OrbitV0Toolkit:
             "persisting_findings": per_f_out,
             "commitment_progression": commit_out,
         }
+        if cmp_obs_summary is not None:
+            out_payload["observational_summary"] = cmp_obs_summary
         if apply_caps:
             out_payload["truncation"] = cmp_truncation
         if sibling_projects:
@@ -2733,8 +2876,11 @@ class OrbitV0Toolkit:
         project_key: str = "ALL",
         prior_review_label: str = "",
         current_review_label: str = "",
+        include_observational: bool = False,
         fresh: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(include_observational, bool):
+            return _err("INVALID_INPUT", "include_observational must be a boolean.")
         if not isinstance(fresh, bool):
             return _err("INVALID_INPUT", "fresh must be a boolean.")
         resolved_org, org_err = self._resolve_organization_key(organization_key)
@@ -2812,14 +2958,31 @@ class OrbitV0Toolkit:
                     "unchanged_in_progress_count": sub["unchanged_in_progress_count"],
                 }
 
+            all_new_act, all_new_obs = _split_observational_rows(all_new_f)
+            all_res_act, all_res_obs = _split_observational_rows(all_res_f)
+            all_per_act, all_per_obs = _split_observational_rows(all_per_f)
+            all_unable_act, all_unable_obs = _split_observational_rows(all_unable_f)
+            port_cmp_obs = _build_observational_summary(
+                [*all_new_obs, *all_res_obs, *all_per_obs, *all_unable_obs],
+                omitted_by_default=not include_observational,
+            )
+
             all_open.sort(key=lambda r: (str(r.get("key") or ""), str(r.get("project_key") or "")))
             deltas_out, deltas_meta = truncate_list(all_deltas, DEFAULT_BOUNDED_LIST_CAP)
             open_out, open_meta = truncate_list(all_open, 50)
-            new_f_out, new_f_meta = truncate_list(all_new_f, DEFAULT_BOUNDED_LIST_CAP)
-            res_f_out, res_f_meta = truncate_list(all_res_f, DEFAULT_BOUNDED_LIST_CAP)
-            unable_out, unable_meta = truncate_list(all_unable_f, DEFAULT_BOUNDED_LIST_CAP)
+            new_f_out, new_f_meta = truncate_list(
+                all_new_f if include_observational else all_new_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
+            res_f_out, res_f_meta = truncate_list(
+                all_res_f if include_observational else all_res_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
+            unable_out, unable_meta = truncate_list(
+                all_unable_f if include_observational else all_unable_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
             omitted_out, omitted_meta = truncate_list(omitted_projects, DEFAULT_BOUNDED_LIST_CAP)
-            per_f_out, per_f_meta = truncate_list(all_per_f, DEFAULT_BOUNDED_LIST_CAP)
+            per_f_out, per_f_meta = truncate_list(
+                all_per_f if include_observational else all_per_act, DEFAULT_BOUNDED_LIST_CAP,
+            )
             commit_out, commit_meta = truncate_list(all_commits, DEFAULT_BOUNDED_LIST_CAP)
             per_proj_items, per_proj_meta = truncate_list(
                 sorted(per_project.items(), key=lambda kv: kv[0]),
@@ -2841,32 +3004,33 @@ class OrbitV0Toolkit:
             curr_cutoffs = [
                 c for c in (_extract_snapshot_cutoff(curr_snaps[pk]) for pk in sorted(curr_snaps)) if c
             ]
-            return _ok(
-                {
-                    "organization_key": organization_key,
-                    "project_key": project_key.strip(),
-                    "projects_included": all_pks,
-                    "omitted_projects": omitted_out,
-                    "per_project": dict(per_proj_items),
-                    "prior_review_label": prior_review_label,
-                    "current_review_label": current_review_label,
-                    "comparison_mode": next(iter(modes)) if len(modes) == 1 else ("mixed" if modes else "unavailable"),
-                    "work_item_deltas": deltas_out,
-                    "still_open_items": open_out,
-                    "unchanged_in_progress_count": unchanged_tot,
-                    "newly_appeared_findings": new_f_out,
-                    "resolved_findings": res_f_out,
-                    "unable_to_reassess_findings": unable_out,
-                    "persisting_findings": per_f_out,
-                    "commitment_progression": commit_out,
-                    "truncation": port_truncation,
-                    "freshness": _build_freshness_payload(
-                        [curr_snaps[pk] for pk in sorted(curr_snaps)],
-                        list(prior_metas.values()) + list(curr_metas.values()),
-                        cutoff_override=curr_cutoffs[0] if curr_cutoffs else None,
-                    ),
-                }
-            )
+            port_cmp_payload: dict[str, Any] = {
+                "organization_key": organization_key,
+                "project_key": project_key.strip(),
+                "projects_included": all_pks,
+                "omitted_projects": omitted_out,
+                "per_project": dict(per_proj_items),
+                "prior_review_label": prior_review_label,
+                "current_review_label": current_review_label,
+                "comparison_mode": next(iter(modes)) if len(modes) == 1 else ("mixed" if modes else "unavailable"),
+                "work_item_deltas": deltas_out,
+                "still_open_items": open_out,
+                "unchanged_in_progress_count": unchanged_tot,
+                "newly_appeared_findings": new_f_out,
+                "resolved_findings": res_f_out,
+                "unable_to_reassess_findings": unable_out,
+                "persisting_findings": per_f_out,
+                "commitment_progression": commit_out,
+                "truncation": port_truncation,
+                "freshness": _build_freshness_payload(
+                    [curr_snaps[pk] for pk in sorted(curr_snaps)],
+                    list(prior_metas.values()) + list(curr_metas.values()),
+                    cutoff_override=curr_cutoffs[0] if curr_cutoffs else None,
+                ),
+            }
+            if port_cmp_obs is not None:
+                port_cmp_payload["observational_summary"] = port_cmp_obs
+            return _ok(port_cmp_payload)
 
         try:
             prior_snap, prior_meta = self._load_snapshot_with_meta(
@@ -2895,6 +3059,7 @@ class OrbitV0Toolkit:
                 prior_review_label=prior_review_label,
                 current_review_label=current_review_label,
                 sibling_projects=siblings or None,
+                include_observational=include_observational,
             )
             cmp_data["freshness"] = _build_freshness_payload(
                 [current_snap],

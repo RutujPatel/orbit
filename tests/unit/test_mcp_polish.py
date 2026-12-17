@@ -461,7 +461,14 @@ def test_commit_orbit_xb_03_surfaces_parent_pull_request_ids(tmp_path: Path) -> 
     store = LocalOrbitStore(tmp_path / "pstore")
     _write_synthetic_store(store, tmp_path / "pfix", org_key="acme-org", project_key="CORE")
     tk = OrbitV0Toolkit(store)
-    summ = tk.get_review_summary(review_label="2026-W02")["data"]
+    default_summ = tk.get_review_summary(review_label="2026-W02")["data"]
+    assert not [f for f in default_summ["finding_summaries"] if f["rule"] == "ORBIT-XB-03"]
+    assert default_summ["observational_summary"]["omitted_by_default"] is True
+    assert default_summ["observational_summary"]["total_omitted"] >= 1
+    summ = tk.get_review_summary(
+        review_label="2026-W02",
+        include_observational=True,
+    )["data"]
     xb3_sum = [f for f in summ["finding_summaries"] if f["rule"] == "ORBIT-XB-03"]
     assert xb3_sum and xb3_sum[0]["parent_pull_request_ids"] == ["acme-org/app/99"]
 
