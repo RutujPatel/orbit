@@ -14,32 +14,33 @@ invariants:
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from contextlib import contextmanager
 import copy
-from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timezone
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import stat
 import tempfile
 import threading
+from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 from weakref import WeakValueDictionary
 
 from shadow_orbit.human_state import (
-    CONTRACT_VERSION as HUMAN_STATE_CONTRACT_VERSION,
     COMMITMENT_STATUSES,
     Commitment,
     PriorFindingFeedback,
     PriorHumanState,
 )
+from shadow_orbit.human_state import (
+    CONTRACT_VERSION as HUMAN_STATE_CONTRACT_VERSION,
+)
 from shadow_orbit.validation import parse_aware_datetime
-
 
 _SAFE_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 VALID_DECISION_ORIGINS: frozenset[str] = frozenset({"FINDING_BACKED", "MANUAL"})
@@ -121,7 +122,7 @@ def _approver_fields(approved_by: str | None) -> dict[str, str]:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _normalize_timestamp(value: datetime | str | None, field_name: str) -> str:
@@ -130,9 +131,9 @@ def _normalize_timestamp(value: datetime | str | None, field_name: str) -> str:
     if isinstance(value, datetime):
         if value.tzinfo is None or value.utcoffset() is None:
             raise OrbitStoreError(f"{field_name} must be timezone-aware.")
-        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
     parsed = parse_aware_datetime(value, field_name)
-    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 @dataclass(frozen=True, slots=True)
@@ -879,7 +880,7 @@ class LocalOrbitStore:
     ) -> list[str]:
         """List saved reviews in ascending cutoff order."""
         cutoffs = self._snapshot_review_cutoffs(organization_key, project_key)
-        undated = datetime.min.replace(tzinfo=timezone.utc)
+        undated = datetime.min.replace(tzinfo=UTC)
         return sorted(cutoffs, key=lambda label: (cutoffs[label] or undated, label))
 
     def accessible_project_scope(
@@ -966,7 +967,7 @@ class LocalOrbitStore:
                     continue
                 try:
                     cutoff_dt = parse_aware_datetime(cutoff_raw, "review_cutoff_at").astimezone(
-                        timezone.utc
+                        UTC
                     )
                 except ValueError:
                     unreadable_snapshot_count += 1
@@ -1050,7 +1051,7 @@ class LocalOrbitStore:
                 raise OrbitStoreError(
                     "linked_entity_ids must be a list or tuple of strings or None."
                 )
-            links = tuple(sorted(set(x.strip() for x in linked_entity_ids if x.strip())))
+            links = tuple(sorted({x.strip() for x in linked_entity_ids if x.strip()}))
 
         if origin is not None and origin not in VALID_DECISION_ORIGINS:
             raise OrbitStoreError(f"Unsupported decision origin: {origin!r}.")
@@ -1659,9 +1660,12 @@ class LocalOrbitStore:
                 return True
             if boundary_cutoff is not None and (target_cutoff := label_to_cutoff.get(target_label)) is not None:
                 return (target_cutoff, target_label) <= (boundary_cutoff, boundary_label)
-            if explicit_cutoff is not None and record_ts is not None:
-                if parse_aware_datetime(record_ts, "record_ts") > explicit_cutoff:
-                    return False
+            if (
+                explicit_cutoff is not None
+                and record_ts is not None
+                and parse_aware_datetime(record_ts, "record_ts") > explicit_cutoff
+            ):
+                return False
             return target_label <= boundary_label
 
         transitions = self._load_commitment_transitions(org, proj)

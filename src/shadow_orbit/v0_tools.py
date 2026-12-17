@@ -25,6 +25,7 @@ from shadow_orbit.v0_review import (
 )
 from shadow_orbit.v0_source_links import github_source_url, jira_browse_url
 from shadow_orbit.v0_store import (
+    VALID_FINDING_DISPOSITIONS,
     CommitmentNotFoundError,
     IdempotencyConflictError,
     ImmutableHistoryViolationError,
@@ -34,7 +35,6 @@ from shadow_orbit.v0_store import (
     SnapshotNotFoundError,
     SnapshotReadMeta,
     TenantIsolationError,
-    VALID_FINDING_DISPOSITIONS,
     validate_tenant_identifier,
 )
 from shadow_orbit.validation import parse_aware_datetime
@@ -1964,14 +1964,14 @@ class OrbitV0Toolkit:
         organization_key = resolved_org
         try:
             access_scope, project_keys = self._store.accessible_project_scope(organization_key)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(exc, organization_key=organization_key)
 
         rows: list[dict[str, Any]] = []
         for pk in project_keys:
             try:
                 meta = self._store.project_snapshot_metadata(organization_key, pk)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 return self._map_store_error(exc, organization_key=organization_key, project_key=pk)
             rows.append({
                 "project_key": pk,
@@ -2038,7 +2038,7 @@ class OrbitV0Toolkit:
                 else:
                     review_label = self._store.latest_review_label(organization_key, project_key)
                     resolved_label_from_cache = False
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 return self._map_store_error(exc)
             if review_label is None:
                 return _err("NOT_FOUND", "No dated review snapshot is available.")
@@ -2049,7 +2049,7 @@ class OrbitV0Toolkit:
                 snaps, snap_metas = self._load_portfolio_snapshots_with_meta(
                     organization_key, review_label, fresh=fresh,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 return self._map_store_error(exc, organization_key=organization_key)
 
             per_project: dict[str, Any] = {}
@@ -2283,7 +2283,7 @@ class OrbitV0Toolkit:
                 if p != project_key
                 and review_label in self._store.list_review_labels(organization_key, p)
             ]
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
@@ -2322,7 +2322,7 @@ class OrbitV0Toolkit:
             snap, snap_meta = self._load_snapshot_with_meta(
                 organization_key, project_key, review_label, fresh=fresh,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
@@ -2645,9 +2645,7 @@ class OrbitV0Toolkit:
                         row["reason"] = "evaluation_suppressed"
                     elif subject is None:
                         row["reason"] = "subject_not_observed"
-                    elif subject.get("status_category") not in {"todo", "in_progress", "blocked", "done"}:
-                        row["reason"] = "subject_not_evaluable"
-                    elif subject["status_category"] != "done" and (
+                    elif subject.get("status_category") not in {"todo", "in_progress", "blocked", "done"} or subject["status_category"] != "done" and (
                         (set(row["rules"]) & {"BLOCKED_HIGH_PRIORITY", "OVERDUE_HIGH_PRIORITY"}
                          and subject.get("priority_band") in {None, "unknown"})
                         or ("OVERDUE_HIGH_PRIORITY" in row["rules"] and subject.get("due_at") is None)
@@ -2908,7 +2906,7 @@ class OrbitV0Toolkit:
                 curr_snaps, curr_metas = self._load_portfolio_snapshots_with_meta(
                     organization_key, current_review_label, fresh=fresh,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 return self._map_store_error(exc, organization_key=organization_key)
 
             all_pks = sorted(set(prior_snaps) & set(curr_snaps))
@@ -3045,7 +3043,7 @@ class OrbitV0Toolkit:
                 if p != project_key
                 and current_review_label in self._store.list_review_labels(organization_key, p)
             ]
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
@@ -3951,21 +3949,21 @@ class OrbitV0Toolkit:
             return _err("INVALID_INPUT", "review_label must be a non-empty string.")
         if project_key is None or not str(project_key).strip():
             project_key = "ALL"
-        if entity_ids is not None:
-            if not isinstance(entity_ids, (list, tuple)) or not all(
-                isinstance(x, str) for x in entity_ids
-            ):
-                return _err(
-                    "INVALID_INPUT", "entity_ids must be a list of strings or null."
-                )
-        if status_categories is not None:
-            if not isinstance(status_categories, (list, tuple)) or not all(
-                isinstance(x, str) for x in status_categories
-            ):
-                return _err(
-                    "INVALID_INPUT",
-                    "status_categories must be a list of strings or null.",
-                )
+        if entity_ids is not None and (
+            not isinstance(entity_ids, (list, tuple))
+            or not all(isinstance(x, str) for x in entity_ids)
+        ):
+            return _err(
+                "INVALID_INPUT", "entity_ids must be a list of strings or null."
+            )
+        if status_categories is not None and (
+            not isinstance(status_categories, (list, tuple))
+            or not all(isinstance(x, str) for x in status_categories)
+        ):
+            return _err(
+                "INVALID_INPUT",
+                "status_categories must be a list of strings or null.",
+            )
         if text_query is not None and not isinstance(text_query, str):
             return _err("INVALID_INPUT", "text_query must be a string or null.")
         if code_entity_kinds is not None:
@@ -4060,7 +4058,7 @@ class OrbitV0Toolkit:
                     if p != project_key
                     and review_label in self._store.list_review_labels(organization_key, p)
                 ]
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc,
                 organization_key=organization_key,
@@ -4363,14 +4361,14 @@ class OrbitV0Toolkit:
             return org_err
         assert resolved_org is not None
         organization_key = resolved_org
-        if linked_entity_ids is not None:
-            if not isinstance(linked_entity_ids, (list, tuple)) or not all(
-                isinstance(x, str) for x in linked_entity_ids
-            ):
-                return _err(
-                    "INVALID_INPUT",
-                    "linked_entity_ids must be a list of strings or null.",
-                )
+        if linked_entity_ids is not None and (
+            not isinstance(linked_entity_ids, (list, tuple))
+            or not all(isinstance(x, str) for x in linked_entity_ids)
+        ):
+            return _err(
+                "INVALID_INPUT",
+                "linked_entity_ids must be a list of strings or null.",
+            )
         try:
             record = self._store.record_decision(
                 organization_key=organization_key,
@@ -4382,7 +4380,7 @@ class OrbitV0Toolkit:
                 approved_by=self._authenticated_principal,
                 linked_entity_ids=linked_entity_ids,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(exc)
         return _ok(record.to_dict())
 
@@ -4424,7 +4422,7 @@ class OrbitV0Toolkit:
                 origin_decision_id=origin_decision_id,
                 verification_criteria=verification_criteria,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(exc)
         return _ok(record.to_dict())
 
@@ -4495,7 +4493,7 @@ class OrbitV0Toolkit:
                 row for row in self._store._load_commitment_transitions(organization_key, proj)
                 if row.commitment_id == updated.commitment_id
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
@@ -4551,7 +4549,7 @@ class OrbitV0Toolkit:
             snap = self._store.load_review_snapshot(
                 organization_key, project_key, review_label
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )
@@ -4583,7 +4581,7 @@ class OrbitV0Toolkit:
                 approved_by=self._authenticated_principal,
                 rationale=rationale,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return self._map_store_error(
                 exc, organization_key=organization_key, project_key=project_key
             )

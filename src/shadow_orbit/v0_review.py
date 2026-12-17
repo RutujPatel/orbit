@@ -7,12 +7,13 @@ rendering suitable for real V0 teams and offline evaluation harnesses.
 
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
-from typing import Any, Literal, Mapping, Sequence, TypeVar
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from shadow_orbit.evaluation import (
     calculate_supporting_facts,
@@ -29,7 +30,7 @@ from shadow_orbit.evidence_types import (
     QualityIssue,
     serialize_quality_issue,
 )
-from shadow_orbit.human_state import Commitment, PriorHumanState
+from shadow_orbit.human_state import PriorHumanState
 from shadow_orbit.normalization import canonicalize_status_category
 from shadow_orbit.temporal import (
     blocked_since,
@@ -45,7 +46,6 @@ from shadow_orbit.types import (
     ValidatedFixture,
     WorkItem,
 )
-
 
 SourceCoverageStatus = Literal[
     "OBSERVED",
@@ -80,16 +80,13 @@ DEFAULT_TRUNCATION_HINT = (
     "text_query, linkage_filter, pr_state) to retrieve omitted records."
 )
 
-_T = TypeVar("_T")
-
-
-def truncate_list(
-    items: Sequence[_T],
+def truncate_list[T](
+    items: Sequence[T],
     cap: int,
     *,
     offset: int = 0,
     true_total: int | None = None,
-) -> tuple[list[_T], dict[str, Any]]:
+) -> tuple[list[T], dict[str, Any]]:
     """Slice a sequence deterministically and emit uniform truncation metadata."""
     seq = list(items)
     total = len(seq) if true_total is None else max(len(seq), int(true_total))
@@ -135,7 +132,7 @@ _EVIDENCE_ROLE_ORDER: dict[str, int] = {
 
 
 def _iso(value: datetime) -> str:
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _iso_or_none(value: datetime | None) -> str | None:

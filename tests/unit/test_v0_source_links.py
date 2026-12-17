@@ -8,7 +8,10 @@ from typing import Any
 
 import pytest
 
-from shadow_orbit.github_export import GitHubExportConfig, export_github_rest_with_report
+from shadow_orbit.github_export import (
+    GitHubExportConfig,
+    export_github_rest_with_report,
+)
 from shadow_orbit.jira_export import JiraExportConfig, export_jira_rest_with_report
 from shadow_orbit.v0_ingest import ingest_v0_snapshot
 from shadow_orbit.v0_source_links import jira_browse_url, validate_jira_browse_base_url
