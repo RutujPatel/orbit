@@ -298,3 +298,113 @@ def test_shared_js_renderers_match_real_toolkit_payloads(tmp_path: Path) -> None
         "arr": "Blocked",
         "combo": "Past due",
     }
+
+
+def test_shared_renderer_links_freshness_observational_and_safe_fallback() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    # Syntax-check updated JS bundles
+    for js_code in (APP_JS, _MCP_APP_SCRIPT_COMMON):
+        chk = subprocess.run([node, "--check"], input=js_code, text=True, capture_output=True, check=False, timeout=10)
+        assert chk.returncode == 0, chk.stderr
+
+    assert "Re-verify fresh" in APP_JS
+    assert "Include post-resolution notes" in APP_JS
+
+    driver = (
+        "function mkNode(tag) {\n"
+        "  return {tag, attrs:{}, children:[], firstChild:null, text:'', className:'', handlers:{},\n"
+        "    setAttribute(k,v){this.attrs[k]=v;},\n"
+        "    addEventListener(ev,fn){this.handlers[ev]=fn;},\n"
+        "    appendChild(c){this.children.push(c); this.firstChild=this.children[0]||null;},\n"
+        "    removeChild(c){this.children=this.children.filter(x=>x!==c); this.firstChild=this.children[0]||null;}\n"
+        "  };\n"
+        "}\n"
+        "const listeners = [];\n"
+        "const window = { parent: {}, addEventListener(t, fn){ listeners.push(fn); } };\n"
+        "window.parent.postMessage = function(){};\n"
+        "const rootNode = mkNode('div');\n"
+        "const document = {\n"
+        "  body: { dataset: { view: 'brief' } },\n"
+        "  getElementById(){ return rootNode; },\n"
+        "  createElement(t){return mkNode(t);},\n"
+        "  createTextNode(t){return {text:String(t)};}\n"
+        "};\n"
+        "function collectAnchors(n, out){ if(!n) return; if(n.tag==='a' && n.attrs.href) out.push({href:n.attrs.href, rel:n.attrs.rel, target:n.attrs.target}); for(const c of (n.children||[])) collectAnchors(c, out); }\n"
+        "function dump(n){ if(!n) return ''; if(typeof n.text==='string' && !n.children) return n.text; return (n.children||[]).map(dump).join(' '); }\n"
+        + _SHARED_RENDER_JS
+        + "\n"
+        "const bRoot = mkNode('div');\n"
+        "renderBriefContent(bRoot, {\n"
+        "  review: {label:'2020-W35', project_key:'WINDUP', source_cutoff_at:'2020-08-31T00:00:00Z'},\n"
+        "  freshness: {source_cutoff_at:'2020-08-31T00:00:00Z', verified_at:'2026-12-17T10:00:00Z', served_from_cache:true},\n"
+        "  observational_summary: {omitted_by_default:true, total_omitted:59, counts_by_rule:{'ORBIT-XB-03':59}},\n"
+        "  finding_summaries: [\n"
+        "    {finding_id:'f1', rule:'ORBIT-XB-02', subject:'WINDUP-2705', one_line_summary:'PR merged while open', source_url:'https://issues.redhat.com/browse/WINDUP-2705', related_urls:[{label:'PR #68', url:'https://github.com/windup/windup/pull/68'}]},\n"
+        "    {finding_id:'f2', rule:'STALLED_WORK', subject:'WINDUP-2706', one_line_summary:'Unsafe link test', source_url:'http://insecure.example.com/browse/1', related_urls:[{label:'bad', url:'javascript:alert(1)'}]}\n"
+        "  ]\n"
+        "}, {});\n"
+        "const bLinks = []; collectAnchors(bRoot, bLinks);\n"
+        "const dRoot = mkNode('div');\n"
+        "renderDiffContent(dRoot, {\n"
+        "  project_key:'WINDUP', prior_review_label:'2020-W34', current_review_label:'2020-W35',\n"
+        "  freshness: {source_cutoff_at:'2020-08-31T00:00:00Z', verified_at:'2026-12-17T10:01:00Z', served_from_cache:false},\n"
+        "  observational_summary: {omitted_by_default:true, total_omitted:12, counts_by_rule:{'ORBIT-XB-03':12}},\n"
+        "  persisting_findings: [{subject:'WINDUP-2705', rules:['ORBIT-XB-02'], source_url:'https://issues.redhat.com/browse/WINDUP-2705', related_urls:[{label:'PR #68', url:'https://github.com/windup/windup/pull/68'}]}]\n"
+        "}, {});\n"
+        "const dLinks = []; collectAnchors(dRoot, dLinks);\n"
+        "const eRoot = mkNode('div');\n"
+        "renderEvidenceContent(eRoot, {\n"
+        "  finding: {subject_key:'WINDUP-2705', rule_id:'ORBIT-XB-02', source_url:'https://issues.redhat.com/browse/WINDUP-2705'},\n"
+        "  live_dereference: [{record_locator:'pr:windup/windup#68', status:'RESOLVED', source_url:'https://github.com/windup/windup/pull/68', source_field_paths:['pull_requests[0].state','pull_requests[0].merged']}],\n"
+        "  freshness: {source_cutoff_at:'2020-08-31T00:00:00Z', verified_at:'2026-12-17T10:01:00Z', served_from_cache:false}\n"
+        "}, {skipHeading:true});\n"
+        "const eLinks = []; collectAnchors(eRoot, eLinks);\n"
+        "const internalLink = el('a', {href: '/app/login'}, 'Sign in');\n"
+        + "\n"
+        "console.log(JSON.stringify({\n"
+        "  bText: dump(bRoot), bLinks, dText: dump(dRoot), dLinks, eText: dump(eRoot), eLinks,\n"
+        "  internalHref: internalLink.attrs.href\n"
+        "}));\n"
+    )
+    res = subprocess.run([node, "-e", driver], text=True, capture_output=True, check=False, timeout=10)
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["internalHref"] == "/app/login"
+    assert {x["href"] for x in out["bLinks"]} == {
+        "https://issues.redhat.com/browse/WINDUP-2705",
+        "https://github.com/windup/windup/pull/68",
+    }
+    assert len(out["bLinks"]) == 2
+    assert all(x["target"] == "_blank" and x["rel"] == "noopener noreferrer" for x in out["bLinks"])
+    assert "Data as of 2020-08-31T00:00:00Z" in out["bText"] and "(cached)" in out["bText"]
+    assert "59 post-resolution timing note(s) rolled up" in out["bText"]
+    assert [x["href"] for x in out["dLinks"]] == [
+        "https://issues.redhat.com/browse/WINDUP-2705",
+        "https://github.com/windup/windup/pull/68",
+    ]
+    assert "Verified 2026-12-17T10:01:00Z (fresh)" in out["dText"]
+    assert "12 post-resolution timing note(s) rolled up" in out["dText"]
+    assert [x["href"] for x in out["eLinks"]] == [
+        "https://issues.redhat.com/browse/WINDUP-2705",
+        "https://github.com/windup/windup/pull/68",
+    ]
+    assert "pull_requests[0].state, pull_requests[0].merged" in out["eText"]
+
+    # Verify SEP-1865 ui:// host bridge gracefully falls back when content[0].text is plain text
+    bridge_driver = (
+        "function mkNode(tag){return{tag,attrs:{},children:[],firstChild:null,text:'',className:'',handlers:{},setAttribute(k,v){this.attrs[k]=v;},addEventListener(){},appendChild(c){this.children.push(c);this.firstChild=this.children[0]||null;},removeChild(c){this.children=this.children.filter(x=>x!==c);}};}\n"
+        "const listeners=[];\n"
+        "const window={parent:{postMessage(){}},addEventListener(t,fn){if(t==='message')listeners.push(fn);}};\n"
+        "const rootNode=mkNode('div');\n"
+        "const document={body:{dataset:{view:'brief'}},getElementById(){return rootNode;},createElement(t){return mkNode(t);},createTextNode(t){return{text:String(t)};}};\n"
+        "function dump(n){if(!n)return'';if(typeof n.text==='string'&&!n.children)return n.text;return(n.children||[]).map(dump).join(' ');}\n"
+        + _MCP_APP_SCRIPT_COMMON
+        + "\nlisteners[0]({source:window.parent,data:{jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{content:[{type:'text',text:'ORBIT get_review_summary (CORE · 2026-W06)'}]}}});\n"
+        "console.log(dump(rootNode));\n"
+    )
+    res2 = subprocess.run([node, "-e", bridge_driver], text=True, capture_output=True, check=False, timeout=10)
+    assert res2.returncode == 0, res2.stderr
+    assert "Tool returned an unreadable payload." in res2.stdout

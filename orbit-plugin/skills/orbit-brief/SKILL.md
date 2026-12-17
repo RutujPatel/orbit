@@ -17,11 +17,11 @@ Produce a concise, read-only summary of a prepared ORBIT review using `get_revie
 ## Steps
 
 1. Call `get_review_summary`:
-   - Default `project_key="ALL"` and omit `review_label` so ORBIT returns the latest verified cutoff.
+   - Default `project_key="ALL"` and omit `review_label` so ORBIT returns the latest verified cutoff (portfolio calls omit heavy `work_item_digest`/`pull_request_summaries` by default and roll up `ORBIT-XB-03` under `observational_summary`—pass `include_observational=true`, `include_digests=true`, or `fresh=true` only when requested).
    - If the user supplied a `project_key` or `review_label`, pass those values directly.
 2. Inspect the returned snapshot and translate or omit healthy/zero fields:
-   - Inspect `review.label`, `source_coverage` (`OBSERVED`, `PARTIAL`, `EMPTY`, `UNAVAILABLE`, `NOT_REQUESTED`, `source_cutoff_at`, `out_of_band_note`), and `limitation_counts`; explain any coverage status other than `OBSERVED` or any non-zero data gap in plain English.
-   - Inspect `finding_summaries` (including latest `disposition` and `approved_by`), `decisions`, `work_item_digest`, `pull_request_summaries`, and `commitments` / `commitment_counts`; surface concrete details only when actually returned (e.g., `one_line_summary`, commitment `owner`/`due_at`, PR `title`/`source_url`, work-item `due_at`/`source_url` — `get_review_summary` does not include `days stuck` or Jira `owner`/`title` on `finding_summaries`, so never invent them).
+   - Inspect `review.label`, `freshness` (`source_cutoff_at`, `verified_at`, `served_from_cache`), `source_coverage` (`OBSERVED`, `PARTIAL`, `EMPTY`, `UNAVAILABLE`, `NOT_REQUESTED`, `source_cutoff_at`, `out_of_band_note`), and `limitation_counts`; explain any coverage status other than `OBSERVED` or any non-zero data gap in plain English.
+   - Inspect `finding_summaries` (including latest `disposition`, `approved_by`, `source_url`, and `related_urls`), `observational_summary`, `decisions`, `work_item_digest`, `pull_request_summaries`, and `commitments` / `commitment_counts`; surface concrete details only when actually returned (e.g., `one_line_summary`, commitment `owner`/`due_at`, PR `title`/`source_url`, work-item `due_at`/`source_url` — `get_review_summary` does not include `days stuck` or Jira `owner`/`title` on `finding_summaries`, so never invent them).
    - If scoped to a single project and `scope_warning` is present, paraphrase it clearly in plain English.
    - Check `truncation.any_truncated` before claiming any list is exhaustive; mention truncation only when true.
 

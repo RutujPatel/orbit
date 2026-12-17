@@ -20,8 +20,8 @@ Verify a specific finding's deterministic provenance or inspect a targeted Jira 
 
 1. **No target supplied:** If invoked bare without a `finding_id`, issue key, PR identifier, or delivery question, ask one concise follow-up line requesting what to inspect. Do not run an unbounded dump.
 2. **Finding ID target (`get_finding_evidence`):**
-   - If `project_key` or `review_label` is missing, call `get_review_summary` first (defaulting `project_key="ALL"` and latest verified cutoff) and check both `finding_summaries` and `suppressed_track_b_summaries` to locate the finding's `project_key` and `review.label`.
-   - Call `get_finding_evidence(project_key=..., review_label=..., finding_id=...)`.
+   - If `project_key` or `review_label` is missing, call `get_review_summary` first (defaulting `project_key="ALL"` and latest verified cutoff) and check `finding_summaries`, `suppressed_track_b_summaries`, and `observational_summary` to locate the finding's `project_key` and `review.label` (pass `include_observational=true` when resolving an `ORBIT-XB-03` finding ID).
+   - Call `get_finding_evidence(project_key=..., review_label=..., finding_id=...)` (pass `fresh=true` if the user asks to bypass cached verification).
    - Inspect `source_url` links, canonical provenance locators, and ADR-004 dereference status (`RESOLVED`, `NOT_FOUND`, `ACCESS_DENIED`, `UNAVAILABLE`, `MALFORMED_LOCATOR`, `UNSUPPORTED_LOCATOR`, `STALE`, `AMBIGUOUS`, `INVALID`); lead with plain English + verified links and place raw locators and status codes inside the compact **Audit details** block (never inline in the opening summary). Note that `STALE` means updated after the review cutoff (not "outdated").
 3. **Issue key, PR, or targeted question (`investigate_delivery_question`):**
    - If `review_label` is missing, call `get_review_summary` first to resolve `review.label` (default `project_key="ALL"` unless specified).

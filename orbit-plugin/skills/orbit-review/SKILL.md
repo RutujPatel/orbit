@@ -34,12 +34,12 @@ ORBIT provides deterministic, frozen-cutoff delivery truth across Jira and GitHu
 ## Mandatory Routing & Epistemic Discipline
 
 1. **Always start with `get_review_summary`:**
-   - For any question about a review, current findings, recorded decisions, dispositions, or open commitments, call `get_review_summary` first.
+   - For any question about a review, current findings, recorded decisions, dispositions, or open commitments, call `get_review_summary` first. By default, post-resolution `ORBIT-XB-03` notes are rolled up in `observational_summary` and portfolio (`project_key="ALL"`) calls omit verbose item/PR digests (`digests_omitted_by_default: true`); pass `include_observational=true` or `include_digests=true` only when requested, and pass `fresh=true` when the user asks to bypass cached verification (`freshness` shows cutoff, verification time, and cache status).
    - Inspect `source_coverage` (`OBSERVED`, `PARTIAL`, `EMPTY`, `source_cutoff_at`, `out_of_band_note`) and translate coverage boundaries into plain English whenever coverage is not complete (summarize complete coverage in one plain freshness line).
    - Default `project_key` is `"ALL"` for single-tenant portfolio summaries; pass an explicit `project_key` when scoped to one project (and translate any `scope_warning` returned into plain English).
 
 2. **Compare periods with `compare_review_periods`:**
-   - Use `compare_review_periods(prior_review_label, current_review_label)` for any "what changed" or carryover question.
+   - Use `compare_review_periods(prior_review_label, current_review_label)` for any "what changed" or carryover question (pass `include_observational=true` to expand rolled-up `ORBIT-XB-03` rows, or `fresh=true` to force re-verification).
    - **Epistemic honesty:** Keep `resolved_findings` strictly separate from `unable_to_reassess_findings`. Never describe an `unable_to_reassess` finding as fixed or resolved—explain why it could not be re-checked in plain English (e.g., partial or missing data at cutoff).
    - Check `truncation.any_truncated` before claiming a list is exhaustive; mention truncation only when true.
 
