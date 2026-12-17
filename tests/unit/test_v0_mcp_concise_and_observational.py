@@ -384,3 +384,53 @@ def test_mcp_tools_call_returns_concise_text_and_full_structured_content(tmp_pat
     parsed_err = json.loads(err_res["content"][0]["text"])
     assert parsed_err["ok"] is False
     assert parsed_err == err_res["structuredContent"]
+
+    # investigate_delivery_question includes findings + real status (no '(None)')
+    inv_resp = handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "investigate_delivery_question",
+                "arguments": {
+                    "organization_key": org,
+                    "project_key": "CORE",
+                    "review_label": "2026-W02",
+                    "entity_ids": ["CORE-2"],
+                },
+            },
+        },
+        tk,
+    )
+    assert inv_resp is not None
+    inv_text = inv_resp["result"]["content"][0]["text"]
+    assert "(None)" not in inv_text
+    assert "WI CORE-2 (In Progress)" in inv_text
+    assert "OVERDUE_HIGH_PRIORITY" in inv_text
+
+    # Write tool calls preserve compact JSON in content[0].text per spec
+    write_tk = OrbitV0Toolkit(store, authenticated_principal="alice")
+    dec_resp = handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "record_review_decision",
+                "arguments": {
+                    "organization_key": org,
+                    "project_key": "CORE",
+                    "review_label": "2026-W02",
+                    "decision_statement": "Prioritize CORE-2",
+                    "recorded_by": "alice",
+                    "confirmed_by_human": True,
+                    "idempotency_key": "dec-core-w2",
+                },
+            },
+        },
+        write_tk,
+    )
+    assert dec_resp is not None
+    dec_parsed = json.loads(dec_resp["result"]["content"][0]["text"])
+    assert dec_parsed["ok"] is True and dec_parsed == dec_resp["result"]["structuredContent"]

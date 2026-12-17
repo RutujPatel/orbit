@@ -380,7 +380,7 @@ def test_shared_renderer_links_freshness_observational_and_safe_fallback() -> No
     assert len(out["bLinks"]) == 2
     assert all(x["target"] == "_blank" and x["rel"] == "noopener noreferrer" for x in out["bLinks"])
     assert "Data as of 2020-08-31T00:00:00Z" in out["bText"] and "(cached)" in out["bText"]
-    assert "59 post-resolution timing note(s) rolled up" in out["bText"]
+    assert "59 post-resolution timing note(s) rolled up (pass include_observational=true to expand)." in out["bText"]
     assert [x["href"] for x in out["dLinks"]] == [
         "https://issues.redhat.com/browse/WINDUP-2705",
         "https://github.com/windup/windup/pull/68",

@@ -399,12 +399,6 @@ def _deduplicate_live_dereference(rows: Sequence[dict[str, Any]]) -> list[dict[s
             deduped.append(merged)
             continue
         merged = deduped[existing_idx]
-        paths: list[str] = list(merged.get("source_field_paths") or [])
-        if field_path and field_path not in paths:
-            paths.append(field_path)
-            merged["source_field_paths"] = paths
-        if merged.get("source_field_path") is None and field_path is not None:
-            merged["source_field_path"] = field_path
         fvals = dict(merged.get("field_values") or {})
         if not fvals:
             first_key = str(merged.get("source_field_path") or "record")
@@ -413,6 +407,12 @@ def _deduplicate_live_dereference(rows: Sequence[dict[str, Any]]) -> list[dict[s
         cur_key = str(field_path or "record")
         fvals[cur_key] = field_val
         merged["field_values"] = fvals
+        paths: list[str] = list(merged.get("source_field_paths") or [])
+        if field_path and field_path not in paths:
+            paths.append(field_path)
+            merged["source_field_paths"] = paths
+        if merged.get("source_field_path") is None and field_path is not None:
+            merged["source_field_path"] = field_path
     return deduped
 
 

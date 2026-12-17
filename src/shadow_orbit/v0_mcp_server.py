@@ -60,9 +60,29 @@ def _jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]:
     }
 
 
+_READ_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "list_accessible_projects",
+        "get_review_summary",
+        "get_finding_evidence",
+        "compare_review_periods",
+        "investigate_delivery_question",
+    }
+)
+
+
+def _append_freshness_line(lines: list[str], data: dict[str, Any]) -> None:
+    fresh = data.get("freshness") or {}
+    if fresh:
+        lines.append(
+            f"Freshness: cutoff={fresh.get('source_cutoff_at')} | verified={fresh.get('verified_at')} | "
+            f"cache={'cached' if fresh.get('served_from_cache') else 'fresh'}"
+        )
+
+
 def _format_mcp_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
-    """Render a compact text summary preserving actionable handles for text-only MCP hosts."""
-    if not payload.get("ok"):
+    """Render a compact text summary for read tools while keeping JSON for errors and writes."""
+    if not payload.get("ok") or tool_name not in _READ_TOOL_NAMES:
         return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     data = payload.get("data")
     if not isinstance(data, dict):
@@ -83,12 +103,7 @@ def _format_mcp_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
         rev = data.get("review") or {}
         projs = data.get("projects_included") or ([rev.get("project_key")] if rev.get("project_key") else [])
         lines.append(f"ORBIT {tool_name} ({', '.join(str(p) for p in projs)} · {rev.get('label')})")
-        fresh = data.get("freshness") or {}
-        if fresh:
-            lines.append(
-                f"Freshness: cutoff={fresh.get('source_cutoff_at')} | verified={fresh.get('verified_at')} | "
-                f"cache={'cached' if fresh.get('served_from_cache') else 'fresh'}"
-            )
+        _append_freshness_line(lines, data)
         findings = data.get("finding_summaries") or []
         lines.append(f"Findings ({len(findings)}):")
         for f in findings[:20]:
@@ -121,12 +136,7 @@ def _format_mcp_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
             f"ORBIT {tool_name} ({', '.join(str(p) for p in projs)} · "
             f"{data.get('prior_review_label')} -> {data.get('current_review_label')})"
         )
-        fresh = data.get("freshness") or {}
-        if fresh:
-            lines.append(
-                f"Freshness: cutoff={fresh.get('source_cutoff_at')} | verified={fresh.get('verified_at')} | "
-                f"cache={'cached' if fresh.get('served_from_cache') else 'fresh'}"
-            )
+        _append_freshness_line(lines, data)
         new_f = data.get("newly_appeared_findings") or []
         res_f = data.get("resolved_findings") or []
         per_f = data.get("persisting_findings") or []
@@ -139,6 +149,8 @@ def _format_mcp_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
                 fid = f.get("finding_id") or f.get("current_finding_id") or f.get("prior_finding_id")
                 url_part = f" | {f['source_url']}" if f.get("source_url") else ""
                 lines.append(f"- [{bucket}] {fid} ({','.join(f.get('rules') or [])}) | {f.get('subject')}{url_part}")
+            if len(rows) > 5:
+                lines.append(f"  (+{len(rows) - 5} more {bucket} in structuredContent)")
         obs = data.get("observational_summary") or {}
         if obs:
             lines.append(f"Observational rollup: counts={obs.get('counts_by_rule')} (omitted_by_default={obs.get('omitted_by_default')})")
@@ -148,9 +160,7 @@ def _format_mcp_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
         subj = f.get("subject_key") or (f.get("subject_ref") or {}).get("entity_id") or ""
         rule = f.get("rule_id") or ", ".join(f.get("rule_keys") or [])
         lines.append(f"ORBIT {tool_name} (track={data.get('track')}, finding_id={fid}, rule={rule}, subject={subj})")
-        fresh = data.get("freshness") or {}
-        if fresh:
-            lines.append(f"Freshness: cutoff={fresh.get('source_cutoff_at')} | verified={fresh.get('verified_at')} | cache={'cached' if fresh.get('served_from_cache') else 'fresh'}")
+        _append_freshness_line(lines, data)
         for r in (data.get("live_dereference") or [])[:15]:
             url_part = f" | {r['source_url']}" if r.get("source_url") else ""
             lines.append(f"- {r.get('status')} {r.get('record_locator')}{url_part}")
@@ -158,19 +168,22 @@ def _format_mcp_tool_text(tool_name: str, payload: dict[str, Any]) -> str:
         projs = data.get("projects_included") or []
         pg = data.get("pagination") or {}
         lines.append(f"ORBIT {tool_name} ({', '.join(str(p) for p in projs) or data.get('review_label')} · offset={pg.get('offset')}, limit={pg.get('limit')}, has_more={pg.get('has_more')})")
-        fresh = data.get("freshness") or {}
-        if fresh:
-            lines.append(f"Freshness: cutoff={fresh.get('source_cutoff_at')} | verified={fresh.get('verified_at')} | cache={'cached' if fresh.get('served_from_cache') else 'fresh'}")
+        _append_freshness_line(lines, data)
+        for fa in (data.get("track_a_findings") or [])[:10]:
+            url_part = f" | {fa['source_url']}" if fa.get("source_url") else ""
+            rules = ", ".join(fa.get("rule_keys") or [])
+            lines.append(f"- [{rules}] {fa.get('finding_id')} | {fa.get('subject_key')} | {str(fa.get('condition_summary') or '')[:120]}{url_part}")
+        for fb in (data.get("track_b_findings") or [])[:10]:
+            url_part = f" | {fb['source_url']}" if fb.get("source_url") else ""
+            subj = (fb.get("subject_ref") or {}).get("entity_id") or ""
+            lines.append(f"- [{fb.get('rule_id')}] {fb.get('finding_id')} | {subj} | {str(fb.get('deterministic_explanation') or '')[:120]}{url_part}")
         for wi in (data.get("work_items") or [])[:10]:
             url_part = f" | {wi['source_url']}" if wi.get("source_url") else ""
-            lines.append(f"- WI {wi.get('key')} ({wi.get('status')}){url_part}")
+            wi_status = wi.get("source_status") or wi.get("status_category") or "unknown"
+            lines.append(f"- WI {wi.get('key')} ({wi_status}){url_part}")
         for ce in (data.get("code_entities") or [])[:10]:
             url_part = f" | {ce['source_url']}" if ce.get("source_url") else ""
             lines.append(f"- Code {ce.get('entity_id')}{url_part}")
-    else:
-        ident = data.get("commitment_id") or data.get("decision_id") or data.get("finding_id") or ""
-        status = data.get("status") or data.get("disposition") or "ok"
-        lines.append(f"ORBIT {tool_name}: id={ident}, status={status}, approved_by={data.get('approved_by')}")
 
     if data.get("scope_warning"):
         lines.append(f"Scope note: {data['scope_warning']}")

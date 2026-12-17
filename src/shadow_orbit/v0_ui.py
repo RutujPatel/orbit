@@ -135,15 +135,10 @@ _SHARED_RENDER_JS = r"""
           const rawHref = String(v);
           if(rawHref.startsWith("/app/") || rawHref === "/app"){
             node.setAttribute("href", rawHref);
-          } else {
-            try {
-              const u = new URL(rawHref);
-              if(u.protocol === "https:"){
-                node.setAttribute("href", u.toString());
-                node.setAttribute("rel", "noopener noreferrer");
-                node.setAttribute("target", "_blank");
-              }
-            } catch(_e) {}
+          } else if(isSafeExternalUrl(rawHref)){
+            node.setAttribute("href", new URL(rawHref).toString());
+            node.setAttribute("rel", "noopener noreferrer");
+            node.setAttribute("target", "_blank");
           }
         } else node.setAttribute(k, String(v));
       }
@@ -186,7 +181,10 @@ _SHARED_RENDER_JS = r"""
     const obs = d.observational_summary;
     if(obs && typeof obs === "object" && obs.omitted_by_default){
       const cnt = typeof obs.total_omitted === "number" ? obs.total_omitted : 0;
-      target.appendChild(el("p", {className: o.metaClass || "meta"}, String(cnt) + " post-resolution timing note(s) rolled up (use toggle to expand)."));
+      const hint = (o && o.hasObservationalToggle)
+        ? "use toggle to expand"
+        : "pass include_observational=true to expand";
+      target.appendChild(el("p", {className: o.metaClass || "meta"}, String(cnt) + " post-resolution timing note(s) rolled up (" + hint + ")."));
     }
   }
   function clear(node){
@@ -902,6 +900,8 @@ APP_JS = (
       type: "checkbox",
       checked: state.includeObservational,
       onChange: function(){
+        state.projectKey = projSel.value;
+        state.reviewLabel = labelIn.value.trim();
         state.includeObservational = obsToggle.checked;
         renderBriefView(main, false);
       }
@@ -954,6 +954,7 @@ APP_JS = (
       scopeFallback: state.projectKey === "ALL" ? "Portfolio" : state.projectKey,
       unreadableCount: unreadable,
       wrapTable: true,
+      hasObservationalToggle: true,
       emptyClass: "muted",
       metaClass: "muted",
       onEvidence: openEvidenceModal
@@ -990,6 +991,7 @@ APP_JS = (
       const d = res.data && res.data.data ? res.data.data : {};
       renderDiffContent(out, d, {
         scopeFallback: projSel.value === "ALL" ? "Portfolio" : projSel.value,
+        hasObservationalToggle: true,
         emptyClass: "muted",
         metaClass: "muted"
       });
@@ -1735,6 +1737,19 @@ def _parse_bool_query(
     return False, False
 
 
+def _parse_brief_diff_flags(
+    handler: Any,
+    params: dict[str, str],
+) -> tuple[bool, bool, bool]:
+    ok_f, fresh = _parse_bool_query(handler, params, "fresh")
+    if not ok_f:
+        return False, False, False
+    ok_obs, include_obs = _parse_bool_query(handler, params, "include_observational")
+    if not ok_obs:
+        return False, False, False
+    return True, fresh, include_obs
+
+
 def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str) -> None:
     _raw_sid, _sess, member = _resolve_live_app_session(handler, issuer, is_api=True)
     if member is None:
@@ -1770,11 +1785,8 @@ def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str
             return
         if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
             return
-        ok_f, fresh = _parse_bool_query(handler, params, "fresh")
-        if not ok_f:
-            return
-        ok_obs, include_obs = _parse_bool_query(handler, params, "include_observational")
-        if not ok_obs:
+        ok_flags, fresh, include_obs = _parse_brief_diff_flags(handler, params)
+        if not ok_flags:
             return
         project_key = params.get("project_key") or "ALL"
         review_label = params.get("review_label") or None
@@ -1812,11 +1824,8 @@ def _handle_app_api_get(handler: Any, issuer: OAuthIssuer, path: str, query: str
             return
         if "organization_key" in params and not _check_api_org(handler, member, params["organization_key"]):
             return
-        ok_f, fresh = _parse_bool_query(handler, params, "fresh")
-        if not ok_f:
-            return
-        ok_obs, include_obs = _parse_bool_query(handler, params, "include_observational")
-        if not ok_obs:
+        ok_flags, fresh, include_obs = _parse_brief_diff_flags(handler, params)
+        if not ok_flags:
             return
         prior = params.get("prior_review_label", "")
         current = params.get("current_review_label", "")

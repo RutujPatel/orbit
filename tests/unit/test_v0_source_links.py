@@ -202,3 +202,19 @@ def test_non_cloud_jira_links_propagate_and_evidence_deduplicates(tmp_path: Path
     pr_row = next(row for row in deref if row.get("source_url") == expected_pr)
     assert len(pr_row["source_field_paths"]) >= 2
     assert set(pr_row["source_field_paths"]) >= {"title", "source_branch", "body"}
+
+
+def test_deduplicate_live_dereference_preserves_initial_record_value() -> None:
+    from shadow_orbit.v0_tools import _deduplicate_live_dereference
+
+    rows = [
+        {"fixture_id": "g1", "record_locator": "pr:1", "status": "RESOLVED", "source_url": "https://github.com/a/b/pull/1", "source_field_path": None, "field_value": {"id": 1}},
+        {"fixture_id": "g1", "record_locator": "pr:1", "status": "RESOLVED", "source_url": "https://github.com/a/b/pull/1", "source_field_path": "body", "field_value": "Fixes X"},
+        {"fixture_id": "g1", "record_locator": "pr:1", "status": "RESOLVED", "source_url": "https://github.com/a/b/pull/1", "source_field_path": "title", "field_value": "PR 1"},
+    ]
+    deduped = _deduplicate_live_dereference(rows)
+    assert len(deduped) == 1
+    row = deduped[0]
+    assert row["source_field_path"] == "body"
+    assert row["source_field_paths"] == ["body", "title"]
+    assert row["field_values"] == {"record": {"id": 1}, "body": "Fixes X", "title": "PR 1"}

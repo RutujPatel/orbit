@@ -721,10 +721,16 @@ class LocalOrbitStore:
             self._snapshot_cache.invalidate(str(snapshot_path))
             return envelope
 
+    def _open_dir_nofollow(self, dir_path: Path) -> int:
+        return os.open(
+            dir_path,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
+
     def _check_snapshot_ancestors(
         self, org: str, proj: str, proj_dir: Path,
     ) -> None:
-        """Reject symlinks along every store-to-snapshots path component."""
+        """Reject symlinks and verify ancestor directory descriptors with O_NOFOLLOW."""
         for ancestor in (
             self._root / "orgs",
             self._root / "orgs" / org,
@@ -734,6 +740,15 @@ class LocalOrbitStore:
         ):
             if ancestor.is_symlink():
                 raise TenantIsolationError("Snapshot path component must not be a symlink.")
+            try:
+                dfd = self._open_dir_nofollow(ancestor)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise TenantIsolationError(
+                    "Snapshot path component must be a non-symlink directory."
+                ) from exc
+            os.close(dfd)
 
     def load_review_snapshot_with_meta(
         self,
@@ -751,15 +766,22 @@ class LocalOrbitStore:
         label = validate_tenant_identifier(review_label, "review_label")
         proj_dir = self._project_dir(org, proj)
         self._check_snapshot_ancestors(org, proj, proj_dir)
-        raw_snapshot_path = proj_dir / "snapshots" / f"{label}.json"
+        snap_dir = proj_dir / "snapshots"
+        raw_snapshot_path = snap_dir / f"{label}.json"
         if raw_snapshot_path.is_symlink():
             raise TenantIsolationError("Snapshot file must not be a symlink.")
         snapshot_path = self._snapshot_path(org, proj, label)
         canonical_path = str(snapshot_path)
 
+        dir_fd = -1
         fd = -1
         try:
-            fd = os.open(raw_snapshot_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            dir_fd = self._open_dir_nofollow(snap_dir)
+            fd = os.open(
+                f"{label}.json",
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=dir_fd,
+            )
         except FileNotFoundError as exc:
             self._snapshot_cache.invalidate(canonical_path)
             raise SnapshotNotFoundError(
@@ -770,6 +792,9 @@ class LocalOrbitStore:
             raise OrbitStoreIntegrityError(
                 f"Unsafe or unreadable snapshot for {org}/{proj}/{label}."
             ) from exc
+        finally:
+            if dir_fd >= 0:
+                os.close(dir_fd)
 
         try:
             st = os.fstat(fd)
@@ -1550,9 +1575,17 @@ class LocalOrbitStore:
         bypass_cache: bool = False,
     ) -> tuple[dict[str, datetime | None], bool]:
         proj_dir = self._project_dir(organization_key, project_key)
+        self._check_snapshot_ancestors(organization_key, project_key, proj_dir)
         snap_dir = proj_dir / "snapshots"
-        if not snap_dir.exists():
+        try:
+            dfd = self._open_dir_nofollow(snap_dir)
+        except FileNotFoundError:
             return {}, True
+        except OSError as exc:
+            raise OrbitStoreIntegrityError(
+                f"Unsafe snapshot directory for {organization_key}/{project_key}."
+            ) from exc
+        os.close(dfd)
         cutoffs: dict[str, datetime | None] = {}
         all_cached = True
         for path in sorted(snap_dir.glob("*.json")):

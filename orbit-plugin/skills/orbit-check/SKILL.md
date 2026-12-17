@@ -26,7 +26,7 @@ Verify a specific finding's deterministic provenance or inspect a targeted Jira 
 3. **Issue key, PR, or targeted question (`investigate_delivery_question`):**
    - If `review_label` is missing, call `get_review_summary` first to resolve `review.label` (default `project_key="ALL"` unless specified).
    - Call `investigate_delivery_question` with explicit filters (`entity_ids`, `text_query`, `linkage_filter`, `had_reopen_cycle`, `pr_state`, `has_approved_review`, `has_changes_requested`, `limit`/`offset`). Keep `include_provenance=false` and `include_structural_links=false` by default unless deeper links are requested.
-4. **Boundaries & warnings:** Inspect `source_coverage` (from `get_review_summary`, when called) and `evidence_boundaries` (from `investigate_delivery_question`, when called) and translate gaps into plain English whenever coverage is not complete; paraphrase `scope_warning` when returned (single-project `get_review_summary` or `investigate_delivery_question`); check `truncation.any_truncated` when returned before claiming any list is exhaustive (`get_finding_evidence` returns only `track`, `finding`, and `live_dereference`).
+4. **Boundaries & warnings:** Inspect `source_coverage` (from `get_review_summary`, when called) and `evidence_boundaries` (from `investigate_delivery_question`, when called) and translate gaps into plain English whenever coverage is not complete; paraphrase `scope_warning` when returned (single-project `get_review_summary` or `investigate_delivery_question`); check `truncation.any_truncated` when returned before claiming any list is exhaustive (`get_finding_evidence` returns `track`, `finding`, `live_dereference`, and `freshness`).
 
 ## Plain-English Output
 
