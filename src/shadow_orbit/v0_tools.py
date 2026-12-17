@@ -489,10 +489,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "openWorldHint": False,
         },
         "description": (
-            "Start here for a review's prepared findings, source coverage, and decisions and commitments "
-            "at or recorded since preparation. Includes the latest finding dispositions, compact review metadata "
-            "and supporting facts. Use compare_review_periods to explain what changed across reviews. "
-            "Defaults to project_key='ALL' (single-tenant portfolio across organization_key); pass a specific project_key to scope to one project."
+            "Start here for a review's prepared findings (clickable source_url and related_urls already included), "
+            "source coverage, and decisions and commitments at or recorded since preparation. Includes latest finding "
+            "dispositions, compact review metadata, and supporting facts. Do not loop get_finding_evidence after this "
+            "for a brief; call compare_review_periods directly instead when comparing two already-known review labels. "
+            "Defaults to project_key='ALL' (omitting heavy item/PR digests) and rolls up ORBIT-XB-03 notes in observational_summary."
         ),
         "inputSchema": {
             "type": "object",
@@ -534,9 +535,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "openWorldHint": False,
         },
         "description": (
-            "Drill down on a specific finding_id when you need its raw provenance records, source links, "
-            "and verification status. Returns the deterministic explanation, calculations, and observed values "
-            "for a Track A or Track B finding."
+            "Targeted single-finding drill-down for ONE finding_id when raw provenance records, ADR-004 live "
+            "verification status, elapsed_complete_days, or source links are explicitly requested. Only call for a "
+            "specific finding—never loop across all findings when preparing a brief or diff."
         ),
         "inputSchema": {
             "type": "object",
@@ -568,8 +569,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "openWorldHint": False,
         },
         "description": (
-            "Use this to answer what changed between two reviews. Reports work-item deltas, newly appeared, "
-            "resolved, persisting, and unable to reassess findings, commitment progression, and missing projects. "
+            "Call directly in 1 step (without pre-fetching get_review_summary) to answer what changed between two "
+            "known reviews. Reports work-item deltas, clickable source_url/related_urls, newly appeared, resolved, "
+            "persisting, and unable to reassess findings, commitment progression, and missing projects. "
             "Defaults to project_key='ALL' for single-tenant portfolio comparison."
         ),
         "inputSchema": {
